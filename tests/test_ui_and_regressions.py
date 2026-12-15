@@ -1,0 +1,608 @@
+"""UI 보안(B1 PlainText), 라이선스·브랜딩(B2/B3), 스냅/오버레이(M2/m5/m6/M19), 캡처(M13), UI 상태(M17/M18/m4/m13/m16) 회귀 테스트."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from unittest.mock import patch
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PySide6.QtCore import QRect, QTimer, Qt
+from PySide6.QtWidgets import QApplication, QLabel, QPushButton
+
+from app.models import (
+    PROMO_MODE_ON_START,
+    AppConfig,
+    LiveWindow,
+    MonitorInfo,
+    PixelRect,
+)
+from app.promo import FIXED_PROMO_BADGE, PromoInfo, default_promo
+from app.snap import MagneticSnapController
+from app.switcher import SwitchIssue
+from app.ui.capture_dialog import CaptureDialog
+from app.ui.dialogs import ConfirmDialog, ErrorReportDialog, ExitPromoDialog, SwitchProgressDialog
+from app.ui.snap_overlay import SnapOverlayWindow, compute_logical_overlay_rect
+from app.ui.theme import build_stylesheet, get_theme, plain_label
+from app.win32_api import VK_ESCAPE, VK_LBUTTON, VK_SHIFT, WindowOpResult
+from main import _is_rect_visible_on_screens
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def _app() -> QApplication:
+    return QApplication.instance() or QApplication([])
+
+
+def test_b1_plain_label_and_dialogs_block_html_unc_injection() -> None:
+    """B1 회귀: <img src=//localhost/...> 창 제목이 HTML로 해석되지 않고 PlainText로 유지된다."""
+    _app()
+    theme = get_theme("dark")
+    evil_title = "<img src=//localhost/C$/Users/Public/z.png>"
+
+    lbl = plain_label(evil_title)
+    assert lbl.textFormat() == Qt.TextFormat.PlainText
+    assert lbl.text() == evil_title
+
+    mon = MonitorInfo(
+        index=0,
+        device_name="\\\\.\\DISPLAY1",
+        is_primary=True,
+        work_rect=PixelRect(0, 0, 1920, 1040),
+        monitor_rect=PixelRect(0, 0, 1920, 1080),
+    )
+    evil_win = LiveWindow(
+        hwnd=100,
+        pid=200,
+        exe_name="chrome.exe",
+        exe_path="C:\\Apps\\chrome.exe",
+        class_name="Chrome_WidgetWin_1",
+        title=evil_title,
+        rect=PixelRect(0, 0, 960, 1040),
+        extended_rect=PixelRect(0, 0, 960, 1040),
+        monitor_index=0,
+    )
+    cfg = AppConfig()
+    cfg.ensure_nine_slots()
+    cap = CaptureDialog(cfg, [mon], lambda _t: [evil_win], theme, own_pid=9999)
+    text_labels = [l for l in cap.findChildren(QLabel) if l.text()]
+    assert any(evil_title in l.text() for l in text_labels)
+    for l in text_labels:
+        assert l.textFormat() == Qt.TextFormat.PlainText, f"Non-PlainText label: {l.text()!r}"
+
+    err = ErrorReportDialog(
+        title=evil_title,
+        summary=evil_title,
+        issues=[SwitchIssue(app_label=evil_title, reason_title=evil_title, cause=evil_title, action_hint=evil_title)],
+        theme=theme,
+    )
+    for l in err.findChildren(QLabel):
+        if l.text():
+            assert l.textFormat() == Qt.TextFormat.PlainText
+
+
+def test_b2_lgpl_onedir_and_full_license_texts() -> None:
+    """B2 회귀: onedir(COLLECT) 스펙, LICENSES/ 4종 전문, THIRD_PARTY_NOTICES 정확성 검증."""
+    spec = (ROOT / "build.spec").read_text(encoding="utf-8")
+    assert "COLLECT(" in spec
+    assert "exclude_binaries=True" in spec
+    assert "LICENSES" in spec
+
+    notices = (ROOT / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
+    assert "Qt Exception" not in notices
+    assert "shiboken6" in notices
+    assert "onedir" in notices
+    # n11: OpenSSL 및 Mesa(opengl32sw.dll) 고지 포함 + 포터블 최상위 복사
+    assert "OpenSSL" in notices
+    assert "opengl32sw.dll" in notices
+    assert "Mesa" in notices
+    assert "shutil.copytree" in spec
+
+    release_yml = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    assert "dist/SsakKimchiWindowSplit/THIRD_PARTY_NOTICES.md" in release_yml
+    assert "dist/SsakKimchiWindowSplit/LICENSES/LGPL-3.0.txt" in release_yml
+
+    # n13: Inno Setup 업데이트 시 이전 _internal 정리
+    iss = (ROOT / "installer.iss").read_text(encoding="utf-8")
+    assert "[InstallDelete]" in iss
+    assert r'Name: "{app}\_internal"' in iss
+
+    for fname in ("LGPL-3.0.txt", "GPL-3.0.txt", "PSF-2.0.txt", "PYINSTALLER-COPYING.txt"):
+        p = ROOT / "LICENSES" / fname
+        assert p.is_file() and p.stat().st_size > 5000, f"Missing or truncated license: {fname}"
+
+
+def test_b3_and_m13_offcut_branding_isolation_and_start_exit_copy() -> None:
+    """B3 & m13: README/팝업에 자매 브랜드 표현 제거, 시작/종료 팝업 문구 분리."""
+    _app()
+    theme = get_theme("dark")
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert "자매" not in readme
+
+    # 원격에서 자매 브랜드 문구가 들어있는 PromoInfo를 넘겨도 UI는 '추천 도구 · AD' 고정
+    forged = PromoInfo(subtitle="싹싹김치의 자매 브랜드")
+    exit_dlg = ExitPromoDialog(forged, theme, trigger="on_exit")
+    exit_texts = [l.text() for l in exit_dlg.findChildren(QLabel) if l.text()]
+    assert FIXED_PROMO_BADGE in exit_texts
+    assert all("자매" not in t for t in exit_texts)
+    assert "종료" in exit_dlg.windowTitle()
+
+    start_dlg = ExitPromoDialog(default_promo(), theme, trigger=PROMO_MODE_ON_START)
+    assert "시작" in start_dlg.windowTitle()
+    btn_texts = [b.text() for b in start_dlg.findChildren(QPushButton)]
+    assert "닫기" in btn_texts
+    assert "종료하기" not in btn_texts
+
+
+def test_m2_and_m19_snap_overlay_clickthrough_and_150_dpi_scaling() -> None:
+    """M2 & M19(4): 스냅 오버레이 클릭 통과 플래그 및 150% DPI 논리 좌표 변환."""
+    _app()
+    theme = get_theme("dark")
+    overlay = SnapOverlayWindow(theme)
+    assert bool(overlay.windowFlags() & Qt.WindowType.WindowTransparentForInput)
+    assert overlay.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+    assert overlay.testAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+
+    mon_150 = MonitorInfo(
+        index=0,
+        device_name="\\\\.\\DISPLAY1",
+        is_primary=True,
+        work_rect=PixelRect(0, 0, 1920, 1032),
+        monitor_rect=PixelRect(0, 0, 1920, 1080),
+        dpi_x=144,  # 150%
+        dpi_y=144,
+    )
+    with patch("app.ui.snap_overlay.QGuiApplication.screens", return_value=[]):
+        logical = compute_logical_overlay_rect(mon_150)
+    assert logical == QRect(0, 0, 1280, 688)
+
+
+def test_r3_same_resolution_dual_monitors_mixed_dpi_and_wm_dpichanged_reapply() -> None:
+    """R3 회귀: FHD 2대(1번 125% (0,0) + 2번 100% (1920,0))에서 2번 모니터가 (0,0)으로 오매핑되지 않고,
+    WM_DPICHANGED로 물리 좌표가 어긋나면 GetWindowRect 확인 후 한 번 더 재적용한다."""
+    _app()
+
+    class _FakeScreen:
+        def __init__(self, name: str, geom: QRect, dpr: float) -> None:
+            self._name = name
+            self._geom = geom
+            self._dpr = dpr
+
+        def name(self) -> str:
+            return self._name
+
+        def geometry(self) -> QRect:
+            return self._geom
+
+        def devicePixelRatio(self) -> float:
+            return self._dpr
+
+    mon1 = MonitorInfo(
+        index=0,
+        device_name=r"\\.\DISPLAY1",
+        is_primary=True,
+        work_rect=PixelRect(0, 0, 1920, 1032),
+        monitor_rect=PixelRect(0, 0, 1920, 1080),
+        dpi_x=120,  # 125%
+        dpi_y=120,
+    )
+    mon2 = MonitorInfo(
+        index=1,
+        device_name=r"\\.\DISPLAY2",
+        is_primary=False,
+        work_rect=PixelRect(1920, 0, 3840, 1040),
+        monitor_rect=PixelRect(1920, 0, 3840, 1080),
+        dpi_x=96,  # 100%
+        dpi_y=96,
+    )
+
+    # 1) 장치 이름으로 2번 모니터 정확 매칭
+    screens_named = [
+        _FakeScreen(r"\\.\DISPLAY1", QRect(0, 0, 1536, 864), 1.25),
+        _FakeScreen(r"\\.\DISPLAY2", QRect(1920, 0, 1920, 1080), 1.0),
+    ]
+    with patch("app.ui.snap_overlay.QGuiApplication.screens", return_value=screens_named):
+        r1 = compute_logical_overlay_rect(mon1)
+        r2 = compute_logical_overlay_rect(mon2)
+    assert r1 == QRect(0, 0, 1536, 826)
+    assert r2 == QRect(1920, 0, 1920, 1040)
+    assert r2.x() == 1920  # 1번 모니터 (0,0)으로 잘못 매핑되면 실패
+
+    # 2) 장치 이름이 비어 있어도 물리 원점으로 2번 모니터 정확 매칭
+    screens_unnamed = [
+        _FakeScreen("", QRect(0, 0, 1536, 864), 1.25),
+        _FakeScreen("", QRect(1920, 0, 1920, 1080), 1.0),
+    ]
+    with patch("app.ui.snap_overlay.QGuiApplication.screens", return_value=screens_unnamed):
+        r2_by_origin = compute_logical_overlay_rect(mon2)
+    assert r2_by_origin == QRect(1920, 0, 1920, 1040)
+
+    # 3) 배치 후 GetWindowRect가 WM_DPICHANGED로 어긋난 크기(2400)를 돌려주면 set_window_physical_rect 2회 호출
+    overlay = SnapOverlayWindow(get_theme("dark"))
+    tpl = AppConfig().active_snap_template()
+    applied_rects: list[PixelRect] = []
+    with patch("app.ui.snap_overlay.IS_WINDOWS", True), \
+         patch("app.ui.snap_overlay.QGuiApplication.platformName", return_value="windows"), \
+         patch("app.ui.snap_overlay.QGuiApplication.screens", return_value=screens_named), \
+         patch("app.ui.snap_overlay.set_window_physical_rect", side_effect=lambda _h, r, topmost=True: applied_rects.append(r) or True), \
+         patch("app.ui.snap_overlay.get_window_physical_rect", return_value=PixelRect(1920, 0, 4320, 1300)):
+        overlay.set_state(mon2, tpl, 0)
+    assert len(applied_rects) == 2
+    assert applied_rects[0] == PixelRect(1920, 0, 3840, 1040)
+    assert applied_rects[1] == PixelRect(1920, 0, 3840, 1040)
+    overlay.hide()
+
+
+def test_m19_and_m5_m6_magnetic_snap_drag_drop_resize_esc_and_reject_cache() -> None:
+    """M19(3) & m5/m6: Shift+드래그 스냅 동작, 부적격 창 캐시, 리사이즈 제외, Esc 취소 검증."""
+    _app()
+    mon = MonitorInfo(
+        index=0,
+        device_name="\\\\.\\DISPLAY1",
+        is_primary=True,
+        work_rect=PixelRect(0, 0, 1920, 1040),
+        monitor_rect=PixelRect(0, 0, 1920, 1080),
+    )
+
+    class _SnapBackend:
+        def __init__(self) -> None:
+            self.enum_calls = 0
+            self.rect = PixelRect(100, 100, 900, 700)
+            self.moved: list[tuple[int, PixelRect]] = []
+            self.windows = [
+                LiveWindow(1, 9999, "WindowSplit.exe", "", "Qt6QWindowIcon", "Self", self.rect, self.rect, 0),
+                LiveWindow(2, 200, "notepad.exe", "", "Notepad", "Note", self.rect, self.rect, 0),
+            ]
+
+        def get_own_pid(self) -> int:
+            return 9999
+
+        def is_window_alive(self, hwnd: int) -> bool:
+            return True
+
+        def is_window_hung(self, hwnd: int) -> bool:
+            return False
+
+        def restore_window(self, hwnd: int) -> WindowOpResult:
+            return WindowOpResult(ok=True)
+
+        def enumerate_monitors(self) -> list[MonitorInfo]:
+            return [mon]
+
+        def enumerate_windows(self, include_tool_windows: bool = False) -> list[LiveWindow]:
+            self.enum_calls += 1
+            return list(self.windows)
+
+        def get_window_rects(self, hwnd: int):
+            return (self.rect, self.rect)
+
+        def move_and_show_window(self, hwnd: int, target_rect: PixelRect, show_state: str, bring_to_front: bool = True, raise_zorder: bool = True):
+            self.moved.append((hwnd, target_rect))
+            return WindowOpResult(ok=True)
+
+        def minimize_window(self, hwnd: int):
+            return WindowOpResult(ok=True)
+
+    cfg = AppConfig(snap_enabled=True, snap_template_id="split_2")
+    backend = _SnapBackend()
+    ctrl = MagneticSnapController(backend, lambda: cfg)
+
+    # m5: 자체 창(1) 위에서 Shift+LButton 유지 시 1회만 열거하고 캐시됨
+    with patch("app.snap.is_key_down", side_effect=lambda vk: vk in (VK_LBUTTON, VK_SHIFT)), \
+         patch("app.snap.get_foreground_hwnd", return_value=1):
+        for _ in range(5):
+            ctrl._tick()
+    assert backend.enum_calls == 1
+
+    # 버튼 해제 -> 상태 초기화
+    with patch("app.snap.is_key_down", return_value=False):
+        ctrl._tick()
+
+    # m6: 일반 창(2) 리사이즈(width 변경) -> 오버레이가 뜨지 않음
+    overlays: list[int] = []
+    ctrl.overlay_update.connect(lambda _m, _t, idx: overlays.append(idx))
+    with patch("app.snap.is_key_down", side_effect=lambda vk: vk in (VK_LBUTTON, VK_SHIFT)), \
+         patch("app.snap.get_foreground_hwnd", return_value=2), \
+         patch("app.snap.get_cursor_pos", return_value=(200, 200)):
+        ctrl._tick()  # 시작 기록
+        backend.rect = PixelRect(80, 100, 900, 700)  # 왼쪽 가장자리 리사이즈(폭 변화)
+        ctrl._tick()
+    assert overlays == []
+
+    # 버튼 해제
+    with patch("app.snap.is_key_down", return_value=False):
+        ctrl._tick()
+
+    # 정상 이동(폭·높이 동일, 위치 20px 이동) -> 오버레이 표시 -> Esc 취소 시 드롭해도 스냅 안 됨
+    backend.rect = PixelRect(100, 100, 900, 700)
+    backend.windows[1].rect = backend.rect
+    with patch("app.snap.is_key_down", side_effect=lambda vk: vk in (VK_LBUTTON, VK_SHIFT)), \
+         patch("app.snap.get_foreground_hwnd", return_value=2), \
+         patch("app.snap.get_cursor_pos", return_value=(200, 200)):
+        ctrl._tick()
+        backend.rect = PixelRect(120, 120, 920, 720)
+        ctrl._tick()
+    assert overlays == [0]
+
+    with patch("app.snap.is_key_down", side_effect=lambda vk: vk in (VK_LBUTTON, VK_SHIFT, VK_ESCAPE)):
+        ctrl._tick()
+    with patch("app.snap.is_key_down", return_value=False):
+        ctrl._tick()
+    assert backend.moved == []
+
+    # 정상 이동 후 드롭 -> 실제로 스냅 이동 호출됨 (동기 테스트 위해 Thread.start 패치)
+    overlays.clear()
+    backend.rect = PixelRect(100, 100, 900, 700)
+    backend.windows[1].rect = backend.rect
+    with patch("app.snap.is_key_down", side_effect=lambda vk: vk in (VK_LBUTTON, VK_SHIFT)), \
+         patch("app.snap.get_foreground_hwnd", return_value=2), \
+         patch("app.snap.get_cursor_pos", return_value=(1400, 300)):
+        ctrl._tick()
+        backend.rect = PixelRect(130, 130, 930, 730)
+        ctrl._tick()
+    assert overlays == [1]
+
+    with patch("app.snap.is_key_down", return_value=False), \
+         patch("threading.Thread.start", lambda self: self.run()):
+        ctrl._tick()
+    assert len(backend.moved) == 1
+    assert backend.moved[0] == (2, PixelRect(960, 0, 1920, 1040))
+
+
+def test_r1_maximized_and_half_snapped_drag_allowed_while_edge_and_corner_resize_rejected() -> None:
+    """R1 회귀: 최대화 창·Windows 반쪽 붙임 창 드래그(복원으로 크기 변경)는 스냅 허용, 한 변/모서리 리사이즈는 거부."""
+    _app()
+    mon = MonitorInfo(
+        index=0,
+        device_name=r"\\.\DISPLAY1",
+        is_primary=True,
+        work_rect=PixelRect(0, 0, 1920, 1040),
+        monitor_rect=PixelRect(0, 0, 1920, 1080),
+    )
+
+    class _R1Backend:
+        def __init__(self, start_rect: PixelRect) -> None:
+            self.rect = start_rect
+            self.moved: list[tuple[int, PixelRect]] = []
+            self.windows = [
+                LiveWindow(2, 200, "chrome.exe", "", "Chrome_WidgetWin_1", "Browser", start_rect, start_rect, 0),
+            ]
+
+        def get_own_pid(self) -> int:
+            return 9999
+
+        def is_window_alive(self, hwnd: int) -> bool:
+            return True
+
+        def is_window_hung(self, hwnd: int) -> bool:
+            return False
+
+        def restore_window(self, hwnd: int) -> WindowOpResult:
+            return WindowOpResult(ok=True)
+
+        def enumerate_monitors(self) -> list[MonitorInfo]:
+            return [mon]
+
+        def enumerate_windows(self, include_tool_windows: bool = False) -> list[LiveWindow]:
+            return list(self.windows)
+
+        def get_window_rects(self, hwnd: int):
+            return (self.rect, self.rect)
+
+        def move_and_show_window(
+            self, hwnd: int, target_rect: PixelRect, show_state: str, bring_to_front: bool = True, raise_zorder: bool = True
+        ):
+            self.moved.append((hwnd, target_rect))
+            return WindowOpResult(ok=True)
+
+        def minimize_window(self, hwnd: int):
+            return WindowOpResult(ok=True)
+
+    def _run_drag(start_rect: PixelRect, next_rect: PixelRect) -> tuple[list[int], list[tuple[int, PixelRect]]]:
+        cfg = AppConfig(snap_enabled=True, snap_template_id="split_2")
+        backend = _R1Backend(start_rect)
+        ctrl = MagneticSnapController(backend, lambda: cfg)
+        overlays: list[int] = []
+        ctrl.overlay_update.connect(lambda _m, _t, idx: overlays.append(idx))
+        with patch("app.snap.is_key_down", side_effect=lambda vk: vk in (VK_LBUTTON, VK_SHIFT)), \
+             patch("app.snap.get_foreground_hwnd", return_value=2), \
+             patch("app.snap.get_cursor_pos", return_value=(1400, 300)):
+            ctrl._tick()
+            backend.rect = next_rect
+            ctrl._tick()
+        with patch("app.snap.is_key_down", return_value=False), \
+             patch("threading.Thread.start", lambda self: self.run()):
+            ctrl._tick()
+        return overlays, backend.moved
+
+    # 1) 최대화 창 드래그 -> Windows가 원래 크기로 복원하며 네 변이 함께 이동 -> 스냅 허용
+    ov_max, mv_max = _run_drag(PixelRect(-8, -8, 1928, 1048), PixelRect(260, 24, 1260, 724))
+    assert ov_max == [1]
+    assert mv_max == [(2, PixelRect(960, 0, 1920, 1040))]
+
+    # 2) Windows 반쪽 붙임 창 드래그(대각선 복원 및 수직 하강 복원 모두) -> 스냅 허용
+    ov_half, mv_half = _run_drag(PixelRect(0, 0, 960, 1040), PixelRect(40, 28, 840, 628))
+    assert ov_half == [1]
+    assert len(mv_half) == 1
+
+    ov_half_down, mv_half_down = _run_drag(PixelRect(0, 0, 960, 1040), PixelRect(0, 32, 800, 632))
+    assert ov_half_down == [1]
+    assert len(mv_half_down) == 1
+
+    # 3) 한 변 리사이즈(좌/우/상/하) 및 모서리 리사이즈 -> 맞은편 변 고정 -> 스냅 거부
+    base = PixelRect(100, 100, 900, 700)
+    resize_cases = [
+        PixelRect(80, 100, 900, 700),    # 왼쪽 변
+        PixelRect(100, 100, 950, 700),   # 오른쪽 변
+        PixelRect(100, 75, 900, 700),    # 위쪽 변
+        PixelRect(100, 100, 900, 760),   # 아래쪽 변
+        PixelRect(130, 130, 900, 700),   # 왼쪽 위 모서리
+        PixelRect(100, 100, 960, 760),   # 오른쪽 아래 모서리
+    ]
+    for resized in resize_cases:
+        ov, mv = _run_drag(base, resized)
+        assert ov == [], f"resize should not show overlay: {resized}"
+        assert mv == [], f"resize should not snap: {resized}"
+
+
+def test_m13_capture_dialog_excludes_self_and_system_windows_even_with_tools() -> None:
+    """M13: 캡처 목록은 자체 창·작업표시줄·바탕화면을 항상 제외한다."""
+    _app()
+    theme = get_theme("dark")
+    mon = MonitorInfo(0, "\\\\.\\DISPLAY1", True, PixelRect(0, 0, 1920, 1040), PixelRect(0, 0, 1920, 1080))
+    own_pid = 4242
+    raw = [
+        LiveWindow(1, own_pid, "WindowSplit.exe", "", "Qt6QWindowIcon", "설정창", PixelRect(0, 0, 900, 700), PixelRect(0, 0, 900, 700), 0),
+        LiveWindow(2, 500, "explorer.exe", "", "Shell_TrayWnd", "작업표시줄", PixelRect(0, 1040, 1920, 1080), PixelRect(0, 1040, 1920, 1080), 0, is_tool_window=True),
+        LiveWindow(3, 500, "explorer.exe", "", "Progman", "바탕화면", PixelRect(0, 0, 1920, 1080), PixelRect(0, 0, 1920, 1080), 0, is_tool_window=True),
+        LiveWindow(4, 300, "Code.exe", "C:\\Apps\\Code.exe", "Chrome_WidgetWin_1", "VS Code", PixelRect(0, 0, 960, 1040), PixelRect(0, 0, 960, 1040), 0),
+    ]
+    cfg = AppConfig(include_tool_windows_experimental=True)
+    cfg.ensure_nine_slots()
+    cap = CaptureDialog(cfg, [mon], lambda _inc: raw, theme, own_pid=own_pid)
+    assert [w.hwnd for _, w in cap._row_checks] == [4]
+
+
+def test_m17_offscreen_pad_detection_and_m18_svg_qss_and_m4_m16_dialogs() -> None:
+    """M17, M18, m4, m16 회귀 테스트."""
+    _app()
+    theme = get_theme("dark")
+
+    # M17: 화면 밖 패드 감지
+    class _FakeScreen:
+        def availableGeometry(self) -> QRect:
+            return QRect(0, 0, 1920, 1040)
+
+    assert _is_rect_visible_on_screens(QRect(5000, 5000, 400, 380), [_FakeScreen()]) is False
+    assert _is_rect_visible_on_screens(QRect(100, 100, 400, 380), [_FakeScreen()]) is True
+
+    # M18: 체크·드롭다운 SVG 자산 실존 및 QSS 포함
+    qss = build_stylesheet(theme)
+    assert "check_white.svg" in qss
+    assert "chevron_down_dark.svg" in qss
+    assert (ROOT / "app" / "assets" / "check_white.svg").is_file()
+    assert (ROOT / "app" / "assets" / "chevron_down_dark.svg").is_file()
+    assert (ROOT / "app" / "assets" / "chevron_down_light.svg").is_file()
+
+    # m4: 진행창 reject(Esc) 시 cancel_requested 발신
+    prog = SwitchProgressDialog("편집 모드", theme)
+    cancelled = []
+    prog.cancel_requested.connect(lambda: cancelled.append(True))
+    prog.reject()
+    assert cancelled == [True]
+
+    # m16: 파괴적 확인창 기본 버튼 = 취소
+    dlg = ConfirmDialog("슬롯 비우기", "삭제할까요?", "슬롯 비우기", destructive=True, theme=theme)
+    assert dlg.cancel_btn.isDefault() is True
+    assert dlg.confirm_btn.isDefault() is False
+
+
+def test_n7_startup_promo_and_killswitch_quit_cleanly_inside_event_loop() -> None:
+    """n7 회귀: 시작 시 1회 팝업이 start()를 막지 않고 QTimer.singleShot(0)로 app.exec() 뒤 표시되며,
+    팝업 중 트레이 종료 또는 killswitch 수신 시 고아 프로세스 없이 이벤트 루프가 정상 종료된다."""
+    from app.storage import LoadResult
+    from app.updater import UpdateDecision
+    from main import SsakWindowSplitController
+
+    app = _app()
+    cfg = AppConfig(promo_mode=PROMO_MODE_ON_START, promo_snooze_date="")
+    cfg.ensure_nine_slots()
+
+    class _NoopBackend:
+        def get_own_pid(self) -> int:
+            return 9999
+
+        def enumerate_monitors(self) -> list[MonitorInfo]:
+            return [MonitorInfo(0, r"\\.\DISPLAY1", True, PixelRect(0, 0, 1920, 1040), PixelRect(0, 0, 1920, 1080))]
+
+        def enumerate_windows(self, include_tool_windows: bool = False) -> list[LiveWindow]:
+            return []
+
+        def get_window_rects(self, hwnd: int):
+            return None
+
+        def is_window_alive(self, hwnd: int) -> bool:
+            return False
+
+        def is_window_hung(self, hwnd: int) -> bool:
+            return False
+
+        def restore_window(self, hwnd: int) -> WindowOpResult:
+            return WindowOpResult(ok=True)
+
+        def move_and_show_window(self, *args, **kwargs) -> WindowOpResult:
+            return WindowOpResult(ok=True)
+
+        def minimize_window(self, hwnd: int) -> WindowOpResult:
+            return WindowOpResult(ok=True)
+
+    # 케이스 1: 시작 팝업 중 트레이 종료(request_quit) -> app.exec()가 정상 반환
+    promo_opened = []
+    orig_exec = ExitPromoDialog.exec
+
+    def _tracked_promo_exec(self_dlg):
+        promo_opened.append(True)
+        # 팝업이 열린 직후 트레이에서 종료를 누른 상황 시뮬레이션
+        QTimer.singleShot(10, ctrl.request_quit)
+        return orig_exec(self_dlg)
+
+    with patch("main.Win32Backend", return_value=_NoopBackend()), \
+         patch("main.load_config", return_value=LoadResult(config=cfg)), \
+         patch("main.fetch_promo_async"), \
+         patch("main.check_for_update_async"), \
+         patch("app.hotkeys.GlobalHotkeyManager.reload", return_value=[]), \
+         patch.object(ExitPromoDialog, "exec", _tracked_promo_exec):
+        ctrl = SsakWindowSplitController(app, start_minimized=True)
+        ctrl.start()
+        # start() 직후(app.exec() 진입 전)에는 팝업이 아직 열리지 않아야 함
+        assert promo_opened == []
+        # 안전 타임아웃(고아 루프 방지)
+        guard = QTimer()
+        guard.setSingleShot(True)
+        guard.timeout.connect(lambda: app.exit(99))
+        guard.start(2000)
+        rc = app.exec()
+        guard.stop()
+
+    assert promo_opened == [True]
+    assert rc == 0
+    assert ctrl._quitting is True
+
+    # 케이스 2: killswitch 수신 -> UpdateDialog 후 app.exec() 정상 종료
+    from app.ui.dialogs import UpdateDialog
+
+    cfg2 = AppConfig(promo_mode="off")
+    cfg2.ensure_nine_slots()
+    ks_opened = []
+    orig_upd_exec = UpdateDialog.exec
+
+    def _tracked_upd_exec(self_dlg):
+        ks_opened.append(True)
+        QTimer.singleShot(10, self_dlg.accept)
+        return orig_upd_exec(self_dlg)
+
+    with patch("main.Win32Backend", return_value=_NoopBackend()), \
+         patch("main.load_config", return_value=LoadResult(config=cfg2)), \
+         patch("main.fetch_promo_async"), \
+         patch("main.check_for_update_async"), \
+         patch("app.hotkeys.GlobalHotkeyManager.reload", return_value=[]), \
+         patch.object(UpdateDialog, "exec", _tracked_upd_exec):
+        ctrl2 = SsakWindowSplitController(app, start_minimized=True)
+        ctrl2.start()
+        ctrl2._on_update_result(
+            UpdateDecision(kind="killswitch", message="긴급 점검", latest="1.0.1"),
+            manual=False,
+        )
+        # singleShot(0)으로 지연되었으므로 아직 실행 전
+        assert ks_opened == []
+        guard2 = QTimer()
+        guard2.setSingleShot(True)
+        guard2.timeout.connect(lambda: app.exit(99))
+        guard2.start(2000)
+        rc2 = app.exec()
+        guard2.stop()
+
+    assert ks_opened == [True]
+    assert rc2 == 0
+    assert ctrl2._quitting is True

@@ -1,0 +1,740 @@
+"""싹싹김치 창분할 (SsakKimchi Window Split) — 메인 진입점 및 컨트롤러."""
+
+from __future__ import annotations
+
+import os
+import sys
+
+from PySide6.QtCore import QObject, QRect, QTimer, Qt, Signal
+from PySide6.QtGui import QGuiApplication
+from PySide6.QtNetwork import QLocalServer, QLocalSocket
+from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
+
+from app import APP_NAME, APP_VERSION, IPC_SERVER_NAME, MUTEX_NAME
+from app.autostart import set_autostart_enabled
+from app.hotkeys import GlobalHotkeyManager
+from app.matcher import is_protected_window
+from app.models import (
+    PAD_LAYOUT_GRID,
+    PAD_LAYOUT_STRIP,
+    PAD_MODE_PINNED,
+    PAD_MODE_POPUP,
+    PROMO_MODE_ON_EXIT,
+    PROMO_MODE_ON_START,
+    AppConfig,
+)
+from app.monitor import topology_key
+from app.promo import PromoInfo, fetch_promo_async, load_cached_promo, should_show_promo, today_iso
+from app.snap import AutoPlaceWatcher, MagneticSnapController
+from app.storage import load_config, save_config
+from app.switcher import SwitchIssue, SwitchReport, SwitchWorker, WorkspaceSwitcher
+from app.ui.capture_dialog import CaptureDialog
+from app.ui.dialogs import (
+    ConfirmDialog,
+    ErrorReportDialog,
+    ExitPromoDialog,
+    SwitchProgressDialog,
+    UpdateDialog,
+)
+from app.ui.icons import make_app_icon
+from app.ui.pad import VirtualPadWindow
+from app.ui.settings import SettingsWindow
+from app.ui.snap_overlay import SnapOverlayWindow
+from app.ui.theme import asset_path, build_stylesheet, get_theme, init_app_font
+from app.ui.tray import TrayController
+from app.updater import UpdateDecision, check_for_update_async
+from app.win32_api import NamedMutex, Win32Backend, set_dpi_awareness_v2
+
+
+class _AsyncBridge(QObject):
+    """백그라운드 스레드 결과를 Qt 메인 스레드로 안전하게 마샬링."""
+
+    update_ready = Signal(object, bool)  # (UpdateDecision, manual)
+    promo_ready = Signal(object)  # (PromoInfo)
+
+
+def _notify_running_instance() -> bool:
+    sock = QLocalSocket()
+    sock.connectToServer(IPC_SERVER_NAME)
+    if sock.waitForConnected(600):
+        try:
+            sock.write(b"show_pad")
+            sock.flush()
+            sock.waitForBytesWritten(600)
+        finally:
+            sock.disconnectFromServer()
+        return True
+    return False
+
+
+def _is_rect_visible_on_screens(rect: QRect, screens) -> bool:
+    """창 사각형이 현재 연결된 모니터 중 하나와 최소 40×40px 이상 겹치는지 확인한다."""
+    for scr in screens:
+        avail = scr.availableGeometry()
+        inter = rect.intersected(avail)
+        if inter.width() >= 40 and inter.height() >= 40:
+            return True
+    return False
+
+
+def _run_self_check() -> int:
+    """CI/패키징 검증용 헤드리스 자가 점검 (창 이동·전역 단축키 등록 없음)."""
+    for fname in ("check_white.svg", "chevron_down_dark.svg", "chevron_down_light.svg", "app_icon.ico"):
+        p = asset_path(fname)
+        if not os.path.isfile(p):
+            sys.stderr.write(f"Missing asset: {p}\n")
+            return 2
+    cfg = AppConfig()
+    cfg.ensure_nine_slots()
+    rt = AppConfig.from_dict(cfg.to_dict())
+    if len(rt.slots) != 9:
+        sys.stderr.write("Config slot roundtrip failed\n")
+        return 3
+    qss = build_stylesheet(get_theme("dark"))
+    if "check_white.svg" not in qss or "chevron_down_dark.svg" not in qss:
+        sys.stderr.write("Stylesheet missing SVG indicators\n")
+        return 4
+    return 0
+
+
+class SsakWindowSplitController(QObject):
+    """앱 전체 생명주기·UI·전환·단축키·자석 스냅·트레이 조율 컨트롤러."""
+
+    def __init__(self, qt_app: QApplication, start_minimized: bool = False) -> None:
+        super().__init__()
+        self._app = qt_app
+        self._start_minimized = start_minimized
+        self._backend = Win32Backend()
+        self._switcher = WorkspaceSwitcher(self._backend)
+        self._bridge = _AsyncBridge(self)
+        self._bridge.update_ready.connect(self._on_update_result)
+        self._bridge.promo_ready.connect(self._on_promo_loaded)
+
+        # 설정 로드 (일시 잠금 시 덮어쓰기 방지, 손상 시 백업 성공 후에만 복구)
+        load_res = load_config()
+        self._config = load_res.config
+        self._save_locked = load_res.save_locked
+        self._read_locked_detail = load_res.error_detail if load_res.read_locked else ""
+        self._recovered_notice = load_res.backup_path if load_res.recovered_from_corrupt else ""
+
+        self._theme = get_theme(self._config.theme)
+        init_app_font(self._app)
+        self._app.setStyleSheet(build_stylesheet(self._theme))
+
+        self._monitors = self._backend.enumerate_monitors()
+        self._topo = topology_key(self._monitors)
+        self._active_slot_id = 0
+        self._promo_info: PromoInfo = load_cached_promo()
+        self._active_worker: SwitchWorker | None = None
+        self._progress_dialog: SwitchProgressDialog | None = None
+        self._capture_dialog: CaptureDialog | None = None
+        self._active_modal: QDialog | None = None
+        self._quitting = False
+
+        # UI 구성
+        self._pad = VirtualPadWindow(self._config, self._theme, self._topo)
+        if self._config.pad_position:
+            self._pad.move(self._config.pad_position[0], self._config.pad_position[1])
+        self._ensure_pad_on_screen()
+
+        self._settings = SettingsWindow(self._config, self._monitors, self._theme)
+        self._snap_overlay = SnapOverlayWindow(self._theme)
+        self._tray = TrayController(self)
+
+        # 시스템 서비스 구성
+        self._hotkeys = GlobalHotkeyManager(self)
+        self._hotkeys.install_filter(self._app)
+        self._snap = MagneticSnapController(self._backend, lambda: self._config, self)
+        self._auto_place = AutoPlaceWatcher(self._backend, lambda: self._config, self)
+
+        # 단일 인스턴스 IPC 서버
+        QLocalServer.removeServer(IPC_SERVER_NAME)
+        self._ipc = QLocalServer(self)
+        self._ipc.listen(IPC_SERVER_NAME)
+        self._ipc.newConnection.connect(self._on_ipc_message)
+
+        self._wire_signals()
+
+    def _wire_signals(self) -> None:
+        # 가상 패드
+        self._pad.slot_switch_requested.connect(self.switch_slot)
+        self._pad.slot_capture_requested.connect(self.open_capture_dialog)
+        self._pad.slot_edit_requested.connect(self._open_settings_on_slot)
+        self._pad.slot_clear_requested.connect(self._confirm_clear_slot)
+        self._pad.open_settings_requested.connect(self.open_settings)
+        self._pad.toggle_layout_requested.connect(self._toggle_pad_layout)
+        self._pad.toggle_mode_requested.connect(self._toggle_pad_mode)
+        self._pad.hide_requested.connect(self._hide_pad_to_tray)
+        self._pad.position_changed.connect(self._save_pad_position)
+
+        # 설정창
+        self._settings.config_changed.connect(self._persist_and_refresh)
+        self._settings.capture_slot_requested.connect(self.open_capture_dialog)
+        self._settings.switch_slot_requested.connect(self.switch_slot)
+        self._settings.hotkeys_reload_requested.connect(lambda: self._reload_hotkeys(silent=False))
+        self._settings.theme_changed.connect(self._apply_theme)
+        self._settings.autostart_toggled.connect(self._handle_autostart_toggle)
+        self._settings.check_update_requested.connect(lambda: self._check_update(manual=True))
+        self._settings.open_pad_requested.connect(self.show_pad)
+
+        # 트레이
+        self._tray.toggle_pad_requested.connect(self.toggle_pad)
+        self._tray.reset_pad_position_requested.connect(self.reset_pad_position)
+        self._tray.open_settings_requested.connect(self.open_settings)
+        self._tray.switch_slot_requested.connect(self.switch_slot)
+        self._tray.toggle_snap_requested.connect(self._toggle_snap_from_tray)
+        self._tray.quit_requested.connect(self.request_quit)
+
+        # 전역 단축키
+        self._hotkeys.slot_triggered.connect(self.switch_slot)
+        self._hotkeys.popup_triggered.connect(self.toggle_pad)
+
+        # 자석 스냅 & 자동 배치
+        self._snap.overlay_update.connect(self._snap_overlay.set_state)
+        self._snap.overlay_hide.connect(self._snap_overlay.hide)
+        self._snap.snapped_toast.connect(self._notify_toast)
+        self._auto_place.auto_placed_toast.connect(self._notify_toast)
+
+        # M17: 모니터 분리 시 화면 밖에 남은 패드를 주 모니터로 복귀
+        self._app.screenRemoved.connect(self._on_screen_removed)
+        self._app.aboutToQuit.connect(self.cleanup_resources)
+
+    def start(self) -> None:
+        self._tray.show()
+        self._tray.rebuild_menu(self._config, self._topo)
+        self._reload_hotkeys(silent=True)
+        self._snap.start()
+        self._auto_place.start()
+
+        fetch_promo_async(on_loaded=lambda info: self._bridge.promo_ready.emit(info))
+        self._check_update(manual=False)
+
+        if not self._start_minimized:
+            self.show_pad()
+
+        if self._read_locked_detail:
+            self._notify_toast(
+                "기존 설정 파일을 일시적으로 읽지 못해 덮어쓰기 보호 모드(저장 잠금)로 시작했습니다.",
+                is_warning=True,
+            )
+        elif self._recovered_notice:
+            self._notify_toast(
+                "손상된 이전 설정을 백업(.bak)하고 기본 설정으로 안전 복구했습니다.",
+                is_warning=True,
+            )
+
+        # n7: 시작 시 1회 팝업을 app.exec() 진입 이후로 지연해 팝업 중 트레이 종료 시 고아 프로세스 방지
+        if should_show_promo(self._config, PROMO_MODE_ON_START) and self._promo_info.enabled:
+            QTimer.singleShot(0, self._show_startup_promo_if_needed)
+
+    def _show_startup_promo_if_needed(self) -> None:
+        if self._quitting:
+            return
+        if should_show_promo(self._config, PROMO_MODE_ON_START) and self._promo_info.enabled:
+            self._show_promo_dialog(trigger=PROMO_MODE_ON_START)
+
+    def _on_ipc_message(self) -> None:
+        conn = self._ipc.nextPendingConnection()
+        if conn is not None:
+            conn.waitForReadyRead(300)
+            conn.disconnectFromServer()
+        self.show_pad()
+
+    def _on_screen_removed(self, _screen) -> None:
+        self._refresh_monitors()
+        self._ensure_pad_on_screen()
+
+    def _ensure_pad_on_screen(self, force_center: bool = False) -> bool:
+        """M17: 패드가 어느 화면에도 걸치지 않으면 주 모니터 안으로 안전하게 이동한다."""
+        screens = QGuiApplication.screens()
+        if not screens:
+            return False
+        self._pad.adjustSize()
+        pad_rect = self._pad.frameGeometry()
+        if not force_center and _is_rect_visible_on_screens(pad_rect, screens):
+            return False
+
+        primary = QGuiApplication.primaryScreen() or screens[0]
+        avail = primary.availableGeometry()
+        w = max(160, pad_rect.width())
+        h = max(120, pad_rect.height())
+        nx = avail.left() + max(16, (avail.width() - w) // 2)
+        ny = avail.top() + max(16, (avail.height() - h) // 2)
+        self._pad.move(nx, ny)
+        self._config.pad_position = [nx, ny]
+        return True
+
+    def reset_pad_position(self) -> None:
+        self._ensure_pad_on_screen(force_center=True)
+        self._safe_save_config()
+        self.show_pad()
+        self._notify_toast("가상 패드를 주 모니터 중앙으로 이동했습니다.")
+
+    def show_pad(self) -> None:
+        self._refresh_monitors()
+        if self._ensure_pad_on_screen():
+            self._safe_save_config()
+        self._pad.show()
+        self._pad.raise_()
+        self._pad.activateWindow()
+
+    def toggle_pad(self) -> None:
+        if self._pad.isVisible():
+            self._pad.hide()
+        else:
+            self.show_pad()
+
+    def _hide_pad_to_tray(self) -> None:
+        self._pad.hide()
+        if not self._config.close_to_tray_noticed:
+            self._config.close_to_tray_noticed = True
+            self._safe_save_config()
+            hk = self._config.popup_hotkey or "트레이 아이콘"
+            self._tray.show_balloon(
+                APP_NAME,
+                f"트레이에서 계속 실행 중입니다. {hk} 또는 트레이 아이콘으로 다시 열 수 있습니다.",
+            )
+
+    def open_settings(self) -> None:
+        self._refresh_monitors()
+        self._settings.refresh_all(self._config, self._monitors, self._theme)
+        self._settings.show()
+        self._settings.raise_()
+        self._settings.activateWindow()
+
+    def _open_settings_on_slot(self, slot_id: int) -> None:
+        self.open_settings()
+        self._settings.select_page(0)
+        self._settings.select_slot(slot_id)
+
+    def open_capture_dialog(self, slot_id: int = 1) -> None:
+        # m3: 모달 중복 열림 방지 — 이미 열려 있으면 기존 창을 앞으로 올림
+        if self._capture_dialog is not None and self._capture_dialog.isVisible():
+            self._capture_dialog.raise_()
+            self._capture_dialog.activateWindow()
+            return
+
+        self._refresh_monitors()
+        own_pid = self._backend.get_own_pid()
+
+        def _filtered_windows(inc_tools: bool):
+            return [
+                w
+                for w in self._backend.enumerate_windows(include_tool_windows=inc_tools)
+                if not is_protected_window(w, own_pid)
+            ]
+
+        dlg = CaptureDialog(
+            config=self._config,
+            monitors=self._monitors,
+            windows_provider=_filtered_windows,
+            theme=self._theme,
+            initial_slot_id=slot_id,
+            own_pid=own_pid,
+            parent=self._settings if self._settings.isVisible() else self._pad,
+        )
+        self._capture_dialog = dlg
+        try:
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                slot = self._config.get_slot(dlg.result_slot_id)
+                slot.name = dlg.result_slot_name
+                slot.icon = dlg.result_icon
+                slot.accent = dlg.result_accent
+                slot.set_rules_for_topology(self._topo, dlg.result_rules)
+                self._persist_and_refresh()
+                self._notify_toast(
+                    f"슬롯 {slot.slot_id}('{slot.name}')에 창 {len(dlg.result_rules)}개 배치를 저장했습니다."
+                )
+        finally:
+            self._capture_dialog = None
+
+    def switch_slot(self, slot_id: int) -> None:
+        if self._active_worker is not None and self._active_worker.isRunning():
+            self._notify_toast("이미 작업공간을 전환하는 중입니다. 잠시만 기다려 주세요.", is_warning=True)
+            return
+
+        self._refresh_monitors()
+        slot = self._config.get_slot(slot_id)
+        if slot.active_rule_count(self._topo) == 0:
+            self.open_capture_dialog(slot_id)
+            return
+
+        # M15: 전환 중에는 자동 배치 감시를 일시 정지해 충돌 방지
+        self._auto_place.set_paused(True)
+        worker = SwitchWorker(self._switcher, slot, self._config)
+        self._active_worker = worker
+
+        prog = SwitchProgressDialog(slot.name or f"슬롯 {slot_id}", self._theme)
+        self._progress_dialog = prog
+        prog.cancel_requested.connect(worker.request_cancel)
+        worker.progress_changed.connect(prog.update_progress)
+        worker.finished_report.connect(self._on_switch_finished)
+        prog.show()
+        worker.start()
+
+    def _on_switch_finished(self, report: SwitchReport) -> None:
+        if self._progress_dialog is not None:
+            self._progress_dialog.finish_and_close()
+            self._progress_dialog.deleteLater()
+            self._progress_dialog = None
+        if self._active_worker is not None:
+            self._active_worker.wait(1500)
+            self._active_worker.deleteLater()
+            self._active_worker = None
+
+        # M15: 전환으로 새로 열린 창을 seen에 기록한 뒤 자동 배치 감시 재개
+        try:
+            current_wins = self._backend.enumerate_windows(include_tool_windows=False)
+            self._auto_place.mark_seen([w.hwnd for w in current_wins])
+        except Exception:
+            pass
+        self._auto_place.set_paused(False)
+
+        if not report.cancelled:
+            self._active_slot_id = report.slot_id
+            self._pad.refresh(self._config, self._theme, self._topo, self._active_slot_id)
+
+        self._notify_toast(report.summary_text(), is_warning=report.has_issues or report.cancelled)
+
+        if report.has_issues and not report.cancelled:
+            err_dlg = ErrorReportDialog(
+                title=f"'{report.slot_name}' 전환 중 확인이 필요한 항목",
+                summary=report.summary_text(),
+                issues=report.issues,
+                theme=self._theme,
+                can_retry=True,
+                parent=self._settings if self._settings.isVisible() else None,
+            )
+            err_dlg.retry_requested.connect(lambda sid=report.slot_id: self.switch_slot(sid))
+            err_dlg.exec()
+
+    def _confirm_clear_slot(self, slot_id: int) -> None:
+        slot = self._config.get_slot(slot_id)
+        dlg = ConfirmDialog(
+            title=f"슬롯 {slot_id} 비우기",
+            message=f"슬롯 {slot_id}('{slot.name or f'슬롯 {slot_id}'}')의 저장된 배치를 모두 삭제할까요?",
+            confirm_label="슬롯 비우기",
+            destructive=True,
+            theme=self._theme,
+            parent=self._pad,
+        )
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            slot.layouts_by_topology.clear()
+            slot.name = ""
+            self._persist_and_refresh()
+            self._notify_toast(f"슬롯 {slot_id}을 비웠습니다.")
+
+    def _toggle_pad_layout(self) -> None:
+        self._config.pad_layout = (
+            PAD_LAYOUT_STRIP if self._config.pad_layout == PAD_LAYOUT_GRID else PAD_LAYOUT_GRID
+        )
+        self._persist_and_refresh()
+
+    def _toggle_pad_mode(self) -> None:
+        self._config.pad_mode = (
+            PAD_MODE_POPUP if self._config.pad_mode == PAD_MODE_PINNED else PAD_MODE_PINNED
+        )
+        self._persist_and_refresh()
+
+    def _toggle_snap_from_tray(self, enabled: bool) -> None:
+        self._config.snap_enabled = enabled
+        self._persist_and_refresh()
+        self._notify_toast("자석 스냅을 켰습니다 (Shift+드래그)." if enabled else "자석 스냅을 껐습니다.")
+
+    def _save_pad_position(self, x: int, y: int) -> None:
+        self._config.pad_position = [x, y]
+        self._safe_save_config()
+
+    def _refresh_monitors(self) -> None:
+        self._monitors = self._backend.enumerate_monitors()
+        self._topo = topology_key(self._monitors)
+
+    def _safe_save_config(self) -> bool:
+        """M16: 저장 잠금 보호 및 저장 실패(OSError) 시 사용자에게 명확한 실패창을 표시한다."""
+        if self._save_locked:
+            self._notify_toast(
+                "설정 파일 읽기 잠금 상태라 기존 설정 보호를 위해 자동 저장이 보류되었습니다.",
+                is_warning=True,
+            )
+            return False
+        try:
+            save_config(self._config)
+            return True
+        except OSError as exc:
+            ErrorReportDialog(
+                title="설정을 저장하지 못했습니다",
+                summary="설정 파일(config.json)을 기록하는 중 오류가 발생했습니다.",
+                issues=[
+                    SwitchIssue(
+                        app_label="설정 저장",
+                        reason_title="설정 파일 쓰기에 실패했습니다",
+                        cause="디스크 용량 부족, 읽기 전용 권한 또는 백신/동기화 프로그램 잠금이 원인일 수 있습니다.",
+                        action_hint="%APPDATA%\\SsakKimchi\\WindowSplit 폴더의 쓰기 권한과 남은 용량을 확인한 뒤 다시 시도해 주세요.",
+                        technical_detail=f"{type(exc).__name__}: {exc}",
+                    )
+                ],
+                theme=self._theme,
+                can_retry=False,
+                parent=self._settings if self._settings.isVisible() else None,
+            ).exec()
+            return False
+
+    def _persist_and_refresh(self) -> None:
+        self._safe_save_config()
+        self._pad.refresh(self._config, self._theme, self._topo, self._active_slot_id)
+        if self._settings.isVisible():
+            self._settings.refresh_all(self._config, self._monitors, self._theme)
+        self._tray.rebuild_menu(self._config, self._topo)
+
+    def _apply_theme(self, theme_name: str) -> None:
+        self._theme = get_theme(theme_name)
+        self._app.setStyleSheet(build_stylesheet(self._theme))
+        self._snap_overlay.apply_theme(self._theme)
+        self._pad.refresh(self._config, self._theme, self._topo, self._active_slot_id)
+        self._settings.refresh_all(self._config, self._monitors, self._theme)
+
+    def _reload_hotkeys(self, silent: bool = False) -> None:
+        slot_map = {s.slot_id: s.hotkey for s in self._config.slots}
+        conflicts = self._hotkeys.reload(slot_map, self._config.popup_hotkey)
+        if not conflicts:
+            return
+        if silent:
+            # m14: 시작 시 충돌을 숨기지 않고 가벼운 안내(토스트/트레이)로 알림
+            first = conflicts[0]
+            extra = f" 외 {len(conflicts) - 1}건" if len(conflicts) > 1 else ""
+            self._notify_toast(
+                f"전역 단축키 충돌 감지: {first.target_label}({first.shortcut}){extra} — 설정에서 변경할 수 있습니다.",
+                is_warning=True,
+            )
+            return
+
+        issues = [
+            SwitchIssue(
+                app_label=c.target_label,
+                reason_title=f"{c.target_label} 단축키({c.shortcut}) 등록 실패",
+                cause=c.reason,
+                action_hint="설정 → 단축키 탭에서 다른 키 조합으로 변경하거나 비워서 끌 수 있습니다.",
+                technical_detail=f"shortcut={c.shortcut}",
+            )
+            for c in conflicts
+        ]
+        ErrorReportDialog(
+            title="전역 단축키 충돌 감지",
+            summary="일부 단축키가 다른 프로그램과 겹쳐 등록되지 않았습니다.",
+            issues=issues,
+            theme=self._theme,
+            can_retry=False,
+            parent=self._settings if self._settings.isVisible() else None,
+        ).exec()
+
+    def _handle_autostart_toggle(self, enabled: bool) -> None:
+        ok, err = set_autostart_enabled(enabled)
+        if ok:
+            self._config.start_with_windows = enabled
+            self._safe_save_config()
+            self._notify_toast(
+                "Windows 로그인 시 자동 실행을 등록했습니다." if enabled else "자동 실행 등록을 해제했습니다."
+            )
+        else:
+            self._settings.refresh_all(self._config, self._monitors, self._theme)
+            ErrorReportDialog(
+                title="시작 프로그램 설정 실패",
+                summary="Windows 자동 실행 레지스트리를 변경하지 못했습니다.",
+                issues=[
+                    SwitchIssue(
+                        app_label="Windows 시작 프로그램",
+                        reason_title="자동 실행 설정을 저장하지 못했습니다",
+                        cause=err,
+                        action_hint="보안 프로그램 차단 여부를 확인한 뒤 다시 시도해 주세요.",
+                    )
+                ],
+                theme=self._theme,
+                can_retry=False,
+                parent=self._settings,
+            ).exec()
+
+    def _check_update(self, manual: bool) -> None:
+        check_for_update_async(
+            current=APP_VERSION,
+            on_result=lambda dec: self._bridge.update_ready.emit(dec, manual),
+        )
+
+    def _on_update_result(self, decision: UpdateDecision, manual: bool) -> None:
+        if self._quitting:
+            return
+        # m20: 로그인 최소화 시작 시 새 버전 알림은 모달 대신 트레이 알림으로 조용히 안내
+        if (
+            self._start_minimized
+            and not manual
+            and decision.kind == "new_version"
+            and not self._settings.isVisible()
+            and not self._pad.isVisible()
+        ):
+            self._tray.show_balloon(
+                f"{APP_NAME} 업데이트 안내",
+                f"새 버전 v{decision.latest}이 출시되었습니다. 설정 → 업데이트 확인에서 내려받을 수 있습니다.",
+            )
+            return
+
+        if decision.kind == "killswitch":
+            # n7/m20: app.exec() 이벤트 루프 안에서 안내 후 안전하게 종료
+            QTimer.singleShot(0, lambda d=decision: self._show_killswitch_and_quit(d))
+            return
+
+        if decision.kind in ("force_update", "new_version") or manual:
+            dlg = UpdateDialog(
+                decision,
+                APP_VERSION,
+                self._theme,
+                parent=self._settings if self._settings.isVisible() else None,
+            )
+            self._active_modal = dlg
+            try:
+                dlg.exec()
+            finally:
+                if self._active_modal is dlg:
+                    self._active_modal = None
+
+    def _show_killswitch_and_quit(self, decision: UpdateDecision) -> None:
+        if self._quitting:
+            return
+        dlg = UpdateDialog(
+            decision,
+            APP_VERSION,
+            self._theme,
+            parent=self._settings if self._settings.isVisible() else None,
+        )
+        self._active_modal = dlg
+        try:
+            dlg.exec()
+        finally:
+            if self._active_modal is dlg:
+                self._active_modal = None
+        self._quit_immediately()
+
+    def _on_promo_loaded(self, info: PromoInfo) -> None:
+        self._promo_info = info
+
+    def _show_promo_dialog(self, trigger: str = PROMO_MODE_ON_EXIT) -> None:
+        def _snooze() -> None:
+            self._config.promo_snooze_date = today_iso()
+            self._safe_save_config()
+
+        dlg = ExitPromoDialog(
+            promo=self._promo_info,
+            theme=self._theme,
+            on_snooze_today=_snooze,
+            trigger=trigger,
+        )
+        self._active_modal = dlg
+        try:
+            dlg.exec()
+        finally:
+            if self._active_modal is dlg:
+                self._active_modal = None
+
+    def _close_active_modal(self) -> None:
+        dlg = self._active_modal
+        if dlg is not None:
+            try:
+                dlg.reject()
+            except Exception:
+                pass
+        active = self._app.activeModalWidget()
+        if active is not None and active is not dlg:
+            try:
+                active.close()
+            except Exception:
+                pass
+
+    def _notify_toast(self, message: str, is_warning: bool = False) -> None:
+        shown = False
+        if self._pad.isVisible():
+            self._pad.show_toast(message, is_warning=is_warning)
+            shown = True
+        if self._settings.isVisible():
+            self._settings.show_toast(message, is_warning=is_warning)
+            shown = True
+        # m14: 패드와 설정창이 모두 닫혀 있을 때는 트레이 알림으로 전달
+        if not shown:
+            self._tray.show_balloon(APP_NAME, message, is_warning=is_warning)
+
+    def _quit_immediately(self) -> None:
+        if self._quitting:
+            return
+        self._quitting = True
+        self._close_active_modal()
+        self.cleanup_resources()
+        self._app.quit()
+        QTimer.singleShot(0, self._app.quit)
+
+    def request_quit(self) -> None:
+        if self._quitting:
+            return
+        self._quitting = True
+        had_modal = self._active_modal is not None
+        self._close_active_modal()
+        if (
+            not had_modal
+            and should_show_promo(self._config, PROMO_MODE_ON_EXIT)
+            and self._promo_info.enabled
+        ):
+            self._show_promo_dialog(trigger=PROMO_MODE_ON_EXIT)
+        self.cleanup_resources()
+        self._app.quit()
+        QTimer.singleShot(0, self._app.quit)
+
+    def cleanup_resources(self) -> None:
+        self._snap.stop()
+        self._auto_place.stop()
+        self._snap_overlay.hide()
+        self._hotkeys.unregister_all()
+        self._hotkeys.uninstall_filter(self._app)
+        self._tray.hide()
+        if self._active_worker is not None and self._active_worker.isRunning():
+            self._active_worker.request_cancel()
+            self._active_worker.wait(5000)
+
+
+def main() -> int:
+    if "--self-check" in sys.argv:
+        return _run_self_check()
+
+    set_dpi_awareness_v2()
+
+    QGuiApplication.setHighDpiScaleFactorRoundingPolicy(
+        Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
+    )
+    app = QApplication(sys.argv)
+    app.setApplicationName(APP_NAME)
+    app.setApplicationDisplayName(APP_NAME)
+    app.setApplicationVersion(APP_VERSION)
+    app.setWindowIcon(make_app_icon(64))
+    app.setQuitOnLastWindowClosed(False)
+
+    # 단일 인스턴스 보장 (Local\ Named Mutex + IPC 기존 창 활성화)
+    mutex = NamedMutex(MUTEX_NAME)
+    if not mutex.acquire():
+        if not _notify_running_instance():
+            # m11: 기존 인스턴스와 통신할 수 없을 때 무반응 종료 대신 안내창 표시
+            QMessageBox.information(
+                None,
+                APP_NAME,
+                f"{APP_NAME}이(가) 이미 실행 중입니다.\n"
+                "시스템 트레이에서 아이콘을 확인하거나, 응답이 없다면 작업 관리자에서 기존 프로세스를 종료한 뒤 다시 실행해 주세요.",
+            )
+        return 0
+
+    try:
+        start_minimized = "--minimized" in sys.argv
+        controller = SsakWindowSplitController(app, start_minimized=start_minimized)
+        controller.start()
+        if controller._quitting:
+            return 0
+        return app.exec()
+    finally:
+        mutex.release()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
