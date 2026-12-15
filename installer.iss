@@ -1,0 +1,57 @@
+; Inno Setup script for 싹싹김치 창분할 (SsakKimchi Window Split) — onedir 배포본
+#define MyAppName "싹싹김치 창분할"
+#define MyAppEnName "SsakKimchi Window Split"
+#define MyAppVersion "1.0.0"
+#define MyAppPublisher "싹싹김치 (SsakSsak Kimchi)"
+#define MyAppURL "https://www.ssakkimchi.com"
+#define MyAppExeName "SsakKimchiWindowSplit.exe"
+
+[Setup]
+AppId={{8F54A3E1-9F67-4B8D-A90E-7D6C4A19E3B2}
+AppName={#MyAppName}
+AppVersion={#MyAppVersion}
+AppPublisher={#MyAppPublisher}
+AppPublisherURL={#MyAppURL}
+AppSupportURL=https://github.com/gyqls051-arch/ssakssak-window-split/releases
+AppMutex=Local\SsakKimchi_WindowSplit_SingleInstance_v1
+DefaultDirName={localappdata}\SsakKimchi\WindowSplit
+DefaultGroupName={#MyAppName}
+DisableProgramGroupPage=yes
+LicenseFile=FREEWARE_LICENSE.txt
+SetupIconFile=app\assets\app_icon.ico
+UninstallDisplayIcon={app}\{#MyAppExeName}
+PrivilegesRequired=lowest
+OutputDir=dist
+OutputBaseFilename=SsakKimchiWindowSplit-Setup
+Compression=lzma2
+SolidCompression=yes
+WizardStyle=modern
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+
+[Languages]
+Name: "korean"; MessagesFile: "compiler:Languages\Korean.isl"
+
+[Tasks]
+Name: "desktopicon"; Description: "바탕 화면에 바로 가기 만들기"; GroupDescription: "추가 아이콘:"
+
+[InstallDelete]
+; n13: 업데이트 설치 시 이전 버전 _internal 잔여 DLL 정리
+Type: filesandordirs; Name: "{app}\_internal"
+
+[Files]
+Source: "dist\SsakKimchiWindowSplit\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "FREEWARE_LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "LICENSES\*"; DestDir: "{app}\LICENSES"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+[Registry]
+; 앱 제거 시 사용자가 등록한 Windows 자동 실행 항목도 함께 정리
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "SsakKimchiWindowSplit"; Flags: dontcreatekey uninsdeletevalue
+
+[Icons]
+Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
+
+[Run]
+Filename: "{app}\{#MyAppExeName}"; Description: "{#MyAppName} 지금 실행"; Flags: nowait postinstall skipifsilent

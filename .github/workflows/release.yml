@@ -1,0 +1,138 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build Windows onedir package, installer, portable zip, checksums and draft release
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Verify tag matches APP_VERSION and installer.iss
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}" -replace '^v',''
+          $app = (Select-String -Path app/__init__.py -Pattern 'APP_VERSION\s*=\s*"([^"]+)"').Matches.Groups[1].Value
+          $iss = (Select-String -Path installer.iss -Pattern '#define MyAppVersion "([^"]+)"').Matches.Groups[1].Value
+          if ($tag -ne $app -or $tag -ne $iss) {
+            throw "Version mismatch: tag=$tag app/__init__.py=$app installer.iss=$iss"
+          }
+
+      - name: Install pinned dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pyinstaller==6.21.0 pytest==8.4.2
+          pip install -r requirements.txt
+
+      - name: Run unit tests
+        shell: pwsh
+        run: |
+          $env:QT_QPA_PLATFORM = "offscreen"
+          $env:PYTHONDONTWRITEBYTECODE = "1"
+          pytest -o cache_dir=$env:TEMP/pytest_window_split -q
+
+      - name: Build onedir distribution (LGPL-3.0 compliant)
+        run: pyinstaller --noconfirm build.spec
+
+      - name: Smoke test built onedir executable
+        shell: pwsh
+        run: |
+          $exe = "dist/SsakKimchiWindowSplit/SsakKimchiWindowSplit.exe"
+          if (-not (Test-Path $exe)) { throw "Built executable missing: $exe" }
+          if (-not (Test-Path "dist/SsakKimchiWindowSplit/THIRD_PARTY_NOTICES.md")) {
+            throw "THIRD_PARTY_NOTICES.md missing at portable root"
+          }
+          if (-not (Test-Path "dist/SsakKimchiWindowSplit/LICENSES/LGPL-3.0.txt")) {
+            throw "LGPL-3.0.txt missing at portable root LICENSES/"
+          }
+          if (-not (Test-Path "dist/SsakKimchiWindowSplit/_internal/LICENSES/LGPL-3.0.txt")) {
+            throw "LGPL-3.0.txt missing in onedir _internal bundle"
+          }
+          $env:QT_QPA_PLATFORM = "offscreen"
+          $p = Start-Process -FilePath $exe -ArgumentList "--self-check" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Built executable self-check failed with code $($p.ExitCode)" }
+
+      - name: Package portable onedir ZIP
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path "dist/SsakKimchiWindowSplit/LICENSES" -Force | Out-Null
+          Copy-Item -Path "FREEWARE_LICENSE.txt", "THIRD_PARTY_NOTICES.md" -Destination "dist/SsakKimchiWindowSplit/" -Force
+          Copy-Item -Path "LICENSES/*" -Destination "dist/SsakKimchiWindowSplit/LICENSES/" -Force
+          Compress-Archive -Path "dist/SsakKimchiWindowSplit/*" -DestinationPath "dist/SsakKimchiWindowSplit-Portable.zip" -Force
+
+      - name: Install pinned Inno Setup and build Setup.exe
+        shell: pwsh
+        run: |
+          choco install innosetup --version=6.7.1 --allow-downgrade -y --no-progress
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer.iss
+
+      - name: Generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $files = @(
+            "dist/SsakKimchiWindowSplit-Setup.exe",
+            "dist/SsakKimchiWindowSplit-Portable.zip"
+          )
+          $lines = foreach ($f in $files) {
+            $h = (Get-FileHash -Algorithm SHA256 -Path $f).Hash.ToLower()
+            "$h  $(Split-Path -Leaf $f)"
+          }
+          $lines | Set-Content -Path "dist/SHA256SUMS.txt" -Encoding ascii
+
+      - name: Create draft GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $ver = "${{ github.ref_name }}" -replace '^v',''
+          gh release create "${{ github.ref_name }}" `
+            --repo ${{ github.repository }} `
+            --title "싹싹김치 창분할 v$ver" `
+            --draft `
+            --generate-notes `
+            "dist/SsakKimchiWindowSplit-Setup.exe" `
+            "dist/SsakKimchiWindowSplit-Portable.zip" `
+            "dist/SHA256SUMS.txt" `
+            "FREEWARE_LICENSE.txt" `
+            "THIRD_PARTY_NOTICES.md"
+
+      - name: Bump version.json on main
+        shell: pwsh
+        run: |
+          $ver = "${{ github.ref_name }}" -replace '^v',''
+          $tagNote = (git tag -l --format='%(contents:subject)' "${{ github.ref_name }}").Trim()
+          if (-not $tagNote) { $tagNote = "싹싹김치 창분할 v$ver 릴리스" }
+          git fetch origin main
+          git checkout -B main origin/main
+          $j = Get-Content version.json -Raw | ConvertFrom-Json
+          # 이미 같은 버전이면 검수된 release_notes 를 덮어쓰지 않는다.
+          if ($j.latest_version -eq $ver) { exit 0 }
+          $j.latest_version = $ver
+          $j.release_notes = $tagNote
+          $j | ConvertTo-Json -Depth 5 | Set-Content version.json -Encoding utf8
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add version.json
+          git diff --cached --quiet
+          if ($LASTEXITCODE -ne 0) {
+            git commit -m "chore: bump version.json to $ver [skip ci]"
+            git push origin main
+          }
