@@ -24,7 +24,7 @@ jobs:
 
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.13'
+          python-version: '3.13.17'  # THIRD_PARTY_NOTICES.md 에 적은 버전과 같아야 한다
 
       - name: Verify tag matches APP_VERSION and installer.iss
         shell: pwsh
@@ -66,6 +66,9 @@ jobs:
           if (-not (Test-Path "dist/SsakKimchiWindowSplit/_internal/LICENSES/LGPL-3.0.txt")) {
             throw "LGPL-3.0.txt missing in onedir _internal bundle"
           }
+          $banned = Get-ChildItem dist/SsakKimchiWindowSplit -Recurse -File |
+            Where-Object { $_.Name -match 'VirtualKeyboard|Qt6Qml|Qt6Quick|Qt6Pdf|^qpdf|opengl32sw' }
+          if ($banned) { throw "Excluded Qt parts were bundled: $($banned.Name -join ', ')" }
           $env:QT_QPA_PLATFORM = "offscreen"
           $p = Start-Process -FilePath $exe -ArgumentList "--self-check" -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "Built executable self-check failed with code $($p.ExitCode)" }

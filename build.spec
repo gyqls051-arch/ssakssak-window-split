@@ -73,6 +73,19 @@ a = Analysis(
     noarchive=False,
 )
 
+# 쓰지 않는 Qt 부품은 넣지 않는다. Qt Virtual Keyboard 는 GPL 전용(LGPL 아님)이라 배포할 수 없고,
+# Qml/Quick 은 그 부품만 쓰며, Qt PDF 와 opengl32sw(Mesa)는 이 앱이 쓰지 않는다.
+_DROP = ("qt6virtualkeyboard", "qtvirtualkeyboardplugin", "qt6qml", "qt6quick",
+         "qt6pdf", "qpdf.dll", "opengl32sw")
+
+
+def _keep(entry):
+    return not os.path.basename(entry[0]).lower().startswith(_DROP)
+
+
+a.binaries = [e for e in a.binaries if _keep(e)]
+a.datas = [e for e in a.datas if _keep(e)]
+
 pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
 
 exe = EXE(
