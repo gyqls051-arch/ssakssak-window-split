@@ -398,7 +398,7 @@ class WorkspaceSwitcher:
                 app_label=rule.app_label,
                 reason_title=f"{rule.app_label} 창을 이동하지 못했습니다",
                 cause="이 프로그램이 관리자 권한으로 실행 중이라 일반 권한 앱에서 위치를 바꿀 수 없습니다.",
-                action_hint="해당 창을 직접 옮기거나, 싹싹김치 창분할을 관리자 권한으로 다시 실행해 주세요.",
+                action_hint="해당 창을 직접 옮기거나, 싹싹창분할을 관리자 권한으로 다시 실행해 주세요.",
                 technical_detail=f"exe={rule.exe_name}, hwnd={win.hwnd}, win32={res.error_code}",
             )
         return SwitchIssue(

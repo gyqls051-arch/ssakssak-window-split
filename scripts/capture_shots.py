@@ -205,7 +205,7 @@ def main() -> int:
         app_label="작업 관리자",
         reason_title="작업 관리자 창을 옮기지 못했습니다",
         cause="관리자 권한으로 실행된 프로그램이라 일반 권한 앱에서 위치를 바꿀 수 없습니다.",
-        action_hint="창을 직접 옮기거나, 싹싹김치 창분할을 관리자 권한으로 실행해 주세요.",
+        action_hint="창을 직접 옮기거나, 싹싹창분할을 관리자 권한으로 실행해 주세요.",
         technical_detail="exe=Taskmgr.exe, win32=5",
     )
     issue2 = SwitchIssue(
@@ -227,7 +227,7 @@ def main() -> int:
             "다른 모니터 구성용으로 저장한 배치는 그대로 남습니다.",
             "현재 구성만 비우기", "취소", destructive=True, theme=theme, alternative_label="모든 화면 구성 비우기"),
         "dialog-notice": lambda: ConfirmDialog(
-            "싹싹김치 창분할이 이미 켜져 있습니다", "작업 표시줄 오른쪽 트레이에서 아이콘을 눌러 주세요.", "확인", "", theme=theme),
+            "싹싹창분할이 이미 켜져 있습니다", "작업 표시줄 오른쪽 트레이에서 아이콘을 눌러 주세요.", "확인", "", theme=theme),
         "dialog-error": lambda: ErrorReportDialog(
             "'편집 모드' 전환 중 확인이 필요한 항목", "창 2개를 놓았고 2개를 확인해 주세요.", [issue, issue2], theme),
         "dialog-progress": lambda: SwitchProgressDialog("편집 모드", theme),
