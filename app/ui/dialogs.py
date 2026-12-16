@@ -361,7 +361,7 @@ class ExitPromoDialog(SoftDialog):
         on_snooze_today: Callable[[], None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
-        super().__init__("싹싹김치 창분할 종료 안내", theme, parent)
+        super().__init__(f"{APP_NAME} 종료 안내", theme, parent)
         self._on_snooze_today = on_snooze_today
         self.root.setSpacing(14)
 

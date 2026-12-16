@@ -14,7 +14,7 @@ from PySide6.QtGui import QFontDatabase, QFontMetrics
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QComboBox, QMenu, QPushButton, QScrollArea
 
-from app import APP_USER_MODEL_ID
+from app import APP_NAME, APP_USER_MODEL_ID
 from app.models import AppConfig, MonitorInfo, NormRect, PixelRect, WindowRule
 from app.ui.dialogs import ConfirmDialog
 from app.ui.pad import VirtualPadWindow
@@ -74,16 +74,25 @@ def _pad() -> VirtualPadWindow:
 
 
 def test_package_names_are_korean_and_ids_are_unchanged() -> None:
+    assert APP_NAME == "싹싹창분할"
     iss = (ROOT / "installer.iss").read_text(encoding="utf-8")
+    assert '#define MyAppName "싹싹창분할"' in iss
     assert "AppId={{8F54A3E1-9F67-4B8D-A90E-7D6C4A19E3B2}" in iss
     assert r"DefaultDirName={localappdata}\SsakKimchi\WindowSplit" in iss
+    assert r"AppMutex=Local\SsakKimchi_WindowSplit_SingleInstance_v1" in iss
+    assert "OutputBaseFilename=SsakKimchiWindowSplit-Setup" in iss
+    assert 'ValueName: "SsakKimchiWindowSplit"' in iss
+    assert r'Type: files; Name: "{autoprograms}\싹싹김치 창분할.lnk"' in iss
+    assert r'Type: files; Name: "{autodesktop}\싹싹김치 창분할.lnk"' in iss
     assert f'#define MyAppUserModelID "{APP_USER_MODEL_ID}"' in iss
     assert iss.count('AppUserModelID: "{#MyAppUserModelID}"') == 2
     for pattern in re.findall(r"Wizard(?:Small)?ImageFile=(\S+)", iss):
         assert list(ROOT.glob(pattern.replace("\\", "/"))), pattern
     info = (ROOT / "file_version_info.txt").read_text(encoding="utf-8")
     values = dict(re.findall(r"StringStruct\(u'(\w+)', u'([^']*)'\)", info))
-    assert values["FileDescription"] == values["ProductName"] == "싹싹김치 창분할"
+    assert values["FileDescription"] == values["ProductName"] == "싹싹창분할"
+    assert values["InternalName"] == "SsakKimchiWindowSplit"
+    assert values["OriginalFilename"] == "SsakKimchiWindowSplit.exe"
     assert values["CompanyName"] == "싹싹김치"
 
 

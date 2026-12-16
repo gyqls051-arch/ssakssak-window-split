@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-**싹싹김치 창분할 (SsakKimchi Window Split)** 배포물에는 아래 제3자 소프트웨어가 포함되거나 빌드 도구로 사용됩니다. 본 프로그램 자체는 동봉된 [FREEWARE_LICENSE.txt](FREEWARE_LICENSE.txt)를 따르며, 아래 제3자 구성요소에는 각자의 라이선스가 우선 적용됩니다.
+**싹싹창분할 (SsakKimchi Window Split)** 배포물에는 아래 제3자 소프트웨어가 포함되거나 빌드 도구로 사용됩니다. 본 프로그램 자체는 동봉된 [FREEWARE_LICENSE.txt](FREEWARE_LICENSE.txt)를 따르며, 아래 제3자 구성요소에는 각자의 라이선스가 우선 적용됩니다.
 
 모든 제3자 라이선스 전문은 설치 폴더 및 포터블 배포본의 `LICENSES/` 디렉터리에 원문 그대로 동봉됩니다.
 

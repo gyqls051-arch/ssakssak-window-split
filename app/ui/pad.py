@@ -6,6 +6,7 @@ from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, QSize, Qt, QTimer, Sig
 from PySide6.QtGui import QColor, QKeyEvent, QMouseEvent, QPainter, QPen
 from PySide6.QtWidgets import QApplication, QMenu, QPushButton, QToolTip, QWidget
 
+from app import APP_NAME
 from app.models import (
     PAD_LAYOUT_STRIP,
     PAD_MAX_HEIGHT,
@@ -342,7 +343,7 @@ class VirtualPadWindow(QWidget):
         self._layout_info: PadLayoutInfo | None = None
         self._last_unfolded_size: QSize | None = None
 
-        self.setWindowTitle("싹싹김치 창분할 패드")
+        self.setWindowTitle(f"{APP_NAME} 패드")
         self.setWindowIcon(make_app_icon())
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setMouseTracking(True)

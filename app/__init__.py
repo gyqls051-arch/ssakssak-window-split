@@ -1,8 +1,8 @@
-"""싹싹김치 창분할 (SsakKimchi Window Split) — 패키지 메타데이터."""
+"""싹싹창분할 (SsakKimchi Window Split) — 패키지 메타데이터."""
 
 from __future__ import annotations
 
-APP_NAME = "싹싹김치 창분할"
+APP_NAME = "싹싹창분할"
 APP_EN_NAME = "SsakKimchi Window Split"
 APP_VERSION = "1.0.0"
 

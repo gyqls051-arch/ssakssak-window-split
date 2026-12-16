@@ -1,4 +1,4 @@
-# 싹싹김치 창분할 (SsakKimchi Window Split)
+# 싹싹창분할 (SsakKimchi Window Split)
 
 **번호 하나로 여러 앱 창을 제자리에 놓는 Windows 작업공간 전환 앱**  
 100% 무료 · 로그인 없음 · 완전 로컬 실행
