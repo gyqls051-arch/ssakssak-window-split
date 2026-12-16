@@ -131,6 +131,8 @@ def draw_vector_icon(
     elif name == "close":
         painter.drawLine(QPointF(x + w * 0.22, y + h * 0.22), QPointF(x + w * 0.78, y + h * 0.78))
         painter.drawLine(QPointF(x + w * 0.78, y + h * 0.22), QPointF(x + w * 0.22, y + h * 0.78))
+    elif name == "minus":
+        painter.drawLine(QPointF(x + w * 0.20, cy), QPointF(x + w * 0.80, cy))
     elif name == "warning":
         p = QPainterPath()
         p.moveTo(cx, y + h * 0.12)

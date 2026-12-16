@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from typing import Callable
 
-from PySide6.QtCore import Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtCore import QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QDesktopServices, QGuiApplication, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
     QDialog,
@@ -20,14 +20,15 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app import RELEASES_URL
+from app import DEFAULT_OFFCUT_URL, LATEST_RELEASE_URL, RELEASES_URL
 from app.models import PROMO_MODE_ON_START
-from app.promo import FIXED_PROMO_BADGE, PromoInfo
+from app.promo import FIXED_PROMO_BADGE, PROMO_EXIT_IMAGE, PROMO_START_IMAGE, PromoInfo
 from app.storage import is_safe_https_url
 from app.switcher import SwitchIssue
 from app.ui.icons import make_icon
-from app.ui.theme import ThemeTokens, plain_label
-from app.updater import UpdateDecision
+from app.ui.theme import ThemeTokens, asset_path, plain_label
+from ssak_update import format_update_notice
+from app.updater import is_allowed_release_url
 
 
 def open_safe_external_url(url: str) -> bool:
@@ -35,6 +36,18 @@ def open_safe_external_url(url: str) -> bool:
     if not is_safe_https_url(url):
         return False
     return QDesktopServices.openUrl(QUrl(url))
+
+
+class _ClickableLabel(QLabel):
+    """클릭 가능한 라벨. 인스턴스에 mousePressEvent를 monkeypatch하면 PySide6 객체 수명이 깨지므로
+    반드시 서브클래스 + Signal로 구현한다."""
+
+    clicked = Signal()
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
+        super().mousePressEvent(event)
 
 
 class ConfirmDialog(QDialog):
@@ -52,8 +65,10 @@ class ConfirmDialog(QDialog):
         destructive: bool = False,
         theme: ThemeTokens | None = None,
         parent: QWidget | None = None,
+        alternative_label: str | None = None,
     ) -> None:
         super().__init__(parent)
+        self.alternative_chosen = False
         self.setWindowTitle(title)
         self.setModal(True)
         self.setMinimumWidth(400)
@@ -86,6 +101,13 @@ class ConfirmDialog(QDialog):
         self.cancel_btn.clicked.connect(self.reject)
         btns.addWidget(self.cancel_btn)
 
+        self.alternative_btn: QPushButton | None = None
+        if alternative_label:
+            self.alternative_btn = QPushButton(alternative_label)
+            self.alternative_btn.setProperty("variant", "danger" if destructive else "")
+            self.alternative_btn.clicked.connect(self._choose_alternative)
+            btns.addWidget(self.alternative_btn)
+
         self.confirm_btn = QPushButton(confirm_label)
         self.confirm_btn.setProperty("variant", "danger" if destructive else "primary")
         self.confirm_btn.clicked.connect(self.accept)
@@ -101,6 +123,10 @@ class ConfirmDialog(QDialog):
             self.confirm_btn.setAutoDefault(True)
 
         root.addLayout(btns)
+
+    def _choose_alternative(self) -> None:
+        self.alternative_chosen = True
+        self.accept()
 
 
 class ErrorReportDialog(QDialog):
@@ -406,7 +432,7 @@ class ToastOverlay(QFrame):
 
 
 class ExitPromoDialog(QDialog):
-    """시작 또는 완전 종료 시 1회 노출되는 가벼운 OFFCUT 안내 팝업 (배지 '추천 도구 · AD' 고정)."""
+    """시작 또는 완전 종료 시 1회 노출되는 가벼운 OFFCUT 이미지 팝업."""
 
     def __init__(
         self,
@@ -422,14 +448,13 @@ class ExitPromoDialog(QDialog):
         is_start = trigger == PROMO_MODE_ON_START
         self.setWindowTitle("싹싹김치 창분할 시작 안내" if is_start else "싹싹김치 창분할 종료 안내")
         self.setModal(True)
-        self.setFixedWidth(430)
+        self.setMaximumWidth(500)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(22, 20, 22, 18)
-        root.setSpacing(14)
+        root.setContentsMargins(12, 10, 12, 12)
+        root.setSpacing(10)
 
         badge_row = QHBoxLayout()
-        # B3: 원격 subtitle 무시, 항상 '추천 도구 · AD' 고정
         badge = plain_label(FIXED_PROMO_BADGE, role="badge")
         badge_row.addWidget(badge)
         badge_row.addStretch(1)
@@ -437,6 +462,58 @@ class ExitPromoDialog(QDialog):
         badge_row.addWidget(free_tag)
         root.addLayout(badge_row)
 
+        image = self._load_promo_image(is_start)
+        if image.isNull():
+            self._build_text_card(root, promo, theme)
+        else:
+            self._build_image_card(root, image)
+
+        open_btn = QPushButton(promo.button or "OFFCUT 살펴보기")
+        open_btn.setProperty("variant", "primary")
+        open_btn.clicked.connect(self._open_promo)
+        root.addWidget(open_btn, 0, Qt.AlignmentFlag.AlignLeft)
+
+        bottom = QHBoxLayout()
+        self._snooze_chk = QCheckBox("오늘 하루 보지 않기")
+        bottom.addWidget(self._snooze_chk)
+        bottom.addStretch(1)
+
+        exit_btn = QPushButton("닫기" if is_start else "종료하기")
+        exit_btn.setDefault(True)
+        exit_btn.clicked.connect(self._finish)
+        bottom.addWidget(exit_btn)
+        root.addLayout(bottom)
+
+    def _load_promo_image(self, is_start: bool) -> QPixmap:
+        filename = PROMO_START_IMAGE if is_start else PROMO_EXIT_IMAGE
+        return QPixmap(asset_path(filename))
+
+    def _build_image_card(self, root: QVBoxLayout, image: QPixmap) -> None:
+        screen = self.screen() or QGuiApplication.primaryScreen()
+        available = screen.availableGeometry().size() if screen is not None else QSize(1280, 720)
+        max_width = min(430, max(220, available.width() - 64))
+        max_height = min(322, max(150, available.height() - 190))
+        logical_size = image.size().scaled(QSize(max_width, max_height), Qt.KeepAspectRatio)
+
+        dpr = screen.devicePixelRatio() if screen is not None else 1.0
+        physical_width = min(image.width(), max(1, round(logical_size.width() * dpr)))
+        shown = image.scaledToWidth(physical_width, Qt.SmoothTransformation)
+        if logical_size.width() > 0:
+            shown.setDevicePixelRatio(physical_width / logical_size.width())
+
+        label = _ClickableLabel()
+        label.setObjectName("AdImage")
+        label.setPixmap(shown)
+        label.setFixedSize(logical_size)
+        alt = "광고: OFFCUT 사이트 열기"
+        label.setAccessibleName(alt)
+        label.setAccessibleDescription(alt)
+        label.setToolTip(alt)
+        label.setCursor(Qt.PointingHandCursor)
+        label.clicked.connect(self._open_promo)
+        root.addWidget(label, 0, Qt.AlignmentFlag.AlignHCenter)
+
+    def _build_text_card(self, root: QVBoxLayout, promo: PromoInfo, theme: ThemeTokens) -> None:
         card = QFrame()
         card.setObjectName("InsetCard")
         cl = QVBoxLayout(card)
@@ -450,26 +527,10 @@ class ExitPromoDialog(QDialog):
         desc = plain_label(promo.desc, word_wrap=True)
         desc.setStyleSheet(f"font-size: 13px; color: {theme.ink_secondary}; line-height: 1.5;")
         cl.addWidget(desc)
-
-        open_btn = QPushButton(promo.button or "OFFCUT 살펴보기")
-        open_btn.setProperty("variant", "primary")
-        open_btn.clicked.connect(self._open_promo)
-        cl.addWidget(open_btn, 0, Qt.AlignmentFlag.AlignLeft)
         root.addWidget(card)
 
-        bottom = QHBoxLayout()
-        self._snooze_chk = QCheckBox("오늘 하루 보지 않기")
-        bottom.addWidget(self._snooze_chk)
-        bottom.addStretch(1)
-
-        exit_btn = QPushButton("닫기" if is_start else "종료하기")
-        exit_btn.setDefault(True)
-        exit_btn.clicked.connect(self._finish)
-        bottom.addWidget(exit_btn)
-        root.addLayout(bottom)
-
     def _open_promo(self) -> None:
-        open_safe_external_url(self._promo.url)
+        open_safe_external_url(DEFAULT_OFFCUT_URL)
         self._finish()
 
     def _finish(self) -> None:
@@ -479,62 +540,80 @@ class ExitPromoDialog(QDialog):
 
 
 class UpdateDialog(QDialog):
-    """미서명 환경에서도 안전하게 공식 GitHub Releases 페이지로 안내하는 업데이트 창."""
+    """공식 GitHub Releases 페이지로만 안내하는 수동 업데이트 창."""
 
     def __init__(
         self,
-        decision: UpdateDecision,
+        decision: dict | object,
         current_version: str,
         theme: ThemeTokens,
         parent: QWidget | None = None,
+        on_snooze: Callable[[], bool] | None = None,
+        on_skip: Callable[[str], bool] | None = None,
+        prefs: object | dict | None = None,
     ) -> None:
         super().__init__(parent)
-        self._url = decision.download_url or RELEASES_URL
+        data = self._decision_dict(decision)
+        self._on_snooze = on_snooze
+        self._on_skip = on_skip
+        kind = str(data.get("kind") or "error")
+        latest = str(data.get("latest") or "")
+
+        candidate_url = str(data.get("download_url") or data.get("manual_url") or LATEST_RELEASE_URL)
+        self._url = candidate_url if is_allowed_release_url(candidate_url) else LATEST_RELEASE_URL
         self.setWindowTitle("업데이트 안내")
         self.setModal(True)
-        self.setMinimumWidth(430)
+        self.setMinimumWidth(470)
+        self.setMaximumWidth(560)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(22, 20, 22, 18)
         root.setSpacing(12)
 
-        title_text = (
-            "새 버전이 출시되었습니다"
-            if decision.kind in ("new_version", "force_update")
-            else ("사용 중지 안내" if decision.kind == "killswitch" else "업데이트 확인")
-        )
+        title_text = {
+            "new_version": "새 버전이 출시되었습니다",
+            "force_update": "중요 업데이트 안내",
+            "manual_update": "수동 확인이 필요한 업데이트",
+            "killswitch": "사용 중지 안내",
+        }.get(kind, "업데이트 확인")
         t_lbl = plain_label(title_text, role="title")
         root.addWidget(t_lbl)
 
         ver_lbl = plain_label(
-            f"현재 버전 v{current_version}"
-            + (f"  →  최신 버전 v{decision.latest}" if decision.latest else ""),
+            f"현재 버전 v{current_version}" + (f"  →  최신 버전 v{latest}" if latest else ""),
             role="badge",
         )
         root.addWidget(ver_lbl, 0, Qt.AlignmentFlag.AlignLeft)
 
-        msg_lbl = plain_label(decision.message, word_wrap=True)
+        notice = format_update_notice(current_version, data, prefs=prefs)
+        msg_lbl = plain_label(notice or str(data.get("message") or "업데이트 정보를 확인하지 못했습니다."), word_wrap=True)
         msg_lbl.setStyleSheet("font-size: 13px;")
         root.addWidget(msg_lbl)
 
-        if decision.release_notes and decision.kind != "error":
-            notes = plain_label(f"변경 사항: {decision.release_notes}", role="muted", word_wrap=True)
-            root.addWidget(notes)
-
         note = plain_label(
-            "안전한 배포를 위해 앱 내부 자동 덮어쓰기 대신 공식 GitHub 릴리스 페이지에서 설치 파일을 내려받도록 안내합니다.",
+            "이 앱은 업데이트 파일을 자동으로 덮어쓰지 않습니다. 공식 GitHub 릴리스 페이지에서 직접 내려받아 설치해 주세요.",
             role="muted",
             word_wrap=True,
         )
         root.addWidget(note)
 
         row = QHBoxLayout()
+        row.setSpacing(8)
         row.addStretch(1)
         close_btn = QPushButton("닫기")
         close_btn.clicked.connect(self.reject)
         row.addWidget(close_btn)
 
-        if decision.kind in ("new_version", "force_update", "killswitch"):
+        if kind in ("new_version", "manual_update") and not bool(data.get("required", False)):
+            snooze_btn = QPushButton("7일 동안 안 보기")
+            snooze_btn.clicked.connect(self._handle_snooze)
+            row.addWidget(snooze_btn)
+            if kind == "new_version" and latest:
+                skip_btn = QPushButton("이 버전 건너뛰기")
+                skip_btn.clicked.connect(lambda: self._handle_skip(latest))
+                row.addWidget(skip_btn)
+
+        if kind in ("new_version", "force_update", "manual_update", "killswitch"):
             dl_btn = QPushButton("GitHub 릴리스 페이지 열기")
             dl_btn.setProperty("variant", "primary")
             dl_btn.clicked.connect(self._open_releases)
@@ -542,6 +621,32 @@ class UpdateDialog(QDialog):
 
         root.addLayout(row)
 
+    @staticmethod
+    def _decision_dict(decision: dict | object) -> dict:
+        if isinstance(decision, dict):
+            return dict(decision)
+        keys = (
+            "kind",
+            "message",
+            "latest",
+            "download_url",
+            "release_notes",
+            "release_tag",
+            "sha256",
+            "reason",
+            "manual_url",
+            "required",
+        )
+        return {key: getattr(decision, key, "") for key in keys}
+
+    def _handle_snooze(self) -> None:
+        if self._on_snooze is None or self._on_snooze():
+            self.accept()
+
+    def _handle_skip(self, version: str) -> None:
+        if self._on_skip is None or self._on_skip(version):
+            self.accept()
+
     def _open_releases(self) -> None:
-        open_safe_external_url(self._url)
+        open_safe_external_url(self._url or RELEASES_URL)
         self.accept()

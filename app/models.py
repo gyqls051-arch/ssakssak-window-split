@@ -20,6 +20,26 @@ PAD_MODE_POPUP = "popup"
 PAD_LAYOUT_GRID = "grid_3x3"
 PAD_LAYOUT_STRIP = "strip_1x9"
 
+# ── 창 크기 중앙 상수 (논리 px) ─────────────────────────────
+# 조정이 필요하면 이 블록만 고치면 패드/설정창/테스트가 모두 따라온다.
+PAD_MIN_WIDTH = 64
+PAD_MIN_HEIGHT = 64
+PAD_MAX_WIDTH = 640
+PAD_MAX_HEIGHT = 640
+PAD_DEFAULT_WIDTH = 406
+PAD_DEFAULT_HEIGHT = 441
+PAD_STRIP_WIDTH = 640
+PAD_STRIP_HEIGHT = 120
+
+SETTINGS_MIN_WIDTH = 400
+SETTINGS_MIN_HEIGHT = 600
+SETTINGS_MAX_WIDTH = 1280
+SETTINGS_MAX_HEIGHT = 900
+
+# 설정창 적응형 탐색 폭 임계값 (디자인 시안 6-split-window 기준)
+SETTINGS_NAV_NARROW_WIDTH = 850  # 이보다 좁으면 옆 메뉴가 번호만
+SETTINGS_NAV_TOP_WIDTH = 670  # 이보다 좁으면 위쪽 가로 메뉴
+
 THEME_DARK = "dark"
 THEME_LIGHT = "light"
 
@@ -489,6 +509,7 @@ class AppConfig:
     pad_mode: str = PAD_MODE_PINNED
     pad_layout: str = PAD_LAYOUT_GRID
     pad_position: list[int] | None = None
+    pad_size: list[int] | None = None  # [width, height]
     popup_hotkey: str = "Ctrl+Alt+Space"
     global_launch_policy: str = LAUNCH_POLICY_RUNNING_ONLY
     launch_timeout_sec: float = 12.0
@@ -503,6 +524,8 @@ class AppConfig:
     close_to_tray_noticed: bool = False
     promo_mode: str = PROMO_MODE_ON_EXIT
     promo_snooze_date: str = ""
+    settings_geometry: list[int] | None = None  # [x, y, width, height]
+    settings_page: int = 0
     slots: list[WorkspaceSlot] = field(default_factory=list)
 
     def ensure_nine_slots(self) -> None:
@@ -548,6 +571,7 @@ class AppConfig:
             "pad_mode": self.pad_mode,
             "pad_layout": self.pad_layout,
             "pad_position": self.pad_position,
+            "pad_size": self.pad_size,
             "popup_hotkey": self.popup_hotkey,
             "global_launch_policy": self.global_launch_policy,
             "launch_timeout_sec": float(self.launch_timeout_sec),
@@ -562,6 +586,8 @@ class AppConfig:
             "close_to_tray_noticed": bool(self.close_to_tray_noticed),
             "promo_mode": self.promo_mode,
             "promo_snooze_date": self.promo_snooze_date,
+            "settings_geometry": self.settings_geometry,
+            "settings_page": int(self.settings_page),
             "slots": [s.to_dict() for s in self.slots],
         }
 
@@ -599,6 +625,27 @@ class AppConfig:
                 pad_pos = [int(raw_pos[0]), int(raw_pos[1])]
             except (TypeError, ValueError):
                 pad_pos = None
+
+        raw_size = data.get("pad_size")
+        pad_size: list[int] | None = None
+        if isinstance(raw_size, list) and len(raw_size) == 2:
+            try:
+                sw, sh = int(raw_size[0]), int(raw_size[1])
+                if PAD_MIN_WIDTH <= sw <= PAD_MAX_WIDTH and PAD_MIN_HEIGHT <= sh <= PAD_MAX_HEIGHT:
+                    pad_size = [sw, sh]
+            except (TypeError, ValueError):
+                pad_size = None
+
+        raw_settings_geom = data.get("settings_geometry")
+        settings_geom: list[int] | None = None
+        if isinstance(raw_settings_geom, list) and len(raw_settings_geom) == 4:
+            try:
+                x, y, w, h = (int(v) for v in raw_settings_geom)
+                if w >= 300 and h >= 240:
+                    settings_geom = [x, y, w, h]
+            except (TypeError, ValueError):
+                settings_geom = None
+        settings_page = max(0, min(3, _safe_int(data.get("settings_page"), 0)))
 
         raw_slots = data.get("slots", [])
         slots: list[WorkspaceSlot] = []
@@ -648,6 +695,7 @@ class AppConfig:
             pad_mode=pad_mode,
             pad_layout=pad_layout,
             pad_position=pad_pos,
+            pad_size=pad_size,
             popup_hotkey=popup_hotkey,
             global_launch_policy=policy,
             launch_timeout_sec=timeout_sec,
@@ -664,6 +712,8 @@ class AppConfig:
             close_to_tray_noticed=bool(data.get("close_to_tray_noticed", False)),
             promo_mode=promo_mode,
             promo_snooze_date=str(data.get("promo_snooze_date") or ""),
+            settings_geometry=settings_geom,
+            settings_page=settings_page,
             slots=slots,
         )
         cfg.ensure_nine_slots()

@@ -6,7 +6,8 @@ import os
 import uuid
 from typing import Callable
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QRect, Qt, QTimer, Signal
+from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -31,7 +32,13 @@ from PySide6.QtWidgets import (
 )
 
 from app import APP_NAME, APP_VERSION, RELEASES_URL
-from app.models import (
+from app.models import (    SETTINGS_MAX_HEIGHT,
+    SETTINGS_MAX_WIDTH,
+    SETTINGS_MIN_HEIGHT,
+    SETTINGS_MIN_WIDTH,
+    SETTINGS_NAV_NARROW_WIDTH,
+    SETTINGS_NAV_TOP_WIDTH,
+
     LAUNCH_POLICY_AUTO_LAUNCH,
     LAUNCH_POLICY_INHERIT,
     LAUNCH_POLICY_RUNNING_ONLY,
@@ -81,6 +88,7 @@ class SettingsWindow(QMainWindow):
     theme_changed = Signal(str)
     autostart_toggled = Signal(bool)
     check_update_requested = Signal()
+    update_auto_check_toggled = Signal(bool)
     open_pad_requested = Signal()
 
     def __init__(
@@ -97,18 +105,45 @@ class SettingsWindow(QMainWindow):
         self._topo = topology_key(monitors)
         self._selected_slot_id: int = 1
         self._syncing = False
+        self._nav_mode = "full"  # resizeEvent가 생성자 도중에도 올 수 있어 미리 둔다
+        self._nav_full_labels: list[str] = []
+        self._dirty_hotkey_values: dict[int, str] = {}
+        self._geometry_save_timer = QTimer(self)
+        self._geometry_save_timer.setSingleShot(True)
+        self._geometry_save_timer.setInterval(450)
+        self._geometry_save_timer.timeout.connect(self._commit_window_state)
 
         self.setWindowTitle(f"{APP_NAME} — 설정 및 작업공간 관리")
         self.setWindowIcon(make_app_icon(64))
         self.resize(1040, 700)
-        self.setMinimumSize(860, 580)
+        self.setMinimumSize(SETTINGS_MIN_WIDTH, SETTINGS_MIN_HEIGHT)
+        self.setMaximumSize(SETTINGS_MAX_WIDTH, SETTINGS_MAX_HEIGHT)
+        self._restore_window_geometry(config.settings_geometry)
 
         root_widget = QWidget()
         root_widget.setObjectName("RootSurface")
         self.setCentralWidget(root_widget)
-        main_layout = QHBoxLayout(root_widget)
+        outer_layout = QVBoxLayout(root_widget)
+        outer_layout.setContentsMargins(0, 0, 0, 0)
+        outer_layout.setSpacing(0)
+
+        pane_widget = QWidget()
+        main_layout = QHBoxLayout(pane_widget)
         main_layout.setContentsMargins(0, 0, 0, 0)
         main_layout.setSpacing(0)
+
+        # ── 좁은 폭용 상단 가로 탐색 막대 (평소 숨김) ──
+        self._top_nav = QFrame()
+        self._top_nav.setObjectName("Sidebar")
+        self._top_nav.setStyleSheet(
+            f"QFrame#Sidebar {{ background-color: {theme.bg_elevated}; border-bottom: 1px solid {theme.border}; }}"
+        )
+        self._top_nav_layout = QHBoxLayout(self._top_nav)
+        self._top_nav_layout.setContentsMargins(10, 6, 10, 6)
+        self._top_nav_layout.setSpacing(4)
+        outer_layout.addWidget(self._top_nav)
+        self._top_nav.hide()
+        outer_layout.addWidget(pane_widget, 1)
 
         # ── 좌측 사이드바 ──
         sidebar = QFrame()
@@ -136,6 +171,7 @@ class SettingsWindow(QMainWindow):
         b_col.addWidget(b_ver)
         brand_row.addLayout(b_col, 1)
         sb.addLayout(brand_row)
+        self._brand_labels = (b_name, b_ver)
 
         sb.addSpacing(12)
 
@@ -175,6 +211,9 @@ class SettingsWindow(QMainWindow):
         pad_btn.setIcon(make_icon("grid", theme.accent_ink, 16))
         pad_btn.clicked.connect(self.open_pad_requested.emit)
         sb.addWidget(pad_btn)
+        self._pad_btn = pad_btn
+        self._nav_mode = "full"
+        self._nav_full_labels = [btn.text() for btn in self._nav_buttons]
 
         main_layout.addWidget(sidebar)
 
@@ -196,6 +235,8 @@ class SettingsWindow(QMainWindow):
         main_layout.addLayout(right_col, 1)
 
         self.refresh_all(config, monitors, theme)
+        self._set_page_visual(config.settings_page)
+        self._geometry_save_timer.stop()
 
     # ── 페이지 1: 작업공간 슬롯 (1~9) ──
     def _build_slots_page(self) -> QWidget:
@@ -447,6 +488,11 @@ class SettingsWindow(QMainWindow):
         add_custom_btn = QPushButton("+ 60/40 사용자 분할 추가")
         add_custom_btn.clicked.connect(self._add_custom_snap_template)
         tpl_row.addWidget(add_custom_btn)
+
+        self._delete_custom_snap_btn = QPushButton("사용자 분할 삭제")
+        self._delete_custom_snap_btn.setProperty("variant", "ghost")
+        self._delete_custom_snap_btn.clicked.connect(self._delete_custom_snap_template)
+        tpl_row.addWidget(self._delete_custom_snap_btn)
         sl.addLayout(tpl_row)
         lay.addWidget(snap_card)
 
@@ -555,6 +601,7 @@ class SettingsWindow(QMainWindow):
         pop_row.addWidget(plain_label("가상 패드 팝업 단축키"))
         self._popup_hk_edit = QLineEdit()
         self._popup_hk_edit.setPlaceholderText("비우면 사용 안 함 (기본: Ctrl+Alt+Space)")
+        self._popup_hk_edit.textChanged.connect(lambda text: self._mark_hotkey_dirty(0, text))
         pop_row.addWidget(self._popup_hk_edit)
         apply_hk_btn = QPushButton("단축키 적용")
         apply_hk_btn.setProperty("variant", "primary")
@@ -569,6 +616,7 @@ class SettingsWindow(QMainWindow):
             lbl = plain_label(f"슬롯 {idx + 1}", role="muted")
             edit = QLineEdit()
             edit.setPlaceholderText(f"비우면 사용 안 함 (예: Ctrl+Alt+{idx + 1})")
+            edit.textChanged.connect(lambda text, i=idx + 1: self._mark_hotkey_dirty(i, text))
             self._slot_hk_edits.append(edit)
             r, c = idx // 3, (idx % 3) * 2
             hk_grid.addWidget(lbl, r, c)
@@ -606,6 +654,17 @@ class SettingsWindow(QMainWindow):
         self._chk_autostart = QCheckBox("Windows 로그인 시 트레이로 자동 실행")
         self._chk_autostart.toggled.connect(self._on_autostart_toggled)
         gl.addWidget(self._chk_autostart)
+
+        self._chk_update_auto = QCheckBox("시작 시 업데이트 자동 확인 (기본 켜짐)")
+        self._chk_update_auto.setChecked(True)
+        self._chk_update_auto.toggled.connect(self._on_update_auto_toggled)
+        gl.addWidget(self._chk_update_auto)
+        update_auto_note = plain_label(
+            "꺼도 안전 확인을 위해 한 번 접속합니다. 이 확인은 사용 중지 안내에만 쓰이고, 일반 새 버전 알림과 배너 정보는 인터넷에서 받지 않습니다.",
+            role="muted",
+            word_wrap=True,
+        )
+        gl.addWidget(update_auto_note)
         lay.addWidget(gen_card)
 
         about_card = QFrame()
@@ -643,7 +702,8 @@ class SettingsWindow(QMainWindow):
         return scroll
 
     # ── 네비게이션 및 새로고침 ──
-    def select_page(self, index: int) -> None:
+    def _set_page_visual(self, index: int) -> None:
+        index = max(0, min(3, int(index)))
         self._pages.setCurrentIndex(index)
         icons = ["grid", "bolt", "snap", "settings"]
         for i, btn in enumerate(self._nav_buttons):
@@ -652,6 +712,13 @@ class SettingsWindow(QMainWindow):
             btn.setIcon(make_icon(icons[i], self._theme.accent if active else self._theme.muted, 17))
             btn.style().unpolish(btn)
             btn.style().polish(btn)
+
+    def select_page(self, index: int) -> None:
+        index = max(0, min(3, int(index)))
+        self._set_page_visual(index)
+        if not self._syncing and self._config.settings_page != index:
+            self._config.settings_page = index
+            self.config_changed.emit()
 
     def select_slot(self, slot_id: int) -> None:
         self._selected_slot_id = max(1, min(9, slot_id))
@@ -700,6 +767,7 @@ class SettingsWindow(QMainWindow):
             t_idx = self._snap_tpl_combo.findData(config.snap_template_id)
             if t_idx >= 0:
                 self._snap_tpl_combo.setCurrentIndex(t_idx)
+            self._update_custom_snap_delete_button()
 
             self._chk_auto_place.setChecked(config.auto_place_enabled)
             self._auto_mon_combo.clear()
@@ -713,9 +781,9 @@ class SettingsWindow(QMainWindow):
             pl_idx = self._pad_layout_combo.findData(config.pad_layout)
             if pl_idx >= 0:
                 self._pad_layout_combo.setCurrentIndex(pl_idx)
-            self._popup_hk_edit.setText(config.popup_hotkey)
+            self._set_hotkey_edit_text(0, self._popup_hk_edit, config.popup_hotkey)
             for idx, edit in enumerate(self._slot_hk_edits):
-                edit.setText(config.get_slot(idx + 1).hotkey)
+                self._set_hotkey_edit_text(idx + 1, edit, config.get_slot(idx + 1).hotkey)
 
             th_idx = self._theme_combo.findData(config.theme)
             if th_idx >= 0:
@@ -728,6 +796,143 @@ class SettingsWindow(QMainWindow):
             self._refresh_slot_view()
         finally:
             self._syncing = False
+
+    def _mark_hotkey_dirty(self, key: int, text: str) -> None:
+        """적용 전에 입력 중인 단축키가 전체 설정 새로고침에 지워지지 않게 기억한다."""
+        if self._syncing:
+            return
+        if key == 0:
+            saved = self._config.popup_hotkey
+        elif 1 <= key <= 9:
+            saved = self._config.get_slot(key).hotkey
+        else:
+            return
+        if text.strip() == saved.strip():
+            self._dirty_hotkey_values.pop(key, None)
+        else:
+            self._dirty_hotkey_values[key] = text
+
+    def _set_hotkey_edit_text(self, key: int, edit: QLineEdit, saved_value: str) -> None:
+        desired = self._dirty_hotkey_values.get(key, saved_value)
+        if edit.text() != desired:
+            edit.setText(desired)
+
+    def set_update_auto_check_enabled(self, enabled: bool) -> None:
+        old = self._chk_update_auto.blockSignals(True)
+        try:
+            self._chk_update_auto.setChecked(bool(enabled))
+        finally:
+            self._chk_update_auto.blockSignals(old)
+
+    def _on_update_auto_toggled(self, checked: bool) -> None:
+        if not self._syncing:
+            self.update_auto_check_toggled.emit(bool(checked))
+
+    def _restore_window_geometry(self, geometry: list[int] | None) -> None:
+        """저장된 위치가 현재 화면 어딘가에 충분히 보일 때만 복원한다."""
+        if not geometry or len(geometry) != 4:
+            return
+        try:
+            rect = QRect(int(geometry[0]), int(geometry[1]), int(geometry[2]), int(geometry[3]))
+        except (TypeError, ValueError):
+            return
+        if rect.width() < 300 or rect.height() < 240:
+            return
+        for screen in QGuiApplication.screens():
+            visible = screen.availableGeometry().intersected(rect)
+            if visible.width() >= 80 and visible.height() >= 80:
+                self.setGeometry(rect)
+                return
+
+    def _commit_window_state(self) -> None:
+        if self.isMinimized():
+            return
+        geom = [int(self.x()), int(self.y()), int(self.width()), int(self.height())]
+        page = int(self._pages.currentIndex())
+        changed = self._config.settings_geometry != geom or self._config.settings_page != page
+        if changed:
+            self._config.settings_geometry = geom
+            self._config.settings_page = page
+            self.config_changed.emit()
+
+    def moveEvent(self, event) -> None:  # noqa: N802 - Qt override
+        super().moveEvent(event)
+        self._geometry_save_timer.start()
+        self._update_size_constraints()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt override
+        super().resizeEvent(event)
+        self._geometry_save_timer.start()
+        self._update_nav_mode()
+
+    def showEvent(self, event) -> None:  # noqa: N802 - Qt override
+        super().showEvent(event)
+        self._update_size_constraints()
+        self._update_nav_mode()
+
+    def _update_size_constraints(self) -> None:
+        """최대 크기는 중앙 상수와 현재 모니터 작업 영역 중 작은 쪽."""
+        max_w, max_h = SETTINGS_MAX_WIDTH, SETTINGS_MAX_HEIGHT
+        try:
+            screen = self.screen()
+            if screen is not None:
+                avail = screen.availableGeometry()
+                max_w = min(max_w, avail.width())
+                max_h = min(max_h, avail.height())
+        except Exception:
+            pass
+        self.setMaximumSize(max_w, max_h)
+
+    # ── 적응형 탐색 (디자인 시안 6-split-window) ────────────────
+    def _update_nav_mode(self) -> None:
+        # 생성자 초기(resize 호출 시점)에는 탐색 위젯이 아직 없을 수 있다.
+        if not getattr(self, "_nav_buttons", None) or not hasattr(self, "_sidebar"):
+            return
+        w = self.width()
+        if w < SETTINGS_NAV_TOP_WIDTH:
+            mode = "top"
+        elif w < SETTINGS_NAV_NARROW_WIDTH:
+            mode = "narrow"
+        else:
+            mode = "full"
+        if mode != self._nav_mode:
+            self._set_nav_mode(mode)
+
+    def _set_nav_mode(self, mode: str) -> None:
+        """full: 240px 옆 메뉴 / narrow: 번호만 옆 메뉴 / top: 위쪽 가로 메뉴."""
+        self._nav_mode = mode
+        sb_layout = self._sidebar.layout()
+
+        if mode == "top":
+            # 탐색 단추를 상단 가로 막대로 옮긴다
+            for idx, btn in enumerate(self._nav_buttons):
+                sb_layout.removeWidget(btn)
+                btn.setText(f"{idx + 1}  {self._nav_full_labels[idx]}")
+                self._top_nav_layout.addWidget(btn)
+            sb_layout.removeWidget(self._pad_btn)
+            self._pad_btn.setText("패드")
+            self._top_nav_layout.addWidget(self._pad_btn)
+            self._sidebar.hide()
+            self._top_nav.show()
+        else:
+            # 옆 메뉴 복귀
+            narrow = mode == "narrow"
+            for idx, btn in enumerate(self._nav_buttons):
+                if btn.parentWidget() is not self._sidebar:
+                    self._top_nav_layout.removeWidget(btn)
+                    sb_layout.insertWidget(2 + idx, btn)
+                btn.setText(f"{idx + 1}" if narrow else self._nav_full_labels[idx])
+                btn.setToolTip(self._nav_full_labels[idx] if narrow else "")
+            if self._pad_btn.parentWidget() is not self._sidebar:
+                self._top_nav_layout.removeWidget(self._pad_btn)
+                sb_layout.addWidget(self._pad_btn)
+            self._pad_btn.setText("패드" if narrow else "가상 패드 띄우기")
+            for lbl in self._brand_labels:
+                lbl.setVisible(not narrow)
+            self._mon_summary_card.setVisible(not narrow)
+            self._sidebar.setFixedWidth(64 if narrow else 240)
+            self._sidebar.show()
+            self._top_nav.hide()
 
     def _refresh_slot_view(self) -> None:
         self._syncing = True
@@ -878,21 +1083,58 @@ class SettingsWindow(QMainWindow):
 
     def _confirm_clear_slot(self) -> None:
         slot = self._config.get_slot(self._selected_slot_id)
+        topo = self._topo
+        slot_label = slot.name or f"슬롯 {slot.slot_id}"
         dlg = ConfirmDialog(
             title=f"슬롯 {slot.slot_id} 비우기",
-            message=f"슬롯 {slot.slot_id}('{slot.name or f'슬롯 {slot.slot_id}'}')의 저장된 모든 창 배치를 삭제할까요?",
-            confirm_label="슬롯 비우기",
+            message=(
+                f"슬롯 {slot.slot_id}('{slot_label}')에서 어떤 배치를 삭제할까요?\n\n"
+                f"기본은 현재 화면 구성({topo})의 배치만 삭제합니다. "
+                "다른 모니터 구성용으로 저장한 배치는 그대로 남습니다."
+            ),
+            confirm_label="현재 구성만 비우기",
             cancel_label="취소",
             destructive=True,
             theme=self._theme,
             parent=self,
+            alternative_label="모든 화면 구성 비우기",
         )
-        if dlg.exec() == QDialog.DialogCode.Accepted:
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+
+        if dlg.alternative_chosen:
+            confirm_all = ConfirmDialog(
+                title=f"슬롯 {slot.slot_id} 전체 삭제 확인",
+                message=(
+                    f"정말 슬롯 {slot.slot_id}의 모든 모니터 구성 배치를 삭제할까요?\n"
+                    "이 동작은 다른 화면 구성용 배치까지 모두 지우며 되돌릴 수 없습니다."
+                ),
+                confirm_label="모든 구성 삭제",
+                cancel_label="취소",
+                destructive=True,
+                theme=self._theme,
+                parent=self,
+            )
+            if confirm_all.exec() != QDialog.DialogCode.Accepted:
+                return
+            removed_count = len(slot.layouts_by_topology)
             slot.layouts_by_topology.clear()
             slot.name = ""
             self.config_changed.emit()
             self._refresh_slot_view()
-            self.show_toast(f"슬롯 {slot.slot_id}을 비웠습니다.")
+            self.show_toast(f"슬롯 {slot.slot_id}의 모든 화면 구성 배치({removed_count}개)를 비웠습니다.")
+            return
+
+        had_current = topo in slot.layouts_by_topology
+        slot.layouts_by_topology.pop(topo, None)
+        if not slot.layouts_by_topology:
+            slot.name = ""
+        self.config_changed.emit()
+        self._refresh_slot_view()
+        if had_current:
+            self.show_toast(f"슬롯 {slot.slot_id}의 현재 화면 구성 배치만 비웠습니다.")
+        else:
+            self.show_toast(f"슬롯 {slot.slot_id}에는 현재 화면 구성 배치가 없습니다.")
 
     def _save_policy_settings(self) -> None:
         if self._syncing:
@@ -916,16 +1158,56 @@ class SettingsWindow(QMainWindow):
             self._config.snap_template_id = str(tpl_id)
         self._config.auto_place_enabled = self._chk_auto_place.isChecked()
         self.config_changed.emit()
+        self._update_custom_snap_delete_button()
+
+    @staticmethod
+    def _snap_template_signature(template: SnapTemplate) -> tuple[tuple[float, float, float, float], ...]:
+        return tuple(
+            (
+                round(zone.rect.x, 4),
+                round(zone.rect.y, 4),
+                round(zone.rect.w, 4),
+                round(zone.rect.h, 4),
+            )
+            for zone in template.zones
+        )
+
+    def _update_custom_snap_delete_button(self) -> None:
+        selected_id = str(self._snap_tpl_combo.currentData() or "")
+        is_custom = any(t.template_id == selected_id for t in self._config.custom_snap_templates)
+        self._delete_custom_snap_btn.setEnabled(is_custom)
+        self._delete_custom_snap_btn.setToolTip(
+            "선택한 사용자 분할 템플릿을 삭제합니다." if is_custom else "기본 제공 템플릿은 삭제할 수 없습니다."
+        )
 
     def _add_custom_snap_template(self) -> None:
+        desired_zones = [
+            SnapZone("주 영역 (60%)", NormRect(0.0, 0.0, 0.6, 1.0)),
+            SnapZone("보조 영역 (40%)", NormRect(0.6, 0.0, 0.4, 1.0)),
+        ]
+        desired = SnapTemplate(
+            template_id="",
+            name="사용자 분할 (60 / 40)",
+            zones=desired_zones,
+            is_custom=True,
+        )
+        desired_sig = self._snap_template_signature(desired)
+        existing = next(
+            (tpl for tpl in self._config.all_snap_templates() if self._snap_template_signature(tpl) == desired_sig),
+            None,
+        )
+        if existing is not None:
+            self._config.snap_template_id = existing.template_id
+            self.config_changed.emit()
+            self.refresh_all(self._config, self._monitors, self._theme)
+            self.show_toast("같은 60/40 분할 템플릿이 이미 있어 새로 저장하지 않고 선택했습니다.")
+            return
+
         tid = f"custom_{uuid.uuid4().hex[:6]}"
         tpl = SnapTemplate(
             template_id=tid,
             name="사용자 분할 (60 / 40)",
-            zones=[
-                SnapZone("주 영역 (60%)", NormRect(0.0, 0.0, 0.6, 1.0)),
-                SnapZone("보조 영역 (40%)", NormRect(0.6, 0.0, 0.4, 1.0)),
-            ],
+            zones=desired_zones,
             is_custom=True,
         )
         self._config.custom_snap_templates.append(tpl)
@@ -933,6 +1215,32 @@ class SettingsWindow(QMainWindow):
         self.config_changed.emit()
         self.refresh_all(self._config, self._monitors, self._theme)
         self.show_toast("사용자 자석 스냅 템플릿(60/40)을 추가하고 적용했습니다.")
+
+    def _delete_custom_snap_template(self) -> None:
+        selected_id = str(self._snap_tpl_combo.currentData() or "")
+        idx = next(
+            (i for i, tpl in enumerate(self._config.custom_snap_templates) if tpl.template_id == selected_id),
+            -1,
+        )
+        if idx < 0:
+            self.show_toast("기본 제공 템플릿은 삭제할 수 없습니다.", is_warning=True)
+            return
+        removed = self._config.custom_snap_templates.pop(idx)
+        fallback = self._config.all_snap_templates()[0].template_id
+        self._config.snap_template_id = fallback
+        self.config_changed.emit()
+        self.refresh_all(self._config, self._monitors, self._theme)
+
+        def _undo() -> None:
+            if any(t.template_id == removed.template_id for t in self._config.custom_snap_templates):
+                return
+            self._config.custom_snap_templates.insert(min(idx, len(self._config.custom_snap_templates)), removed)
+            self._config.snap_template_id = removed.template_id
+            self.config_changed.emit()
+            self.refresh_all(self._config, self._monitors, self._theme)
+            self.show_toast("사용자 분할 템플릿을 복원했습니다.")
+
+        self.show_toast("사용자 분할 템플릿을 삭제하고 기본 템플릿으로 바꿨습니다.", undo_callback=_undo)
 
     def _refresh_auto_place_table(self) -> None:
         rules = self._config.auto_place_rules
@@ -1019,6 +1327,7 @@ class SettingsWindow(QMainWindow):
         self._config.promo_mode = str(self._promo_combo.currentData() or PROMO_MODE_ON_EXIT)
         for idx, edit in enumerate(self._slot_hk_edits):
             self._config.get_slot(idx + 1).hotkey = edit.text().strip()
+        self._dirty_hotkey_values.clear()
         self.config_changed.emit()
         self.hotkeys_reload_requested.emit()
         self.show_toast("단축키 및 일반 설정을 저장했습니다.")
@@ -1037,5 +1346,7 @@ class SettingsWindow(QMainWindow):
         self.autostart_toggled.emit(checked)
 
     def closeEvent(self, event) -> None:
+        self._geometry_save_timer.stop()
+        self._commit_window_state()
         event.ignore()
         self.hide()
