@@ -108,7 +108,6 @@ def main() -> int:
     from PySide6.QtWidgets import QApplication, QWidget
 
     from app import APP_VERSION
-    from app.promo import default_promo
     from app.switcher import SwitchIssue
     from app.ui.capture_dialog import CaptureDialog
     from app.ui.dialogs import (
@@ -235,7 +234,7 @@ def main() -> int:
         "dialog-title-rule": lambda: TextPromptDialog(
             "제목으로 창 구분하기", "같은 앱의 창이 여러 개일 때, 창 제목에 이 글이 들어간 창만 고릅니다. 비우면 제목을 따지지 않습니다.",
             "", "예: 타임라인", theme),
-        "dialog-exit": lambda: ExitPromoDialog(default_promo(), theme),
+        "dialog-exit": lambda: ExitPromoDialog(theme),
         "dialog-update-new": lambda: UpdateDialog(new_version, APP_VERSION, theme),
         "dialog-update-latest": lambda: UpdateDialog({"kind": "uptodate", "latest": APP_VERSION}, APP_VERSION, theme),
         "dialog-update-error": lambda: UpdateDialog({"kind": "error"}, APP_VERSION, theme),

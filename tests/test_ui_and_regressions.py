@@ -19,7 +19,7 @@ from app.models import (
     MonitorInfo,
     PixelRect,
 )
-from app.promo import FIXED_PROMO_BADGE, PromoInfo, default_promo
+from app.promo import PROMO_BADGE
 from app.snap import MagneticSnapController
 from app.switcher import SwitchIssue
 from app.ui.capture_dialog import CaptureDialog
@@ -121,17 +121,15 @@ def test_b3_and_m13_offcut_branding_isolation_and_start_exit_copy() -> None:
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     assert "자매" not in readme
 
-    # 원격에서 자매 브랜드 문구가 들어있는 PromoInfo를 넘겨도 UI는 '추천 도구 · AD' 고정
-    forged = PromoInfo(subtitle="싹싹김치의 자매 브랜드")
-    exit_dlg = ExitPromoDialog(forged, theme)
+    exit_dlg = ExitPromoDialog(theme)
     exit_texts = [l.text() for l in exit_dlg.findChildren(QLabel) if l.text()]
-    assert FIXED_PROMO_BADGE in exit_texts
+    assert PROMO_BADGE == "추천 도구 · AD" and PROMO_BADGE in exit_texts
     assert all("자매" not in t for t in exit_texts)
     assert "종료" in exit_dlg.windowTitle()
 
     # 시작할 때 띄우는 팝업은 없앴다: 종류를 고르는 인자도, 전용 그림도 남지 않는다
     with pytest.raises(TypeError):
-        ExitPromoDialog(default_promo(), theme, trigger="on_start")
+        ExitPromoDialog(theme, trigger="on_start")
     assert not (ROOT / "app" / "assets" / "popup_start.png").exists()
 
 
@@ -143,7 +141,7 @@ def test_promo_image_label_uses_signal_not_instance_monkeypatch() -> None:
 
     _app()
     theme = get_theme("dark")
-    dlg = ExitPromoDialog(default_promo(), theme)
+    dlg = ExitPromoDialog(theme)
     labels = [l for l in dlg.findChildren(QLabel) if l.objectName() == "AdImage"]
     assert labels, "embedded popup image label missing"
     label = labels[0]
@@ -151,11 +149,11 @@ def test_promo_image_label_uses_signal_not_instance_monkeypatch() -> None:
     assert hasattr(type(label), "clicked"), "clickable label must expose a Qt Signal"
 
     for _ in range(10):
-        d = ExitPromoDialog(default_promo(), theme)
+        d = ExitPromoDialog(theme)
         del d
     gc.collect()
     # 손상됐다면 이후 painting/위젯 생성에서 access violation으로 프로세스가 죽는다.
-    probe = ExitPromoDialog(default_promo(), theme)
+    probe = ExitPromoDialog(theme)
     assert probe is not None
     snap = SnapOverlayWindow(theme)
     snap.hide()
@@ -579,7 +577,6 @@ def test_n7_exit_promo_once_and_killswitch_quit_cleanly_inside_event_loop() -> N
 
     with patch("main.Win32Backend", return_value=_NoopBackend()), \
          patch("main.load_config", return_value=LoadResult(config=cfg)), \
-         patch("main.fetch_promo_async"), \
          patch("main.check_for_update"), \
          patch("app.hotkeys.GlobalHotkeyManager.reload", return_value=[]), \
          patch.object(ExitPromoDialog, "exec", _tracked_promo_exec):
@@ -618,7 +615,6 @@ def test_n7_exit_promo_once_and_killswitch_quit_cleanly_inside_event_loop() -> N
 
     with patch("main.Win32Backend", return_value=_NoopBackend()), \
          patch("main.load_config", return_value=LoadResult(config=cfg2)), \
-         patch("main.fetch_promo_async"), \
          patch("main.check_for_update"), \
          patch("app.hotkeys.GlobalHotkeyManager.reload", return_value=[]), \
          patch.object(UpdateDialog, "exec", _tracked_upd_exec):
@@ -686,7 +682,6 @@ def test_update_snooze_and_skip_actually_suppress_auto_alerts() -> None:
 
     with patch("main.Win32Backend", return_value=_NoopBackend()), \
          patch("main.load_config", return_value=LoadResult(config=cfg)), \
-         patch("main.fetch_promo_async"), \
          patch("main.check_for_update"), \
          patch("app.hotkeys.GlobalHotkeyManager.reload", return_value=[]):
         ctrl = SsakWindowSplitController(app, start_minimized=False)

@@ -276,7 +276,6 @@ class _controller:
             patch("main.Win32Backend", return_value=_Backend()),
             patch("main.load_config", return_value=self._load),
             patch("main.save_config", side_effect=lambda c: self.saved.append(json.loads(json.dumps(c.to_dict())))),
-            patch("main.fetch_promo_async"),
             patch("main.check_for_update"),
             patch("app.hotkeys.GlobalHotkeyManager.reload", return_value=[]),
             patch("main.MagneticSnapController.start"),

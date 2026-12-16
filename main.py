@@ -28,14 +28,7 @@ from app.models import (
     LiveWindow,
 )
 from app.monitor import topology_key
-from app.promo import (
-    PromoInfo,
-    default_promo,
-    fetch_promo_async,
-    load_cached_promo,
-    should_show_promo,
-    today_iso,
-)
+from app.promo import should_show_promo, today_iso
 from app.snap import AutoPlaceWatcher, MagneticSnapController
 from app.storage import default_config_dir, load_config, save_config
 from app.switcher import SwitchIssue, SwitchReport, SwitchWorker, WorkspaceSwitcher
@@ -68,7 +61,6 @@ class _AsyncBridge(QObject):
     """백그라운드 스레드 결과를 Qt 메인 스레드로 안전하게 마샬링."""
 
     update_ready = Signal(object, bool, bool)  # (result dict, manual, safety_only)
-    promo_ready = Signal(object)  # (PromoInfo)
 
 
 def _notify_running_instance() -> bool:
@@ -133,7 +125,6 @@ class SsakWindowSplitController(QObject):
         self._switcher = WorkspaceSwitcher(self._backend)
         self._bridge = _AsyncBridge(self)
         self._bridge.update_ready.connect(self._on_update_result)
-        self._bridge.promo_ready.connect(self._on_promo_loaded)
 
         # 설정 로드 (일시 잠금 시 덮어쓰기 방지, 손상 시 백업 성공 후에만 복구)
         load_res = load_config()
@@ -152,10 +143,6 @@ class SsakWindowSplitController(QObject):
         self._monitors = self._backend.enumerate_monitors()
         self._topo = topology_key(self._monitors)
         self._active_slot_id = 0
-        self._promo_info: PromoInfo = (
-            load_cached_promo() if self._update_prefs.auto_check_enabled else default_promo()
-        )
-        self._promo_fetch_started = False
         self._active_worker: SwitchWorker | None = None
         self._progress_dialog: SwitchProgressDialog | None = None
         self._capture_dialog: CaptureDialog | None = None
@@ -265,12 +252,7 @@ class SsakWindowSplitController(QObject):
         self._snap.start()
         self._auto_place.start()
 
-        if self._update_prefs.auto_check_enabled:
-            self._start_promo_fetch_if_needed()
-            self._check_update(manual=False)
-        else:
-            self._promo_info = default_promo()
-            self._check_update(manual=False, safety_only=True)
+        self._check_update(manual=False, safety_only=not self._update_prefs.auto_check_enabled)
 
         if not self._start_minimized:
             self.show_pad()
@@ -727,18 +709,9 @@ class SsakWindowSplitController(QObject):
             return
         self._update_prefs = prefs
         if enabled:
-            self._promo_info = load_cached_promo()
-            self._start_promo_fetch_if_needed()
             self._notify_toast("시작 시 업데이트 자동 확인을 켰습니다.")
         else:
-            self._promo_info = default_promo()
             self._notify_toast("시작 시 업데이트 자동 확인을 껐습니다. 사용 중지 안내 확인만 유지됩니다.")
-
-    def _start_promo_fetch_if_needed(self) -> None:
-        if getattr(self, "_promo_fetch_started", False):
-            return
-        self._promo_fetch_started = True
-        fetch_promo_async(on_loaded=lambda info: self._bridge.promo_ready.emit(info))
 
     def _check_update(self, manual: bool, safety_only: bool = False) -> None:
         def _deliver(result: dict) -> None:
@@ -820,17 +793,12 @@ class SsakWindowSplitController(QObject):
                 self._active_modal = None
         self._quit_immediately()
 
-    def _on_promo_loaded(self, info: PromoInfo) -> None:
-        if self._update_prefs.auto_check_enabled:
-            self._promo_info = info
-
     def _show_promo_dialog(self) -> None:
         def _snooze() -> None:
             self._config.promo_snooze_date = today_iso()
             self._safe_save_config()
 
         dlg = ExitPromoDialog(
-            promo=self._promo_info,
             theme=self._theme,
             on_snooze_today=_snooze,
         )
@@ -884,11 +852,7 @@ class SsakWindowSplitController(QObject):
             self._settings.commit_pending_edits()
         had_modal = self._active_modal is not None
         self._close_active_modal()
-        if (
-            not had_modal
-            and should_show_promo(self._config, PROMO_MODE_ON_EXIT)
-            and self._promo_info.enabled
-        ):
+        if not had_modal and should_show_promo(self._config, PROMO_MODE_ON_EXIT):
             self._show_promo_dialog()
         self.cleanup_resources()
         self._app.quit()

@@ -1,17 +1,17 @@
-"""업데이트 체크(화이트리스트/리다이렉트 차단/m20) 및 OFFCUT 프로모(B3 배지 고정/m12 리다이렉트·호스트 제한) 테스트."""
+"""업데이트 체크(화이트리스트/리다이렉트 차단/m20) 및 OFFCUT 안내 테스트."""
 
 from __future__ import annotations
 
+import re
+from pathlib import Path
+
 import pytest
 
-from app import DEFAULT_OFFCUT_URL, LATEST_RELEASE_URL
+from app import LATEST_RELEASE_URL
 from app.models import PROMO_MODE_OFF, PROMO_MODE_ON_EXIT, AppConfig
 from app.promo import (
-    FIXED_PROMO_BADGE,
-    _NoRedirect as PromoNoRedirect,
-    is_allowed_promo_feed_url,
-    is_allowed_promo_target_url,
-    parse_promo_json,
+    PROMO_IMAGE,
+    PROMO_URL,
     should_show_promo,
 )
 from app.updater import (
@@ -30,6 +30,8 @@ from ssak_update import (
     skip_update_version,
     snooze_update_alerts,
 )
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_version_comparison_and_decisions() -> None:
@@ -99,49 +101,23 @@ def test_update_url_allowlists_and_m20_strict_releases_path() -> None:
     assert not is_allowed_release_url("https://github.com/gyqls051-arch/ssakssak-window-split/releases?x=1")
 
 
-def test_m19_and_m12_redirect_blocking() -> None:
-    """M19(10) & m12: 업데이트와 프로모 모두 HTTP 리다이렉트를 차단한다."""
+def test_m19_redirect_blocking() -> None:
+    """M19(10): 업데이트 확인은 HTTP 리다이렉트를 차단한다."""
     with pytest.raises(ValueError):
         UpdaterNoRedirect().redirect_request(None, None, 302, "Found", {}, "https://evil.example/version.json")
-    with pytest.raises(ValueError):
-        PromoNoRedirect().redirect_request(None, None, 302, "Found", {}, "http://www.ssakkimchi.com/promo.json")
 
 
-def test_b3_and_m12_promo_ignores_remote_subtitle_and_restricts_host() -> None:
-    """B3 & m12: 원격 subtitle('싹싹김치의 자매 브랜드')을 무시하고 '추천 도구 · AD' 고정 + offcut.dev 호스트만 허용."""
-    info = parse_promo_json(
-        {
-            "banner": {
-                "enabled": True,
-                "title": "OFFCUT STUDIO",
-                "subtitle": "싹싹김치의 자매 브랜드",
-                "url": "https://evil.example.com/phish",
-                "desc": "컷편집 가속기",
-            }
-        }
-    )
-    assert info.enabled is True
-    assert info.subtitle == FIXED_PROMO_BADGE == "추천 도구 · AD"
-    assert "자매" not in info.subtitle
-    assert info.url == DEFAULT_OFFCUT_URL
+def test_promo_is_built_in_and_never_downloaded() -> None:
+    """OFFCUT 안내는 앱에 든 그림과 링크만 쓴다. 인터넷에서 받거나 저장해 둔 값을 읽지 않는다."""
+    assert PROMO_URL == "https://www.offcut.dev/"
+    assert (ROOT / "app" / "assets" / PROMO_IMAGE).is_file()
+    sources = {p: p.read_text(encoding="utf-8") for p in [ROOT / "main.py", *(ROOT / "app").rglob("*.py")]}
+    assert [p.name for p, text in sources.items() if "promo.json" in text or "promo_cache" in text] == []
+    network = re.compile(r"urllib\.request|http\.client|QNetworkAccessManager|import (?:requests|socket)|urlopen")
+    assert {p.name for p, text in sources.items() if network.search(text)} <= {"updater.py"}
 
-    valid_offcut = parse_promo_json(
-        {
-            "banner": {
-                "enabled": True,
-                "url": "https://offcut.dev/download",
-            }
-        }
-    )
-    assert valid_offcut.url == DEFAULT_OFFCUT_URL
-    assert is_allowed_promo_feed_url("https://www.ssakkimchi.com/promo.json") is True
-    assert is_allowed_promo_feed_url("https://evil.example/promo.json") is False
-    assert is_allowed_promo_target_url("https://www.offcut.dev/") is True
-    assert is_allowed_promo_target_url("https://not-offcut.dev/") is False
 
-    disabled = parse_promo_json({"banner": {"enabled": False}})
-    assert disabled.enabled is False
-
+def test_promo_shows_only_on_exit_and_once_a_day_when_snoozed() -> None:
     cfg = AppConfig(promo_mode=PROMO_MODE_ON_EXIT, promo_snooze_date="")
     assert should_show_promo(cfg, PROMO_MODE_ON_EXIT, today="2026-12-16") is True
     assert should_show_promo(cfg, "on_start", today="2026-12-16") is False
@@ -152,17 +128,6 @@ def test_b3_and_m12_promo_ignores_remote_subtitle_and_restricts_host() -> None:
 
     cfg.promo_mode = PROMO_MODE_OFF
     assert should_show_promo(cfg, PROMO_MODE_ON_EXIT, today="2026-12-17") is False
-
-
-@pytest.mark.parametrize("key", ["title", "desc", "button"])
-@pytest.mark.parametrize("text", ["싹싹김치 패밀리", "같은 팀이 만든 앱", "our sister brand"])
-def test_promo_ownership_wording_falls_back_in_every_remote_text_field(key: str, text: str) -> None:
-    banner = {"enabled": True, "title": "OFFCUT STUDIO", "desc": "컷편집 가속기", "button": "보러가기"}
-    banner[key] = text
-    info = parse_promo_json({"banner": banner})
-    assert "자매" not in info.title + info.desc + info.button
-    assert "같은 팀" not in info.title + info.desc + info.button
-    assert "sister" not in (info.title + info.desc + info.button).lower()
 
 
 def test_update_alert_prefs_auto_snooze_skip_and_save_failure(tmp_path) -> None:

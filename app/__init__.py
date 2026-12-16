@@ -15,9 +15,6 @@ VERSION_INFO_URL = (
     f"https://raw.githubusercontent.com/{GITHUB_OWNER}/{GITHUB_REPO}/main/version.json"
 )
 
-# OFFCUT 원격 프로모 JSON (싹싹김치 공홈 공용)
-PROMO_URL = "https://www.ssakkimchi.com/promo.json"
-DEFAULT_OFFCUT_URL = "https://www.offcut.dev/"
 HOMEPAGE_URL = "https://www.ssakkimchi.com/"
 
 # 사용자 세션별 단일 인스턴스 잠금 (다른 Windows 사용자 세션과 충돌하지 않도록 Local\ 사용)
