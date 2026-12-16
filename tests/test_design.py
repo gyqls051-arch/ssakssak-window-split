@@ -82,8 +82,7 @@ def test_package_names_are_korean_and_ids_are_unchanged() -> None:
     assert r"AppMutex=Local\SsakKimchi_WindowSplit_SingleInstance_v1" in iss
     assert "OutputBaseFilename=SsakKimchiWindowSplit-Setup" in iss
     assert 'ValueName: "SsakKimchiWindowSplit"' in iss
-    assert r'Type: files; Name: "{autoprograms}\싹싹김치 창분할.lnk"' in iss
-    assert r'Type: files; Name: "{autodesktop}\싹싹김치 창분할.lnk"' in iss
+    assert "싹싹김치 창분할.lnk" not in iss
     assert f'#define MyAppUserModelID "{APP_USER_MODEL_ID}"' in iss
     assert iss.count('AppUserModelID: "{#MyAppUserModelID}"') == 2
     for pattern in re.findall(r"Wizard(?:Small)?ImageFile=(\S+)", iss):
