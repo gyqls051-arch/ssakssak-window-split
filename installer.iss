@@ -48,9 +48,6 @@ Name: "desktopicon"; Description: "바탕 화면에 바로 가기 만들기"; Gr
 [InstallDelete]
 ; n13: 업데이트 설치 시 이전 버전 _internal 잔여 DLL 정리
 Type: filesandordirs; Name: "{app}\_internal"
-; 구버전(싹싹김치 창분할)에서 올릴 때 이전 이름 바로가기가 중복으로 남지 않게 정리
-Type: files; Name: "{autoprograms}\싹싹김치 창분할.lnk"
-Type: files; Name: "{autodesktop}\싹싹김치 창분할.lnk"
 
 [Files]
 Source: "dist\SsakKimchiWindowSplit\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
