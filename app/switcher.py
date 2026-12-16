@@ -21,6 +21,7 @@ from app.matcher import (
 )
 from app.models import (
     LAUNCH_POLICY_AUTO_LAUNCH,
+    TITLE_HINT_LIMIT,
     AppConfig,
     LiveWindow,
     MonitorInfo,
@@ -71,6 +72,7 @@ class SwitchReport:
     minimized_others_count: int = 0
     monitor_fallback_count: int = 0
     skipped_ambiguous_count: int = 0
+    skipped_labels: list[str] = field(default_factory=list)  # 어느 창인지 몰라 건너뛴 앱
     cancelled: bool = False
     issues: list[SwitchIssue] = field(default_factory=list)
 
@@ -92,7 +94,7 @@ class SwitchReport:
         if self.monitor_fallback_count:
             parts.append(f"모니터 변경 폴백 {self.monitor_fallback_count}개")
         if self.skipped_ambiguous_count:
-            parts.append(f"제목이 달라진 창 {self.skipped_ambiguous_count}개 건너뜀")
+            parts.append(f"어느 창인지 몰라 {self.skipped_ambiguous_count}개 건너뜀")
         failed = len(self.issues) - self.skipped_ambiguous_count
         if failed > 0:
             parts.append(f"실패 {failed}개")
@@ -109,7 +111,7 @@ def capture_windows_to_rules(
 
     - all_windows가 주어지면 전체 열린 창 기준으로 order_index를 매겨,
       같은 앱의 2·3번 창만 골라 저장해도 순번이 뒤바뀌지 않도록 한다.
-    - 같은 앱이 2창 이상이면 title_hint를 낮은 가중치 힌트로 저장하고,
+    - 다시 켠 뒤에도 같은 문서를 찾도록 제목(title_hint)과 같은 앱의 창 수를 늘 저장하고,
       세션 중에는 session_hwnd + session_pid로 최우선 매칭한다.
     - 최소화된 창은 capture_rect(rcNormalPosition 복원 좌표)로 저장한다.
     """
@@ -131,7 +133,6 @@ def capture_windows_to_rules(
         )
         norm = pixel_to_norm(ref_rect, mon.work_rect)
         key = (win.aumid or win.exe_name).lower()
-        title_hint = win.title[:80] if app_counts.get(key, 0) >= 2 else ""
         rules.append(
             WindowRule(
                 app_label=win.display_app_name,
@@ -140,7 +141,8 @@ def capture_windows_to_rules(
                 aumid=win.aumid,
                 class_name=win.class_name,
                 title_contains="",
-                title_hint=title_hint,
+                title_hint=win.title[:TITLE_HINT_LIMIT],
+                same_app_count=app_counts.get(key, 1),
                 order_index=win.order_index,
                 monitor_index=mon.index,
                 monitor_device=mon.device_name,
@@ -314,12 +316,13 @@ class WorkspaceSwitcher:
     ) -> None:
         for rule, windows in ambiguous:
             report.skipped_ambiguous_count += 1
+            report.skipped_labels.append(rule.app_label)
             report.issues.append(
                 SwitchIssue(
                     app_label=rule.app_label,
-                    reason_title=f"{rule.app_label} 창 {len(windows)}개 중 저장한 제목과 맞는 창이 없어 건너뛰었습니다",
-                    cause=f"저장할 때 제목은 '{rule.title_hint}'였습니다.",
-                    action_hint="원하는 창을 제자리에 둔 뒤 현재 화면을 다시 저장해 주세요.",
+                    reason_title=f"{rule.app_label} 창 {len(windows)}개 중 저장한 창을 알 수 없어 건너뛰었습니다",
+                    cause=f"저장할 때 제목은 '{rule.title_hint}'였습니다." if rule.title_hint else "저장한 제목이 없습니다.",
+                    action_hint="설정의 앱별 배치에서 그 앱의 더 보기를 눌러 놓을 창을 골라 주세요.",
                     technical_detail="; ".join(w.title for w in windows)[:400],
                     toast_only=True,
                 )
@@ -473,7 +476,9 @@ class WorkspaceSwitcher:
         pending_launch: list[WindowRule] = []
         for rule in unmatched:
             policy = rule.resolved_launch_policy(config.global_launch_policy)
-            if policy == LAUNCH_POLICY_AUTO_LAUNCH:
+            # 방금 건너뛴 앱은 이미 켜져 있다. 또 켜면 모르는 창만 하나 더 생긴다
+            skipped = any(_is_same_app(rule, other) for other, _windows in found.ambiguous)
+            if not skipped and policy == LAUNCH_POLICY_AUTO_LAUNCH:
                 pending_launch.append(rule)
             else:
                 report.skipped_closed_count += 1

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import struct
 import sys
 from dataclasses import dataclass
 from functools import lru_cache
@@ -46,11 +47,32 @@ def plain_label(
     return lbl
 
 
+# Windows 의 Qt 는 글꼴에 적힌 굵기마다 파일 전체를 메모리에 올린다(한 벌에 약 7MB). 화면은 이 셋만 쓴다.
+_USED_WEIGHTS = (600, 700, 800)
+
+
+def _font_with_used_weights() -> bytes:
+    """글자 모양은 그대로 두고, 메모리에 읽은 글꼴의 굵기 목록(fvar)만 쓰는 것으로 줄인다."""
+    data = bytearray(Path(asset_path("PretendardVariable.ttf")).read_bytes())
+    tables = int.from_bytes(data[4:6], "big")
+    fvar = next((int.from_bytes(data[r + 8:r + 12], "big") for r in range(12, 12 + 16 * tables, 16)
+                 if data[r:r + 4] == b"fvar"), 0)
+    if fvar:
+        axes_at, _reserved, axes, axis_size, count, size = struct.unpack(">6H", data[fvar + 4:fvar + 16])
+        first = fvar + axes_at + axes * axis_size
+        listed = [bytes(data[first + size * i:first + size * (i + 1)]) for i in range(count)]
+        used = [item for item in listed if int.from_bytes(item[4:6], "big") in _USED_WEIGHTS]
+        if len(used) == len(_USED_WEIGHTS):
+            data[first:first + size * len(used)] = b"".join(used)
+            data[fvar + 12:fvar + 14] = struct.pack(">H", len(used))
+    return bytes(data)
+
+
 def init_app_font(app=None) -> str:
-    """앱에 들어 있는 Pretendard 를 이 프로세스에만 등록한다 (설치·내려받기 없음)."""
+    """앱에 들어 있는 Pretendard 를 이 프로세스에만 등록한다 (설치, 내려받기 없음)."""
     global _RESOLVED_FONT_FAMILY
     if _RESOLVED_FONT_FAMILY == _FALLBACK_FAMILY:
-        fid = QFontDatabase.addApplicationFont(asset_path("PretendardVariable.ttf"))
+        fid = QFontDatabase.addApplicationFontFromData(_font_with_used_weights())
         families = QFontDatabase.applicationFontFamilies(fid) if fid >= 0 else []
         if families:
             _RESOLVED_FONT_FAMILY = families[0]
@@ -241,9 +263,11 @@ def build_stylesheet(t: ThemeTokens) -> str:
     """싹싹김치 공통 규칙(글자·단추·입력·목록·대화상자)을 담은 전역 QSS."""
     check_svg = asset_path("check_white.svg" if t.point_ink == "#ffffff" else "check_dark.svg")
     chevron_svg = asset_path("chevron_down_light.svg" if t.name == "light" else "chevron_down_dark.svg")
+    # 글꼴은 하나만 적는다. 예비 글꼴을 같이 적으면 Qt 가 PC 의 모든 글꼴을 읽어 메모리를 약 250MB 더 쓴다.
+    # 없는 글자는 적지 않아도 Windows 글꼴로 그려진다.
     return f"""
     * {{
-        font-family: "{_RESOLVED_FONT_FAMILY}", "Malgun Gothic";
+        font-family: "{_RESOLVED_FONT_FAMILY}";
         color: {t.ink};
         selection-background-color: {t.point};
         selection-color: {t.point_ink};

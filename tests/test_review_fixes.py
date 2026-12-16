@@ -291,7 +291,8 @@ class _controller:
     def __exit__(self, *exc) -> None:
         self.ctrl._quitting = True
         self.ctrl.cleanup_resources()
-        self.ctrl._settings._geometry_save_timer.stop()
+        if self.ctrl._settings is not None:
+            self.ctrl._settings._geometry_save_timer.stop()
         for p in self._patches:
             p.stop()
 
@@ -302,7 +303,7 @@ class _controller:
 def test_4_name_typed_right_after_resize_survives() -> None:
     cfg = _config()
     with _controller(cfg) as ctrl:
-        st = ctrl._settings
+        st = ctrl._ensure_settings()
         st.show()
         st.resize(760, 700)
         edit = st._slot_name_edit
@@ -319,7 +320,7 @@ def test_4_name_typed_right_after_resize_survives() -> None:
 def test_4_pending_name_is_saved_when_slot_changes_or_window_closes() -> None:
     cfg = _config()
     with _controller(cfg) as ctrl:
-        st = ctrl._settings
+        st = ctrl._ensure_settings()
         st.show()
         st._slot_name_edit.selectAll()
         QTest.keyClicks(st._slot_name_edit, "first")
@@ -495,7 +496,7 @@ def test_7_reopening_does_not_shift_window() -> None:
 def test_7_minimized_settings_comes_back() -> None:
     cfg = _config()
     with _controller(cfg) as ctrl:
-        ctrl._settings.show()
+        ctrl._ensure_settings().show()
         ctrl._settings.showMinimized()
         assert ctrl._settings.isMinimized()
         ctrl.open_settings()
@@ -519,7 +520,7 @@ def _hint_rule(hint: str, order: int = 0, **kw) -> WindowRule:
 
 
 def test_8_single_window_is_used_even_if_title_changed() -> None:
-    matched, unmatched = match_rules_to_windows([_hint_rule("메일")], [_win(1, "chrome.exe", "뉴스")], 9999)
+    matched, unmatched = match_rules_to_windows([_hint_rule("메일", same_app_count=1)], [_win(1, "chrome.exe", "뉴스")], 9999)
     assert [w.hwnd for _, w in matched] == [1] and not unmatched
 
 
@@ -529,11 +530,11 @@ def test_8_several_windows_without_title_match_are_skipped() -> None:
     assert matched == [] and len(unmatched) == 1
 
 
-def test_8_last_remaining_window_after_title_match_is_used() -> None:
+def test_8_last_remaining_window_is_not_taken_when_several_were_saved() -> None:
     live = [_win(1, "chrome.exe", "메일"), _win(2, "chrome.exe", "지도", left=600)]
     rules = [_hint_rule("메일"), _hint_rule("일정", 1)]
     matched, unmatched = match_rules_to_windows(rules, live, 9999)
-    assert {r.title_hint: w.hwnd for r, w in matched} == {"메일": 1, "일정": 2} and not unmatched
+    assert {r.title_hint: w.hwnd for r, w in matched} == {"메일": 1} and len(unmatched) == 1
 
 
 def test_8_session_window_wins_even_if_title_changed() -> None:

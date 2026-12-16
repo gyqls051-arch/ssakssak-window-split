@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
 )
 
 from app import APP_NAME, APP_VERSION, RELEASES_URL
+from app.matcher import same_app_windows
 from app.models import (
     LAUNCH_POLICY_AUTO_LAUNCH,
     LAUNCH_POLICY_INHERIT,
@@ -49,6 +50,7 @@ from app.models import (
     THEME_LIGHT,
     AppConfig,
     AutoPlaceRule,
+    LiveWindow,
     MonitorInfo,
     NormRect,
     SnapTemplate,
@@ -222,6 +224,7 @@ class _RuleRow(QWidget):
 
     policy_changed = Signal(str)
     title_requested = Signal()
+    window_menu_requested = Signal(QMenu)
     picked = Signal()
     remove_requested = Signal()
 
@@ -252,6 +255,8 @@ class _RuleRow(QWidget):
         self.policy.currentIndexChanged.connect(lambda _i: self.policy_changed.emit(str(self.policy.currentData())))
         self.more = icon_button("more", f"{label} 더 보기", theme.ink, 20, 32)
         menu = QMenu(self.more)
+        windows_menu = menu.addMenu("이 자리에 놓을 창 고르기")
+        windows_menu.aboutToShow.connect(lambda: self.window_menu_requested.emit(windows_menu))
         menu.addAction("제목으로 창 구분하기").triggered.connect(lambda: self.title_requested.emit())
         menu.addAction("목록에서 빼기").triggered.connect(lambda: self.remove_requested.emit())
         self.more.setMenu(menu)
@@ -348,6 +353,7 @@ class SettingsWindow(KeyboardFocusWindow, QMainWindow):
         self._theme = theme
         self._topo = topology_key(monitors)
         self._selected_slot_id: int = 1
+        self.windows_provider: Callable[[], list[LiveWindow]] = list
         self._syncing = False
         self._nav_mode = ""  # resizeEvent가 생성자 도중에도 올 수 있어 미리 둔다
         self._normal_geometry: QRect | None = None
@@ -1204,6 +1210,7 @@ class SettingsWindow(KeyboardFocusWindow, QMainWindow):
         for idx, rule in enumerate(rules):
             row = _RuleRow(rule, idx, self._theme)
             row.policy_changed.connect(lambda value, i=idx: self._update_rule_policy(i, value))
+            row.window_menu_requested.connect(lambda menu, i=idx: self._fill_window_menu(i, menu))
             row.title_requested.connect(lambda i=idx: self._ask_rule_title(i))
             row.remove_requested.connect(lambda i=idx: self._delete_rule(i))
             row.set_compact(self.width() < SETTINGS_NAV_TOP_WIDTH, self.width() < SETTINGS_NAV_NARROW_WIDTH)
@@ -1224,6 +1231,26 @@ class SettingsWindow(KeyboardFocusWindow, QMainWindow):
         for i, row in enumerate(self._rows):
             if new is not None and row.isAncestorOf(new):
                 self._pick_window(i)
+
+    def _fill_window_menu(self, row_idx: int, menu: QMenu) -> None:
+        """지금 열려 있는 같은 앱의 창을 보여 주고, 고른 창을 이 칸의 창으로 기억한다."""
+        menu.clear()
+        rules = self._config.get_slot(self._selected_slot_id).rules_for_topology(self._topo)
+        windows = same_app_windows(rules[row_idx], self.windows_provider()) if row_idx < len(rules) else []
+        for win in windows:
+            text = win.title.strip() or "제목 없는 창"
+            act = menu.addAction((text if len(text) <= 48 else text[:47] + "…").replace("&", "&&"))
+            act.setToolTip(text)
+            act.triggered.connect(
+                lambda _c=False, r=rules[row_idx], w=win: self._remember_window(r, w, len(windows))
+            )
+        if not windows:
+            menu.addAction("열려 있는 창이 없습니다").setEnabled(False)
+
+    def _remember_window(self, rule: WindowRule, win: LiveWindow, count: int) -> None:
+        rule.bind_to(win, count)
+        self._after_slot_edit()
+        self.show_toast(f"{rule.app_label} 자리에 놓을 창을 기억했습니다.")
 
     def _ask_rule_title(self, row_idx: int) -> None:
         rules = self._config.get_slot(self._selected_slot_id).rules_for_topology(self._topo)

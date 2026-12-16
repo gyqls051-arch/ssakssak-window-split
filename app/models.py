@@ -197,6 +197,10 @@ class LiveWindow:
         return self.extended_rect
 
 
+# 프리미어처럼 긴 경로가 제목에 들어가도 문서 이름까지 남는 길이
+TITLE_HINT_LIMIT = 300
+
+
 @dataclass
 class WindowRule:
     """슬롯 안에 저장되는 개별 앱/창 배치 항목."""
@@ -208,6 +212,7 @@ class WindowRule:
     class_name: str = ""
     title_contains: str = ""
     title_hint: str = ""
+    same_app_count: int = 0  # 저장할 때 열려 있던 같은 앱의 창 수 (0 = 예전 파일이라 모름)
     order_index: int = 0
     monitor_index: int = 0
     monitor_device: str = ""
@@ -219,6 +224,18 @@ class WindowRule:
     # 세션 전용 힌트 (JSON에 영구 저장하지 않으며, 현재 세션에서 창이 살아 있으면 최우선 매칭)
     session_hwnd: int = 0
     session_pid: int = 0
+
+    def bind_to(self, win: LiveWindow, same_app_count: int) -> None:
+        """사용자가 직접 고른 창을 이 칸의 창으로 기억한다. 제목은 다시 켠 뒤에도 남는다."""
+        self.session_hwnd, self.session_pid = win.hwnd, win.pid
+        self.class_name, self.include_tool_window = win.class_name, win.is_tool_window
+        self.title_hint, self.title_contains = win.title[:TITLE_HINT_LIMIT], ""
+        self.same_app_count, self.order_index = same_app_count, win.order_index
+
+    @property
+    def saved_among_many(self) -> bool:
+        """저장할 때 같은 앱의 창이 둘 이상이었는지. 예전 파일은 그때만 제목을 적어 두었다."""
+        return self.same_app_count >= 2 or (self.same_app_count == 0 and bool(self.title_hint.strip()))
 
     def resolved_launch_policy(self, global_policy: str) -> str:
         if self.launch_policy in (LAUNCH_POLICY_RUNNING_ONLY, LAUNCH_POLICY_AUTO_LAUNCH):
@@ -238,6 +255,7 @@ class WindowRule:
             "class_name": self.class_name,
             "title_contains": self.title_contains,
             "title_hint": self.title_hint,
+            "same_app_count": int(self.same_app_count),
             "order_index": int(self.order_index),
             "monitor_index": int(self.monitor_index),
             "monitor_device": self.monitor_device,
@@ -264,6 +282,7 @@ class WindowRule:
             class_name=str(data.get("class_name") or ""),
             title_contains=str(data.get("title_contains") or ""),
             title_hint=str(data.get("title_hint") or ""),
+            same_app_count=max(0, _safe_int(data.get("same_app_count"), 0)),
             order_index=max(0, _safe_int(data.get("order_index"), 0)),
             monitor_index=max(0, _safe_int(data.get("monitor_index"), 0)),
             monitor_device=str(data.get("monitor_device") or ""),
