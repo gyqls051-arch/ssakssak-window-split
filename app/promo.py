@@ -24,7 +24,6 @@ FIXED_PROMO_BADGE = "추천 도구 · AD"
 
 ALLOWED_PROMO_FEED_HOSTS = frozenset({"ssakkimchi.com", "www.ssakkimchi.com"})
 ALLOWED_PROMO_TARGET_HOSTS = frozenset({"offcut.dev", "www.offcut.dev"})
-PROMO_START_IMAGE = "popup_start.png"
 PROMO_EXIT_IMAGE = "popup_exit.png"
 
 _OWNERSHIP = re.compile(
@@ -75,7 +74,7 @@ def today_iso() -> str:
 
 
 def should_show_promo(config: AppConfig, trigger: str, today: str | None = None) -> bool:
-    """현재 트리거('on_exit' | 'on_start')에서 OFFCUT 팝업을 띄워야 하는지 판정."""
+    """현재 트리거('on_exit')에서 OFFCUT 팝업을 띄워야 하는지 판정."""
     if config.promo_mode == PROMO_MODE_OFF:
         return False
     if config.promo_mode != trigger:

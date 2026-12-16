@@ -21,8 +21,7 @@ from PySide6.QtWidgets import (
 )
 
 from app import DEFAULT_OFFCUT_URL, LATEST_RELEASE_URL, RELEASES_URL
-from app.models import PROMO_MODE_ON_START
-from app.promo import FIXED_PROMO_BADGE, PROMO_EXIT_IMAGE, PROMO_START_IMAGE, PromoInfo
+from app.promo import FIXED_PROMO_BADGE, PROMO_EXIT_IMAGE, PromoInfo
 from app.storage import is_safe_https_url
 from app.switcher import SwitchIssue
 from app.ui.icons import make_icon
@@ -432,21 +431,19 @@ class ToastOverlay(QFrame):
 
 
 class ExitPromoDialog(QDialog):
-    """시작 또는 완전 종료 시 1회 노출되는 가벼운 OFFCUT 이미지 팝업."""
+    """완전 종료 시 1회 노출되는 가벼운 OFFCUT 이미지 팝업."""
 
     def __init__(
         self,
         promo: PromoInfo,
         theme: ThemeTokens,
         on_snooze_today: Callable[[], None] | None = None,
-        trigger: str = "on_exit",
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._promo = promo
         self._on_snooze_today = on_snooze_today
-        is_start = trigger == PROMO_MODE_ON_START
-        self.setWindowTitle("싹싹김치 창분할 시작 안내" if is_start else "싹싹김치 창분할 종료 안내")
+        self.setWindowTitle("싹싹김치 창분할 종료 안내")
         self.setModal(True)
         self.setMaximumWidth(500)
 
@@ -462,7 +459,7 @@ class ExitPromoDialog(QDialog):
         badge_row.addWidget(free_tag)
         root.addLayout(badge_row)
 
-        image = self._load_promo_image(is_start)
+        image = self._load_promo_image()
         if image.isNull():
             self._build_text_card(root, promo, theme)
         else:
@@ -478,15 +475,14 @@ class ExitPromoDialog(QDialog):
         bottom.addWidget(self._snooze_chk)
         bottom.addStretch(1)
 
-        exit_btn = QPushButton("닫기" if is_start else "종료하기")
+        exit_btn = QPushButton("종료하기")
         exit_btn.setDefault(True)
         exit_btn.clicked.connect(self._finish)
         bottom.addWidget(exit_btn)
         root.addLayout(bottom)
 
-    def _load_promo_image(self, is_start: bool) -> QPixmap:
-        filename = PROMO_START_IMAGE if is_start else PROMO_EXIT_IMAGE
-        return QPixmap(asset_path(filename))
+    def _load_promo_image(self) -> QPixmap:
+        return QPixmap(asset_path(PROMO_EXIT_IMAGE))
 
     def _build_image_card(self, root: QVBoxLayout, image: QPixmap) -> None:
         screen = self.screen() or QGuiApplication.primaryScreen()

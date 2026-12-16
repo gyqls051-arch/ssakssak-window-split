@@ -7,7 +7,7 @@ import uuid
 from typing import Callable
 
 from PySide6.QtCore import QRect, Qt, QTimer, Signal
-from PySide6.QtGui import QGuiApplication
+from PySide6.QtGui import QGuiApplication, QIcon
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -48,7 +48,6 @@ from app.models import (    SETTINGS_MAX_HEIGHT,
     PAD_MODE_POPUP,
     PROMO_MODE_OFF,
     PROMO_MODE_ON_EXIT,
-    PROMO_MODE_ON_START,
     SLOT_ACCENTS,
     SLOT_ICON_KEYS,
     THEME_DARK,
@@ -67,6 +66,10 @@ from app.ui.icons import make_app_icon, make_icon
 from app.ui.theme import ThemeTokens, plain_label
 
 
+# 400px 폭에서도 잘리지 않는 탭 이름 (전체 이름은 툴팁)
+NAV_SHORT_LABELS = ("슬롯", "실행", "스냅", "일반")
+
+
 def _wrap_cell_widget(widget: QWidget, margin_h: int = 6, margin_v: int = 6) -> QWidget:
     """m1: 테이블 셀 내부 위젯이 행 경계선에 붙지 않도록 6px 여백 컨테이너로 감싼다."""
     container = QWidget()
@@ -82,6 +85,7 @@ class SettingsWindow(QMainWindow):
     """싹싹김치 창분할 메인 설정창."""
 
     config_changed = Signal()
+    window_state_changed = Signal()  # 창 위치·크기·페이지만 바뀜 (화면을 다시 그리지 않음)
     capture_slot_requested = Signal(int)
     switch_slot_requested = Signal(int)
     hotkeys_reload_requested = Signal()
@@ -645,7 +649,6 @@ class SettingsWindow(QMainWindow):
         row_t.addWidget(plain_label("추천 도구 안내 팝업"))
         self._promo_combo = QComboBox()
         self._promo_combo.addItem("완전 종료 시 1회 (기본)", PROMO_MODE_ON_EXIT)
-        self._promo_combo.addItem("시작 시 1회", PROMO_MODE_ON_START)
         self._promo_combo.addItem("표시 안 함", PROMO_MODE_OFF)
         self._promo_combo.currentIndexChanged.connect(self._save_promo_mode)
         row_t.addWidget(self._promo_combo, 1)
@@ -709,7 +712,8 @@ class SettingsWindow(QMainWindow):
         for i, btn in enumerate(self._nav_buttons):
             active = i == index
             btn.setProperty("active", "true" if active else "false")
-            btn.setIcon(make_icon(icons[i], self._theme.accent if active else self._theme.muted, 17))
+            if self._nav_mode != "top":
+                btn.setIcon(make_icon(icons[i], self._theme.accent if active else self._theme.muted, 17))
             btn.style().unpolish(btn)
             btn.style().polish(btn)
 
@@ -720,7 +724,14 @@ class SettingsWindow(QMainWindow):
             self._config.settings_page = index
             self.config_changed.emit()
 
+    def commit_pending_edits(self) -> None:
+        """Enter나 초점 이동 전에 적어 둔 슬롯 이름을 지금 슬롯에 저장한다."""
+        if self._slot_name_edit.isModified():
+            self._slot_name_edit.setModified(False)
+            self._save_slot_meta()
+
     def select_slot(self, slot_id: int) -> None:
+        self.commit_pending_edits()
         self._selected_slot_id = max(1, min(9, slot_id))
         self._refresh_slot_view()
 
@@ -847,13 +858,14 @@ class SettingsWindow(QMainWindow):
     def _commit_window_state(self) -> None:
         if self.isMinimized():
             return
-        geom = [int(self.x()), int(self.y()), int(self.width()), int(self.height())]
+        # setGeometry로 되돌리므로 제목줄을 뺀 안쪽 좌표로 저장한다 (x()/y()를 쓰면 열 때마다 밀린다)
+        geom = list(self.geometry().getRect())
         page = int(self._pages.currentIndex())
         changed = self._config.settings_geometry != geom or self._config.settings_page != page
         if changed:
             self._config.settings_geometry = geom
             self._config.settings_page = page
-            self.config_changed.emit()
+            self.window_state_changed.emit()
 
     def moveEvent(self, event) -> None:  # noqa: N802 - Qt override
         super().moveEvent(event)
@@ -907,7 +919,9 @@ class SettingsWindow(QMainWindow):
             # 탐색 단추를 상단 가로 막대로 옮긴다
             for idx, btn in enumerate(self._nav_buttons):
                 sb_layout.removeWidget(btn)
-                btn.setText(f"{idx + 1}  {self._nav_full_labels[idx]}")
+                btn.setText(NAV_SHORT_LABELS[idx])
+                btn.setIcon(QIcon())
+                btn.setToolTip(self._nav_full_labels[idx])
                 self._top_nav_layout.addWidget(btn)
             sb_layout.removeWidget(self._pad_btn)
             self._pad_btn.setText("패드")
@@ -933,6 +947,7 @@ class SettingsWindow(QMainWindow):
             self._sidebar.setFixedWidth(64 if narrow else 240)
             self._sidebar.show()
             self._top_nav.hide()
+            self._set_page_visual(self._pages.currentIndex())
 
     def _refresh_slot_view(self) -> None:
         self._syncing = True
@@ -951,7 +966,8 @@ class SettingsWindow(QMainWindow):
             rules = slot.rules_for_topology(self._topo)
             self._monitor_canvas.update_preview(self._monitors, rules, self._theme)
 
-            self._slot_name_edit.setText(slot.name)
+            if not self._slot_name_edit.isModified():  # 적는 중인 이름은 새로고침이 지우지 않는다
+                self._slot_name_edit.setText(slot.name)
             ic_i = self._slot_icon_combo.findData(slot.icon)
             if ic_i >= 0:
                 self._slot_icon_combo.setCurrentIndex(ic_i)
@@ -1023,6 +1039,7 @@ class SettingsWindow(QMainWindow):
             return
         slot = self._config.get_slot(self._selected_slot_id)
         slot.name = self._slot_name_edit.text().strip()
+        self._slot_name_edit.setModified(False)
         slot.icon = str(self._slot_icon_combo.currentData() or "grid")
         slot.accent = str(self._slot_accent_combo.currentData() or SLOT_ACCENTS[0][0])
         self.config_changed.emit()
@@ -1347,6 +1364,7 @@ class SettingsWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:
         self._geometry_save_timer.stop()
+        self.commit_pending_edits()
         self._commit_window_state()
         event.ignore()
         self.hide()

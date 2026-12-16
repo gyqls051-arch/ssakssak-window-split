@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
+
 from app.models import AutoPlaceRule, LiveWindow, WindowRule
 
 # 절대 최소화하거나 캡처 대상에 넣지 않는 Windows 시스템 셸 클래스
@@ -157,6 +159,96 @@ def _is_unique_partial_hint_match(
     return match_count == 1
 
 
+@dataclass
+class MatchResult:
+    """규칙과 창을 짝지은 결과."""
+
+    matched: list[tuple[WindowRule, LiveWindow]] = field(default_factory=list)
+    unmatched: list[WindowRule] = field(default_factory=list)  # 열려 있는 창이 없음
+    # 같은 앱 창이 여러 개인데 저장한 제목과 맞는 창이 없어 고르지 않은 규칙과 그 후보 창
+    ambiguous: list[tuple[WindowRule, list[LiveWindow]]] = field(default_factory=list)
+
+
+def _title_matches_hint(rule: WindowRule, win: LiveWindow) -> bool:
+    hint = rule.title_hint.strip().lower()
+    title = win.title.strip().lower()
+    return bool(hint and title) and (hint in title or title in hint)
+
+
+def _is_session_window(rule: WindowRule, win: LiveWindow) -> bool:
+    return bool(rule.session_hwnd and rule.session_pid) and (
+        (win.hwnd, win.pid) == (rule.session_hwnd, rule.session_pid)
+    )
+
+
+def match_rules(
+    rules: list[WindowRule],
+    live_windows: list[LiveWindow],
+    own_pid: int,
+    *,
+    strict_class: bool = False,
+) -> MatchResult:
+    """슬롯의 WindowRule 목록을 현재 실행 중인 LiveWindow와 1:1로 짝짓는다.
+
+    저장한 제목(title_hint)이 있는데 같은 앱 창이 여러 개이고 제목이 하나도 맞지 않으면 고르지 않는다.
+    같은 앱 창이 하나뿐이면(브라우저·프리미어처럼 제목이 늘 바뀌는 앱) 제목과 무관하게 그 창을 쓴다.
+    """
+    enabled_rules = [r for r in rules if r.enabled]
+    candidates = [w for w in live_windows if not is_protected_window(w, own_pid)]
+    assign_order_indices(candidates)
+
+    usable: dict[int, list[int]] = {}  # 규칙 -> 고를 수 있는 창
+    unsure: set[int] = set()
+    scored_pairs: list[tuple[int, int, int]] = []
+    for r_idx, rule in enumerate(enabled_rules):
+        unique_partial = _is_unique_partial_hint_match(rule, candidates, strict_class=strict_class)
+        scores: dict[int, int] = {}
+        for w_idx, win in enumerate(candidates):
+            sc = _score_candidate(rule, win, strict_class=strict_class, unique_partial_title=unique_partial)
+            if sc >= 0:
+                scores[w_idx] = sc
+        # 클래스가 같은 창이 있으면 그 창들만 진짜 후보로 센다 (대화상자 등은 제외)
+        same_class = [i for i in scores if rule.class_name and candidates[i].class_name == rule.class_name]
+        usable[r_idx] = same_class or list(scores)
+        if (
+            rule.title_hint.strip()
+            and len(usable[r_idx]) > 1
+            and not any(
+                _title_matches_hint(rule, candidates[i]) or _is_session_window(rule, candidates[i])
+                for i in scores
+            )
+        ):
+            unsure.add(r_idx)
+            continue
+        scored_pairs.extend((sc, -r_idx, -w_idx) for w_idx, sc in scores.items())
+
+    scored_pairs.sort(reverse=True)
+    matched_map: dict[int, int] = {}
+    used_windows: set[int] = set()
+    for _score, neg_r, neg_w in scored_pairs:
+        r_idx, w_idx = -neg_r, -neg_w
+        if r_idx in matched_map or w_idx in used_windows:
+            continue
+        matched_map[r_idx] = w_idx
+        used_windows.add(w_idx)
+
+    # 제목이 맞는 창을 다른 규칙이 가져간 뒤 규칙 하나·창 하나만 남으면 그 짝은 분명하다
+    left = {r: [w for w in usable[r] if w not in used_windows] for r in sorted(unsure)}
+    for r_idx, windows in left.items():
+        if len(windows) == 1 and sum(windows[0] in others for others in left.values()) == 1:
+            matched_map[r_idx] = windows[0]
+
+    result = MatchResult()
+    for r_idx, rule in enumerate(enabled_rules):
+        if r_idx in matched_map:
+            result.matched.append((rule, candidates[matched_map[r_idx]]))
+        elif left.get(r_idx):
+            result.ambiguous.append((rule, [candidates[w] for w in left[r_idx]]))
+        else:
+            result.unmatched.append(rule)
+    return result
+
+
 def match_rules_to_windows(
     rules: list[WindowRule],
     live_windows: list[LiveWindow],
@@ -164,54 +256,10 @@ def match_rules_to_windows(
     *,
     strict_class: bool = False,
 ) -> tuple[list[tuple[WindowRule, LiveWindow]], list[WindowRule]]:
-    """슬롯의 WindowRule 목록을 현재 실행 중인 LiveWindow와 1:1 매칭한다.
-
-    Returns:
-        (매칭된 (rule, live_window) 리스트, 아직 열려 있지 않은 rule 리스트)
-    """
-    enabled_rules = [r for r in rules if r.enabled]
-    candidates = [w for w in live_windows if not is_protected_window(w, own_pid)]
-    assign_order_indices(candidates)
-
-    scored_pairs: list[tuple[int, int, int]] = []
-    for r_idx, rule in enumerate(enabled_rules):
-        unique_partial = _is_unique_partial_hint_match(
-            rule, candidates, strict_class=strict_class
-        )
-        for w_idx, win in enumerate(candidates):
-            sc = _score_candidate(
-                rule,
-                win,
-                strict_class=strict_class,
-                unique_partial_title=unique_partial,
-            )
-            if sc >= 0:
-                scored_pairs.append((sc, -r_idx, -w_idx))
-
-    scored_pairs.sort(reverse=True)
-
-    used_rules: set[int] = set()
-    used_windows: set[int] = set()
-    matched_map: dict[int, LiveWindow] = {}
-
-    for _score, neg_r, neg_w in scored_pairs:
-        r_idx = -neg_r
-        w_idx = -neg_w
-        if r_idx in used_rules or w_idx in used_windows:
-            continue
-        used_rules.add(r_idx)
-        used_windows.add(w_idx)
-        matched_map[r_idx] = candidates[w_idx]
-
-    matched: list[tuple[WindowRule, LiveWindow]] = []
-    unmatched: list[WindowRule] = []
-    for r_idx, rule in enumerate(enabled_rules):
-        if r_idx in matched_map:
-            matched.append((rule, matched_map[r_idx]))
-        else:
-            unmatched.append(rule)
-
-    return matched, unmatched
+    """(짝지은 (rule, window) 목록, 짝이 없는 rule 목록)만 필요한 곳을 위한 줄임 형태."""
+    result = match_rules(rules, live_windows, own_pid, strict_class=strict_class)
+    matched_ids = {id(r) for r, _w in result.matched}
+    return result.matched, [r for r in rules if r.enabled and id(r) not in matched_ids]
 
 
 def _is_owned_by_any(
