@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (
 )
 
 from app import APP_NAME, APP_VERSION, RELEASES_URL
-from app.matcher import same_app_windows
+from app.matcher import same_app_windows, title_key
 from app.models import (
     LAUNCH_POLICY_AUTO_LAUNCH,
     LAUNCH_POLICY_INHERIT,
@@ -1241,16 +1241,49 @@ class SettingsWindow(KeyboardFocusWindow, QMainWindow):
             text = win.title.strip() or "제목 없는 창"
             act = menu.addAction((text if len(text) <= 48 else text[:47] + "…").replace("&", "&&"))
             act.setToolTip(text)
-            act.triggered.connect(
-                lambda _c=False, r=rules[row_idx], w=win: self._remember_window(r, w, len(windows))
-            )
+            act.triggered.connect(lambda _c=False, w=win: self._remember_window(row_idx, w, windows))
         if not windows:
             menu.addAction("열려 있는 창이 없습니다").setEnabled(False)
+        if row_idx < len(rules) and rules[row_idx].pinned:
+            menu.addSeparator()
+            menu.addAction("직접 고른 창 풀기").triggered.connect(lambda: self._release_window(row_idx))
 
-    def _remember_window(self, rule: WindowRule, win: LiveWindow, count: int) -> None:
-        rule.bind_to(win, count)
+    def _remember_window(self, row_idx: int, win: LiveWindow, windows: list[LiveWindow]) -> None:
+        rules = self._config.get_slot(self._selected_slot_id).rules_for_topology(self._topo)
+        if not 0 <= row_idx < len(rules):
+            return
+        rule, key = rules[row_idx], title_key(win.title)
+        twins = sum(title_key(w.title) == key for w in windows)
+        open_now = {(w.hwnd, w.pid) for w in windows}
+
+        def points_here(other: WindowRule) -> bool:
+            session = (other.session_hwnd, other.session_pid)
+            if session in open_now:
+                return session == (win.hwnd, win.pid)
+            return twins == 1 and bool(key) and title_key(other.title_hint) == key
+
+        others = [i for i, r in enumerate(rules) if i != row_idx and r.enabled and same_app_windows(r, [win]) and points_here(r)]
+        taken = next((i for i in others if rules[i].pinned), None)
+        if taken is not None:
+            self.show_toast(
+                f"이 창은 {taken + 1}번째 줄에 이미 지정했습니다. 그 줄에서 먼저 풀거나 다른 창을 골라 주세요.", is_warning=True
+            )
+            return
+        rule.bind_to(win, len(windows))
         self._after_slot_edit()
-        self.show_toast(f"{rule.app_label} 자리에 놓을 창을 기억했습니다.")
+        message = f"{rule.app_label} 자리에 놓을 창을 기억했습니다."
+        if others:
+            message += f" {others[0] + 1}번째 줄도 이 창을 찾고 있으니 그 줄의 창을 다시 골라 주세요."
+        elif twins > 1:
+            message += " 제목이 같은 창이 또 있어, 그 앱을 껐다 켜면 구분할 수 없어 건너뜁니다."
+        self.show_toast(message, is_warning=bool(others) or twins > 1)
+
+    def _release_window(self, row_idx: int) -> None:
+        rules = self._config.get_slot(self._selected_slot_id).rules_for_topology(self._topo)
+        if 0 <= row_idx < len(rules):
+            rules[row_idx].pinned = False
+            self._after_slot_edit()
+            self.show_toast(f"{rules[row_idx].app_label} 자리에 직접 고른 창을 풀었습니다.")
 
     def _ask_rule_title(self, row_idx: int) -> None:
         rules = self._config.get_slot(self._selected_slot_id).rules_for_topology(self._topo)

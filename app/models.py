@@ -197,10 +197,6 @@ class LiveWindow:
         return self.extended_rect
 
 
-# 프리미어처럼 긴 경로가 제목에 들어가도 문서 이름까지 남는 길이
-TITLE_HINT_LIMIT = 300
-
-
 @dataclass
 class WindowRule:
     """슬롯 안에 저장되는 개별 앱/창 배치 항목."""
@@ -212,6 +208,7 @@ class WindowRule:
     class_name: str = ""
     title_contains: str = ""
     title_hint: str = ""
+    pinned: bool = False  # 사용자가 설정에서 이 칸의 창을 직접 지정함
     same_app_count: int = 0  # 저장할 때 열려 있던 같은 앱의 창 수 (0 = 예전 파일이라 모름)
     order_index: int = 0
     monitor_index: int = 0
@@ -227,9 +224,10 @@ class WindowRule:
 
     def bind_to(self, win: LiveWindow, same_app_count: int) -> None:
         """사용자가 직접 고른 창을 이 칸의 창으로 기억한다. 제목은 다시 켠 뒤에도 남는다."""
+        self.pinned = True
         self.session_hwnd, self.session_pid = win.hwnd, win.pid
         self.class_name, self.include_tool_window = win.class_name, win.is_tool_window
-        self.title_hint, self.title_contains = win.title[:TITLE_HINT_LIMIT], ""
+        self.title_hint, self.title_contains = win.title, ""
         self.same_app_count, self.order_index = same_app_count, win.order_index
 
     @property
@@ -255,6 +253,7 @@ class WindowRule:
             "class_name": self.class_name,
             "title_contains": self.title_contains,
             "title_hint": self.title_hint,
+            "pinned": bool(self.pinned),
             "same_app_count": int(self.same_app_count),
             "order_index": int(self.order_index),
             "monitor_index": int(self.monitor_index),
@@ -282,6 +281,7 @@ class WindowRule:
             class_name=str(data.get("class_name") or ""),
             title_contains=str(data.get("title_contains") or ""),
             title_hint=str(data.get("title_hint") or ""),
+            pinned=bool(data.get("pinned", False)),
             same_app_count=max(0, _safe_int(data.get("same_app_count"), 0)),
             order_index=max(0, _safe_int(data.get("order_index"), 0)),
             monitor_index=max(0, _safe_int(data.get("monitor_index"), 0)),

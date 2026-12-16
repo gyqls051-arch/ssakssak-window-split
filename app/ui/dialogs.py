@@ -211,7 +211,7 @@ class ErrorReportDialog(SoftDialog):
 
 
 class SwitchProgressDialog(SoftDialog):
-    """작업공간을 바꾸는 동안의 단계·진행률·중단 단추 (Esc 로도 중단)."""
+    """작업공간을 바꾸는 동안의 단계·진행률·중단 단추. 쓰던 창의 초점을 빼앗지 않고, 이 창을 누른 뒤에는 Esc 로도 중단한다."""
 
     cancel_requested = Signal()
 
@@ -219,6 +219,7 @@ class SwitchProgressDialog(SoftDialog):
         super().__init__(f"'{slot_label}' 전환 중", theme, parent)
         self._allow_close = False
         self.setModal(False)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setWindowFlags(
             Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint
         )

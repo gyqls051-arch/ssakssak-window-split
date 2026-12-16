@@ -69,51 +69,18 @@ def _app_identity_matches(rule: WindowRule, win: LiveWindow) -> bool:
     return False
 
 
-# ── 제목에서 문서를 구분하는 부분 ─────────────────────────────
+# ── 제목으로 같은 문서인지 보기 ───────────────────────────────
 
-_SEPARATOR = re.compile(r"\s+[-–—|·]\s+")
-_COUNTER = re.compile(r"^\(\d+\+?\)\s*")  # "(3) 받은편지함"
-_STATE = r"읽기 전용|호환 모드|제한된 보기|보호된 보기|복구됨|응답 없음|관리자|read-only|compatibility mode|protected view|recovered|not responding|administrator"
-_STATE_MARK = re.compile(rf"\s*[\[(](?:{_STATE})[\])]", re.IGNORECASE)
-_STATE_ONLY = re.compile(rf"^(?:{_STATE})$", re.IGNORECASE)
-_OLD_HINT_LIMIT = 80  # 예전 판은 제목을 80자까지만 저장했다
+_COUNTER = re.compile(r"^\(\d{1,3}\+?\)\s+")  # "(3) 받은편지함". 연도 같은 네 자리 수는 제목이다
+_UNSAVED = re.compile(r"^[*●•]\s*|\s*[*●•](?=$|\s+[-–—]\s)")  # "*메모", "A.prproj *", "A ● - 앱"
 
 
-def _title_parts(title: str) -> tuple[str, ...]:
-    """제목을 ' - ' 로 나눈 조각. 수정 표시(*, ●)와 '읽기 전용' 같은 상태 글은 뺀다."""
-    text = _STATE_MARK.sub("", _COUNTER.sub("", title.strip().strip("*●• ")))
-    parts = (part.strip("*●• ").casefold() for part in _SEPARATOR.split(text))
-    return tuple(part for part in parts if part and not _STATE_ONLY.match(part))
+def title_key(title: str) -> str:
+    """문서를 구분하는 제목 전체. 저장 안 됨 표시와 앞의 알림 숫자만 빼고 나머지는 한 글자도 줄이지 않는다.
 
-
-def _document_part(parts: tuple[str, ...], common: set[str], names: tuple[str, ...]) -> str:
-    """프로그램 이름과 모든 창에 똑같이 있는 조각을 뺀 첫 조각. 없으면 빈 글."""
-    own = [
-        part for part in parts
-        if not any(part.startswith(name) and re.fullmatch(r"[\s\d.]*", part[len(name):]) for name in names)
-    ]
-    return next((part for part in own if part not in common), own[0] if own else "")
-
-
-def _windows_matching_title(
-    rule: WindowRule, windows: dict[int, LiveWindow], app_titles: list[str]
-) -> tuple[list[int], list[int]]:
-    """(제목이 똑같은 창, 문서 부분만 같은 창)."""
-    hint = rule.title_hint.strip()
-    if not hint:
-        return [], []
-    wanted = _title_parts(hint)
-    live = {idx: _title_parts(win.title) for idx, win in windows.items()}
-    same = [idx for idx, parts in live.items() if parts and parts == wanted]
-    if len(hint) == _OLD_HINT_LIMIT:
-        same += [i for i, w in windows.items() if i not in same and w.title.strip().startswith(hint)]
-    every = {wanted} | {_title_parts(title) for title in app_titles}
-    every.discard(())
-    common = set.intersection(*map(set, every)) if len(every) > 1 else set()
-    names = tuple(n for n in (rule.exe_name.rsplit(".", 1)[0].strip().casefold(), rule.app_label.strip().casefold()) if n)
-    doc = _document_part(wanted, common, names)
-    alike = [idx for idx, parts in live.items() if doc and _document_part(parts, common, names) == doc]
-    return same, alike
+    앞부분이 같거나 비슷하다는 이유로 같은 문서로 보면 다른 문서를 옮기게 된다 ("회의 - 고객A" 와 "회의 - 고객C").
+    """
+    return _UNSAVED.sub("", _COUNTER.sub("", _UNSAVED.sub("", title.strip()))).strip()
 
 
 @dataclass
@@ -164,13 +131,16 @@ def match_rules(
     *,
     strict_class: bool = False,
 ) -> MatchResult:
-    """슬롯의 칸(WindowRule)과 지금 열린 창을 1:1로 짝짓는다. 다른 문서를 옮기느니 건너뛴다.
+    """슬롯의 칸(WindowRule)과 지금 열린 창을 1:1로 짝짓는다. 확실하지 않으면 옮기지 않는다.
 
-    1. 저장할 때 본 바로 그 창 → 제목이 같은 창 → 제목의 문서 부분이 같은 창 → 사용자가 적은 글이 든 창.
-       한 번 짝지은 창은 다른 칸이 가져가지 않는다.
-    2. 남은 칸도 하나, 남은 창도 하나면 제목이 달라도 그 창을 쓴다 (크롬처럼 제목이 늘 바뀌는 앱).
-       저장할 때 같은 앱의 창이 둘 이상이었으면 다른 문서일 수 있으므로 쓰지 않는다.
-    3. 그래도 모르면 ambiguous 로 돌려준다.
+    먼저 저장하거나 지정할 때 본 바로 그 창을 짝짓고(직접 지정한 칸부터), 그다음 아래 순서로 본다.
+      1. 직접 지정한 칸: 제목이 같은 창
+      2. 나머지 칸: 제목이 같은 창
+      3. 사용자가 적은 글이 제목에 든 창
+      4. 그 앱의 칸도 하나, 열린 창도 하나뿐이면 그 창 (크롬처럼 제목이 늘 바뀌는 앱). 문서를 기억하지 않은 칸은 남은 창 하나.
+         저장할 때 같은 앱의 창이 둘 이상이었으면 쓰지 않는다.
+    어느 단계든 맞는 창이 딱 하나이고 그 창을 바라는 칸도 딱 하나일 때만 짝짓는다.
+    제목이 똑같은 창 여럿은 순서로 짐작하지 않는다. 내용이 다른 "제목 없음" 이 서로 뒤바뀔 수 있다.
     """
     enabled = [r for r in rules if r.enabled]
     candidates = [w for w in live_windows if not is_protected_window(w, own_pid)]
@@ -183,51 +153,54 @@ def match_rules(
         matched[r_idx] = w_idx
         used.add(w_idx)
 
-    for r_idx, rule in enumerate(enabled):
+    for r_idx in sorted(range(len(enabled)), key=lambda i: not enabled[i].pinned):
+        rule = enabled[r_idx]
         for w_idx, win in enumerate(candidates):
             if w_idx not in used and _is_session_window(rule, win) and _app_identity_matches(rule, win):
                 if rule.title_contains.strip().lower() in win.title.lower():
                     pair(r_idx, w_idx)
                     break
 
-    levels: list[list[list[int]]] = [[], [], []]  # 제목이 같음, 문서 부분이 같음, 적은 글이 들어 있음
-    for rule, windows in zip(enabled, usable):
-        titles = [w.title for w in candidates if _app_identity_matches(rule, w)]
-        same, alike = _windows_matching_title(rule, windows, titles)
-        levels[0].append(same)
-        levels[1].append(alike)
-        levels[2].append(list(windows) if rule.title_contains.strip() else [])
+    keys = [title_key(win.title) for win in candidates]
+    same_title = [
+        {i for i in windows if keys[i] == title_key(rule.title_hint)} if title_key(rule.title_hint) else set()
+        for rule, windows in zip(enabled, usable)
+    ]
+    levels = (
+        {r: same_title[r] for r, rule in enumerate(enabled) if rule.pinned},
+        dict(enumerate(same_title)),
+        {r: set(usable[r]) for r, rule in enumerate(enabled) if rule.title_contains.strip()},
+        dict(enumerate(map(set, usable))),
+    )
+    for step, wanted in enumerate(levels):
+        found = True
+        while found:
+            free = {r: windows - used for r, windows in wanted.items() if r not in matched}
+            found = False
+            for r_idx, windows in free.items():
+                if len(windows) != 1:
+                    continue
+                w_idx = next(iter(windows))
+                if step == 3 and (
+                    enabled[r_idx].saved_among_many
+                    # 기억한 문서가 있는 칸은, 같은 앱의 다른 창이나 다른 칸이 있으면 남은 창이 그 문서인지 알 수 없다
+                    or (title_key(enabled[r_idx].title_hint) and (len(usable[r_idx]) > 1 or sum(w_idx in u for u in usable) > 1))
+                ):
+                    continue
+                if sum(w_idx in others for others in free.values()) == 1:
+                    pair(r_idx, w_idx)
+                    found = True
+                    break
 
-    for level in levels:
-        while True:
-            groups: dict[frozenset[int], list[int]] = {}
-            for r_idx, found in enumerate(level):
-                free = frozenset(found) - used
-                if free and r_idx not in matched:
-                    groups.setdefault(free, []).append(r_idx)
-            # 똑같이 맞는 창이 칸보다 많으면 어느 창인지 알 수 없다
-            sure = next((g for g in sorted(groups.items(), key=lambda g: len(g[0])) if len(g[0]) <= len(g[1])), None)
-            if sure is None:
-                break
-            for w_idx in sorted(sure[0], key=lambda i: candidates[i].order_index):
-                waiting = [r for r in sure[1] if r not in matched]
-                pair(min(waiting, key=lambda r: abs(enabled[r].order_index - candidates[w_idx].order_index)), w_idx)
-
-    left = {r: [w for w in usable[r] if w not in used] for r in range(len(enabled)) if r not in matched}
-    for r_idx, windows in left.items():
-        if (
-            len(windows) == 1
-            and sum(windows[0] in others for others in left.values()) == 1
-            and not enabled[r_idx].saved_among_many
-        ):
-            matched[r_idx] = windows[0]
-
+    # 다른 칸에 직접 지정되어 자기 창을 내준 칸은 앱이 꺼진 것이 아니다 (또 켜지 않는다)
+    given_away = {w for r, w in matched.items() if enabled[r].pinned}
     result = MatchResult()
     for r_idx, rule in enumerate(enabled):
+        left = [w for w in usable[r_idx] if w not in used]
         if r_idx in matched:
             result.matched.append((rule, candidates[matched[r_idx]]))
-        elif left[r_idx]:
-            result.ambiguous.append((rule, [candidates[w] for w in left[r_idx]]))
+        elif left or same_title[r_idx] & given_away:
+            result.ambiguous.append((rule, [candidates[w] for w in left]))
         else:
             result.unmatched.append(rule)
     return result
