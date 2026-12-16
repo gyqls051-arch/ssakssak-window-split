@@ -75,7 +75,7 @@ def test_several_candidates_are_skipped() -> None:
         (WORD, "(2025) 예산 - Word", "(2025) 예산 - Word", "(2026) 예산 - Word"),
         ("Adobe Premiere Pro.exe", r"Adobe Premiere Pro 2026 - C:\일\A.prproj", r"Adobe Premiere Pro 2026 - C:\일\A.prproj *",
          r"Adobe Premiere Pro 2026 - C:\일\B.prproj"),
-        ("Code.exe", "a.py - 일 - VS Code", "a.py ● - 일 - VS Code", "a.py - 다른 일 - VS Code"),
+        ("Code.exe", "a.py - 일 - VS Code", "● a.py - 일 - VS Code", "a.py - 다른 일 - VS Code"),
         ("chrome.exe", "받은편지함 - Chrome", "(3) 받은편지함 - Chrome", "chrome 사용법 - Chrome"),
         ("notepad.exe", "A.txt - 메모장", "*A.txt - 메모장", "B.txt - 메모장"),
     ],
@@ -95,21 +95,49 @@ def test_similar_titles_are_not_the_same_document() -> None:
     assert len(found.ambiguous) == 2 and not found.unmatched  # 켜져 있으므로 또 실행하지 않는다
 
 
-# 시험에 쓰는 제목과, 사람이 보기에 같은 문서인지 (제품 코드로 계산하지 않는다)
+@pytest.mark.parametrize("pinned", [False, True])
+def test_number_in_a_file_name_is_not_a_notification(pinned) -> None:
+    """검토 재현: 워드의 (1) 견적서 자리에 (2) 견적서를 옮기지 않는다. 직접 지정했어도 같다."""
+    old = [_word(1, "(1) 견적서.docx"), _word(2, "기타.docx", left=600)]
+    rules = _saved(old[:1], old)
+    rules[0].pinned = pinned
+    found = match_rules(rules, [_word(21, "(2) 견적서.docx")], 9999)
+    assert found.matched == [] and len(found.ambiguous) == 1 and not found.unmatched
+
+
+# 앱마다 시험에 쓰는 제목과, 사람이 보기에 같은 문서인지 (제품 코드로 계산하지 않는다)
+PREMIERE = "Adobe Premiere Pro 2026 - C:\\일\\"
 DOCS = {
-    "회의 - 고객A": "A", "*회의 - 고객A": "A", "(3) 회의 - 고객A": "A",
-    "회의 - 고객B": "B", "회의 - 고객C": "C", "회의": "회의", "제목 없음": "없음",
+    WORD: {
+        "(1) 견적서.docx - Word": 1, "(2) 견적서.docx - Word": 2, "견적서.docx - Word": 3, "● 견적서.docx - Word": 4,
+        "(3) 회의 - 고객A - Word": 5, "회의 - 고객A - Word": 6, "회의 - 고객C - Word": 7,
+    },
+    "chrome.exe": {
+        "받은편지함 - Chrome": 1, "(3) 받은편지함 - Chrome": 1, "(1) 견적서.docx - Chrome": 2, "(2) 견적서.docx - Chrome": 3,
+        "A - 위키백과 - Chrome": 4, "A* - 위키백과 - Chrome": 5,
+    },
+    "Notepad.exe": {
+        "회의.txt - 메모장": 1, "*회의.txt - 메모장": 1, "(1) 회의.txt - 메모장": 2, "● 회의.txt - 메모장": 3,
+        "제목 없음 - 메모장": 4, "*제목 없음 - 메모장": 5,
+    },
+    "Code.exe": {"a.py - 일 - VS Code": 1, "● a.py - 일 - VS Code": 1, "(1) a.py - 일 - VS Code": 2, "* a.py - 일 - VS Code": 3},
+    "Adobe Premiere Pro.exe": {
+        PREMIERE + "A.prproj": 1, PREMIERE + "A.prproj *": 1, PREMIERE + "(1) A.prproj": 2, PREMIERE + "A ●.prproj": 3,
+    },
+    "Everything.exe": {"*.mp4 - Everything": 1, ".mp4 - Everything": 2, "a.txt* - Everything": 3, "a.txt - Everything": 4},
 }
 
 
-def test_no_combination_moves_an_uncertain_window() -> None:
+@pytest.mark.parametrize("exe", DOCS)
+def test_no_combination_moves_an_uncertain_window(exe) -> None:
     """제목, 창 개수, 순서, 직접 지정을 섞은 모든 조합에서 확실하지 않은데 옮긴 경우가 0 이어야 한다."""
-    titles = list(DOCS)
+    docs_of = DOCS[exe]
+    titles = list(docs_of)
     opened_sets = [c for n in (1, 2, 3) for c in combinations_with_replacement(titles, n)]
     live_sets = [c for n in (1, 2, 3) for c in product(titles, repeat=n)]
     tried = moved = 0
     for opened in opened_sets:
-        saved_wins = [_win(i + 1, WORD, t, left=i * 300) for i, t in enumerate(opened)]
+        saved_wins = [_win(i + 1, exe, t, left=i * 300) for i, t in enumerate(opened)]
         for count in range(1, len(opened) + 1):  # 열린 창 가운데 앞의 몇 개만 저장
             rules = _saved(saved_wins[:count], saved_wins)
             for pinned, one_by_one in product((None, count - 1), (False, True)):
@@ -119,9 +147,9 @@ def test_no_combination_moves_an_uncertain_window() -> None:
                     rule.same_app_count = 1 if one_by_one else len(opened)
                 for live in live_sets:
                     tried += 1
-                    wins = [_win(50 + i, WORD, t, left=i * 300) for i, t in enumerate(live)]
-                    docs = [DOCS[t] for t in live]
-                    want = [DOCS[r.title_hint] for r in rules]
+                    wins = [_win(50 + i, exe, t, left=i * 300) for i, t in enumerate(live)]
+                    docs = [docs_of[t] for t in live]
+                    want = [docs_of[r.title_hint] for r in rules]
                     expected = {}
                     for r, doc in enumerate(want):
                         alone = want.count(doc) == 1 or r == pinned
@@ -134,7 +162,7 @@ def test_no_combination_moves_an_uncertain_window() -> None:
                     got = {next(i for i, r in enumerate(rules) if r is rule): w.hwnd for rule, w in found.matched}
                     assert got == expected, (opened, count, pinned, live)
                     moved += len(got)
-    assert tried > 100_000 and moved > 10_000
+    assert tried > 20_000 and moved > 10_000
 
 
 def test_skipped_when_two_windows_have_the_same_title() -> None:
