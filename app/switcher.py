@@ -21,7 +21,6 @@ from app.matcher import (
 )
 from app.models import (
     LAUNCH_POLICY_AUTO_LAUNCH,
-    TITLE_HINT_LIMIT,
     AppConfig,
     LiveWindow,
     MonitorInfo,
@@ -141,7 +140,7 @@ def capture_windows_to_rules(
                 aumid=win.aumid,
                 class_name=win.class_name,
                 title_contains="",
-                title_hint=win.title[:TITLE_HINT_LIMIT],
+                title_hint=win.title,
                 same_app_count=app_counts.get(key, 1),
                 order_index=win.order_index,
                 monitor_index=mon.index,
@@ -320,7 +319,11 @@ class WorkspaceSwitcher:
             report.issues.append(
                 SwitchIssue(
                     app_label=rule.app_label,
-                    reason_title=f"{rule.app_label} 창 {len(windows)}개 중 저장한 창을 알 수 없어 건너뛰었습니다",
+                    reason_title=(
+                        f"{rule.app_label} 창 {len(windows)}개 중 저장한 창을 알 수 없어 건너뛰었습니다"
+                        if windows
+                        else f"{rule.app_label}: 저장한 창을 다른 칸에 지정해 건너뛰었습니다"
+                    ),
                     cause=f"저장할 때 제목은 '{rule.title_hint}'였습니다." if rule.title_hint else "저장한 제목이 없습니다.",
                     action_hint="설정의 앱별 배치에서 그 앱의 더 보기를 눌러 놓을 창을 골라 주세요.",
                     technical_detail="; ".join(w.title for w in windows)[:400],

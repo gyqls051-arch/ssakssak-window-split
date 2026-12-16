@@ -115,14 +115,13 @@ def test_m1_two_windows_split_across_slots_and_subset_capture() -> None:
 
 
 def test_same_titles_are_not_guessed_by_position() -> None:
-    """제목이 똑같은 창 둘 중 하나만 저장했으면 위치로 짐작하지 않는다. 둘 다 저장했으면 순서대로 놓는다."""
+    """제목이 똑같은 창 둘 중 하나만 저장했으면 위치로 짐작하지 않는다. 둘 다 저장했어도 마찬가지다."""
     w1 = _win(101, "notepad.exe", "제목 없음", left=0)
     w2 = _win(102, "notepad.exe", "제목 없음", left=960)
     rule_second = WindowRule(app_label="메모장 #2", exe_name="notepad.exe", order_index=1)
     assert match_rules_to_windows([rule_second], [w1, w2], own_pid=9999) == ([], [rule_second])
     both = [WindowRule.from_dict(r.to_dict()) for r in capture_windows_to_rules([w2, w1], _mon())]
-    matched, _ = match_rules_to_windows(both, [w1, w2], own_pid=9999)
-    assert {r.order_index: w.hwnd for r, w in matched} == {0: 101, 1: 102}
+    assert match_rules_to_windows(both, [w1, w2], own_pid=9999) == ([], both)
 
 
 def test_r2_restart_same_app_two_windows_tables_and_partial_match(tmp_path) -> None:
@@ -232,7 +231,7 @@ def test_r2_restart_same_app_two_windows_tables_and_partial_match(tmp_path) -> N
         left_titles.append(leftmost.title)
     assert left_titles == ["Project A", "Project B", "Project A"]
 
-    # 문서 부분이 같은 창이 하나면 그 창, 하나도 같지 않으면 순번으로 짐작하지 않는다
+    # 제목 전체가 같은 창이 하나면 그 창. 일부만 같거나 하나도 같지 않으면 순번으로 짐작하지 않는다
     r_partial = WindowRule(
         app_label="Code",
         exe_name="Code.exe",
@@ -240,12 +239,11 @@ def test_r2_restart_same_app_two_windows_tables_and_partial_match(tmp_path) -> N
         title_hint="Project A",
         order_index=0,
     )
-    # 후보 1개만 부분 일치(order_index=1 위치에 있어도 우선)
     m_uniq, _ = match_rules_to_windows(
         [r_partial],
         [
             _win(21, "Code.exe", "Other Repo", left=0),
-            _win(22, "Code.exe", "Project A - main.py", left=960),
+            _win(22, "Code.exe", "● Project A", left=960),
         ],
         own_pid=9999,
     )

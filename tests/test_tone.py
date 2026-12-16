@@ -73,6 +73,7 @@ def test_marks_and_focus_contrast_is_at_least_3(theme) -> None:
     t = theme
     pairs = [(t.focus, g) for g in (t.bg, t.header, t.pill, t.pad_bg, t.pad_key)]
     pairs += [(t.point, t.bg), (t.point, t.header), (t.switch_off, t.bg), (t.border_strong, t.bg)]
+    pairs += [(t.pad_edge, "#ffffff" if t.name == "light" else "#14171d")]  # 같은 밝기의 바탕화면 위에서도 패드 끝이 보인다
     for value, _name in SLOT_ACCENTS:
         pairs += [(mark_color(value, g), g) for g in (t.pad_key, t.pad_key_hover)]
     assert [(a, b, round(contrast(a, b), 2)) for a, b in pairs if contrast(a, b) < 3.0] == []

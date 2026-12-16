@@ -293,6 +293,7 @@ class AutoPlaceWatcher(QObject):
         self._pending_stable: dict[int, dict[str, object]] = {}
         self._initialized = False
         self._paused = False
+        self._round = 0  # 자동 배치를 끌 때마다 바뀐다. 그 전에 시작한 일은 이 값을 보고 멈춘다
         self._lock = threading.Lock()
         self._poll_busy = False
         self._stop_event = threading.Event()
@@ -335,6 +336,16 @@ class AutoPlaceWatcher(QObject):
             self._seen_hwnds.clear()
             self._pending_stable.clear()
             self._initialized = False
+            self._round += 1
+
+    def _rule_to_place(self, win: LiveWindow, own_pid: int, round_no: int) -> AutoPlaceRule | None:
+        """옮기기 직전에 지금 설정을 다시 읽는다. 그 사이 끄거나 규칙을 지웠으면 None."""
+        with self._lock:
+            if self._stop_event.is_set() or self._paused or self._round != round_no:
+                return None
+        if not self._has_rules():
+            return None
+        return match_auto_place_rule(win, self._get_config().auto_place_rules, own_pid)
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -378,6 +389,7 @@ class AutoPlaceWatcher(QObject):
             if self._paused:
                 return 0
             initialized = self._initialized
+            round_no = self._round
 
         if not self._has_rules():
             self._forget_seen()
@@ -391,6 +403,8 @@ class AutoPlaceWatcher(QObject):
         own_pid = self._backend.get_own_pid()
 
         with self._lock:
+            if self._round != round_no:
+                return 0
             # 창이 실제로 파괴된 경우(IsWindow == False)에만 seen에서 제거 (트레이 숨김/가상 데스크톱 보호)
             is_alive_fn = getattr(self._backend, "is_window_alive", None)
             if callable(is_alive_fn):
@@ -409,6 +423,8 @@ class AutoPlaceWatcher(QObject):
             now = float(self._monotonic())
             by_hwnd = {w.hwnd: w for w in windows}
             with self._lock:
+                if self._round != round_no:
+                    return 0
                 for win in new_windows:
                     if match_auto_place_rule(win, cfg.auto_place_rules, own_pid) is None:
                         continue
@@ -441,9 +457,10 @@ class AutoPlaceWatcher(QObject):
         placed = 0
 
         for win in candidate_windows:
-            if self._stop_event.is_set():
-                break
-            rule = match_auto_place_rule(win, cfg.auto_place_rules, own_pid)
+            with self._lock:
+                if self._stop_event.is_set() or self._paused or self._round != round_no:
+                    break
+            rule = self._rule_to_place(win, own_pid, round_no)
             if rule is None:
                 with self._lock:
                     self._pending_stable.pop(win.hwnd, None)
@@ -455,12 +472,16 @@ class AutoPlaceWatcher(QObject):
             if monitors is None:
                 monitors = self._backend.enumerate_monitors()
             mon, _ = resolve_target_monitor(monitors, rule.monitor_index)
+            if self._rule_to_place(win, own_pid, round_no) is not rule:
+                continue
             if rule.show_state == "normal" and hasattr(self._backend, "restore_window"):
                 self._backend.restore_window(win.hwnd)
             rects = self._backend.get_window_rects(win.hwnd)
             cur_win, cur_ext = rects if rects is not None else (win.rect, win.extended_rect)
             desired = norm_to_pixel(rule.rect, mon.work_rect)
             compensated = compensate_dwm_rect(desired, cur_win, cur_ext)
+            if self._rule_to_place(win, own_pid, round_no) is not rule:
+                continue
             res = self._backend.move_and_show_window(
                 hwnd=win.hwnd,
                 target_rect=compensated,
