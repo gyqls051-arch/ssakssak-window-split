@@ -511,7 +511,7 @@ class AppConfig:
     """애플리케이션 전체 설정."""
 
     schema_version: int = 1
-    theme: str = THEME_DARK
+    theme: str = THEME_LIGHT
     pad_mode: str = PAD_MODE_PINNED
     pad_layout: str = PAD_LAYOUT_GRID
     pad_position: list[int] | None = None
@@ -626,9 +626,9 @@ class AppConfig:
             cfg.ensure_nine_slots()
             return cfg
 
-        theme = str(data.get("theme") or THEME_DARK)
+        theme = str(data.get("theme") or THEME_LIGHT)
         if theme not in (THEME_DARK, THEME_LIGHT):
-            theme = THEME_DARK
+            theme = THEME_LIGHT
 
         pad_mode = str(data.get("pad_mode") or PAD_MODE_PINNED)
         if pad_mode not in (PAD_MODE_PINNED, PAD_MODE_POPUP):

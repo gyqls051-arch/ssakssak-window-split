@@ -163,7 +163,7 @@ class GlobalHotkeyManager(QObject):
         conflicts: list[HotkeyConflict] = []
 
         if popup_hotkey.strip():
-            c = self._register_one(HOTKEY_ID_POPUP, popup_hotkey.strip(), "가상 패드 팝업")
+            c = self._register_one(HOTKEY_ID_POPUP, popup_hotkey.strip(), "패드 열기")
             if c:
                 conflicts.append(c)
 
@@ -171,7 +171,7 @@ class GlobalHotkeyManager(QObject):
             hk = (slot_hotkeys.get(slot_id) or "").strip()
             if not hk:
                 continue
-            c = self._register_one(slot_id, hk, f"슬롯 {slot_id}")
+            c = self._register_one(slot_id, hk, f"{slot_id}번 작업공간")
             if c:
                 conflicts.append(c)
 

@@ -17,7 +17,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import pytest
 
 from PySide6.QtCore import QPoint, Qt
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMenu
 
 from app.models import (
     PAD_MAX_HEIGHT,
@@ -203,7 +203,7 @@ def test_pad_relayout_grid_strip_fold() -> None:
 
     pad.resize(64, 64)
     assert pad._layout_info.mode == PAD_MODE_FOLD
-    assert not pad._shell.isVisible() or pad._fold_btn.isVisible()
+    assert not pad._key_area.isVisible() and pad._fold_btn.isVisible()
 
 
 def test_pad_fold_hides_chrome_and_unfold_restores() -> None:
@@ -237,11 +237,11 @@ def test_pad_paged_mode_cycles_through_all_slots() -> None:
 
 def test_pad_has_minimize_button_and_method() -> None:
     pad = _make_pad()
-    assert hasattr(pad, "_minimize_btn")
-    assert hasattr(pad, "minimize_to_tray")
-    # 최소화는 실제 최소화 상태로 들어간다
+    # 최소화는 오른쪽 클릭 메뉴에 있고, 누르면 실제 최소화 상태로 들어간다
     pad.show()
-    pad.minimize_to_tray()
+    menu = QMenu()
+    pad.add_pad_actions(menu)
+    next(a for a in menu.actions() if a.text() == "최소화").trigger()
     assert pad.isMinimized()
 
 
@@ -368,22 +368,33 @@ def test_settings_full_mode_restores_labels() -> None:
     st.show()
     st._set_nav_mode("narrow")
     st._set_nav_mode("full")
-    assert st._nav_buttons[0].text() == st._nav_full_labels[0]
-    assert st._sidebar.width() == 240
+    for slot, btn in zip(st._config.slots, st._nav_buttons):
+        assert btn.text() == btn.name and btn.text() not in ("", str(slot.slot_id))
+    # 시안 폭: 창 폭의 21%, 200~264px
+    st.setMaximumSize(1280, 900)
+    st._update_size_constraints = lambda: None
+    for width, expected in ((860, 200), (1000, 210), (1280, 264)):
+        st.resize(width, 700)
+        assert st._nav_mode == "full" and st._sidebar.width() == expected
 
 
 def test_settings_top_mode_moves_buttons_and_pad_recall() -> None:
     st = _make_settings()
     st.show()
     st._set_nav_mode("top")
-    # 상단 막대에 탐색 단추와 패드 복귀 단추가 있다
+    # 상단 막대에 작업공간 단추 아홉 개가 있고, 패드 열기 단추는 제목줄에 늘 있다
     top_widgets = [st._top_nav_layout.itemAt(i).widget() for i in range(st._top_nav_layout.count())]
     for btn in st._nav_buttons:
         assert btn in top_widgets
-    assert st._pad_btn in top_widgets
+    assert st._pad_btn.isVisible()
     # 다시 full로 돌아오면 사이드바 복귀
     st._set_nav_mode("full")
-    assert st._pad_btn.parentWidget() is st._sidebar
+    assert st._pad_btn.isVisible()
+    assert all(btn.parentWidget() is st._sidebar for btn in st._nav_buttons)
+    opened = []
+    st.open_pad_requested.connect(lambda: opened.append(True))
+    st._pad_btn.click()
+    assert opened == [True]
 
 
 def test_settings_mode_transitions_are_stable_across_repeats() -> None:
@@ -392,7 +403,7 @@ def test_settings_mode_transitions_are_stable_across_repeats() -> None:
     for mode in ("narrow", "top", "full", "top", "narrow", "full"):
         st._set_nav_mode(mode)
         assert st._nav_mode == mode
-    # 반복 전환 후에도 단추 4개가 모두 어딘가에 살아 있다
+    # 반복 전환 후에도 단추 아홉 개가 모두 어딘가에 살아 있다
     parents = {btn.parentWidget() is not None for btn in st._nav_buttons}
     assert parents == {True}
 

@@ -8,9 +8,9 @@ import sys
 from PySide6.QtCore import QObject, QRect, QTimer, Qt, Signal
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
-from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
+from PySide6.QtWidgets import QApplication, QDialog
 
-from app import APP_NAME, APP_VERSION, IPC_SERVER_NAME, MUTEX_NAME, VERSION_INFO_URL
+from app import APP_NAME, APP_USER_MODEL_ID, APP_VERSION, IPC_SERVER_NAME, MUTEX_NAME, VERSION_INFO_URL
 from app.autostart import set_autostart_enabled
 from app.hotkeys import GlobalHotkeyManager
 from app.matcher import is_protected_window
@@ -52,7 +52,7 @@ from app.ui.settings import SettingsWindow
 from app.ui.snap_overlay import SnapOverlayWindow
 from app.ui.theme import asset_path, build_stylesheet, get_theme, init_app_font
 from app.ui.tray import TrayController
-from app.win32_api import NamedMutex, Win32Backend, set_dpi_awareness_v2
+from app.win32_api import NamedMutex, Win32Backend, set_app_user_model_id, set_dpi_awareness_v2
 from ssak_update import (
     check_for_update,
     load_alert_prefs,
@@ -96,7 +96,10 @@ def _is_rect_visible_on_screens(rect: QRect, screens) -> bool:
 
 def _run_self_check() -> int:
     """CI/패키징 검증용 헤드리스 자가 점검 (창 이동·전역 단축키 등록 없음)."""
-    for fname in ("check_white.svg", "chevron_down_dark.svg", "chevron_down_light.svg", "app_icon.ico", "popup_exit.png"):
+    for fname in (
+        "PretendardVariable.ttf", "app_icon.ico", "character.png", "popup_exit.png",
+        "check_white.svg", "check_dark.svg", "chevron_down_dark.svg", "chevron_down_light.svg",
+    ):
         p = asset_path(fname)
         if not os.path.isfile(p):
             sys.stderr.write(f"Missing asset: {p}\n")
@@ -107,10 +110,14 @@ def _run_self_check() -> int:
     if len(rt.slots) != 9:
         sys.stderr.write("Config slot roundtrip failed\n")
         return 3
-    qss = build_stylesheet(get_theme("dark"))
-    if "check_white.svg" not in qss or "chevron_down_dark.svg" not in qss:
-        sys.stderr.write("Stylesheet missing SVG indicators\n")
-        return 4
+    for name, files in (
+        ("light", ("check_white.svg", "chevron_down_light.svg")),
+        ("dark", ("check_dark.svg", "chevron_down_dark.svg")),
+    ):
+        qss = build_stylesheet(get_theme(name))
+        if any(f not in qss for f in files):
+            sys.stderr.write("Stylesheet missing SVG indicators\n")
+            return 4
     return 0
 
 
@@ -304,7 +311,7 @@ class SsakWindowSplitController(QObject):
         self._ensure_pad_on_screen(force_center=True)
         self._safe_save_config()
         self.show_pad()
-        self._notify_toast("가상 패드를 주 모니터 중앙으로 이동했습니다.")
+        self._notify_toast("패드를 주 모니터 중앙으로 이동했습니다.")
 
     def show_pad(self) -> None:
         self._refresh_monitors()
@@ -387,7 +394,7 @@ class SsakWindowSplitController(QObject):
                 slot.set_rules_for_topology(self._topo, dlg.result_rules)
                 self._persist_and_refresh()
                 self._notify_toast(
-                    f"슬롯 {slot.slot_id}('{slot.name}')에 창 {len(dlg.result_rules)}개 배치를 저장했습니다."
+                    f"{slot.slot_id}번 작업공간('{slot.name}')에 창 {len(dlg.result_rules)}개 배치를 저장했습니다."
                 )
         finally:
             if pad_modal_guard:
@@ -410,7 +417,7 @@ class SsakWindowSplitController(QObject):
         worker = SwitchWorker(self._switcher, slot, self._config)
         self._active_worker = worker
 
-        prog = SwitchProgressDialog(slot.name or f"슬롯 {slot_id}", self._theme)
+        prog = SwitchProgressDialog(slot.name or f"작업공간 {slot_id}", self._theme)
         self._progress_dialog = prog
         prog.cancel_requested.connect(worker.request_cancel)
         worker.progress_changed.connect(prog.update_progress)
@@ -464,11 +471,11 @@ class SsakWindowSplitController(QObject):
     def _confirm_clear_slot(self, slot_id: int) -> None:
         slot = self._config.get_slot(slot_id)
         topo = self._topo
-        slot_label = slot.name or f"슬롯 {slot_id}"
+        slot_label = slot.name or f"작업공간 {slot_id}"
         dlg = ConfirmDialog(
-            title=f"슬롯 {slot_id} 비우기",
+            title=f"{slot_id}번 작업공간 비우기",
             message=(
-                f"슬롯 {slot_id}('{slot_label}')에서 어떤 배치를 삭제할까요?\n\n"
+                f"{slot_id}번 작업공간('{slot_label}')에서 어떤 배치를 삭제할까요?\n\n"
                 f"기본은 현재 화면 구성({topo})의 배치만 삭제합니다. "
                 "다른 모니터 구성용으로 저장한 배치는 그대로 남습니다."
             ),
@@ -483,9 +490,9 @@ class SsakWindowSplitController(QObject):
 
         if dlg.alternative_chosen:
             confirm_all = ConfirmDialog(
-                title=f"슬롯 {slot_id} 전체 삭제 확인",
+                title=f"{slot_id}번 작업공간 전체 삭제 확인",
                 message=(
-                    f"정말 슬롯 {slot_id}의 모든 모니터 구성 배치를 삭제할까요?\n"
+                    f"정말 {slot_id}번 작업공간의 모든 모니터 구성 배치를 삭제할까요?\n"
                     "이 동작은 다른 화면 구성용 배치까지 모두 지우며 되돌릴 수 없습니다."
                 ),
                 confirm_label="모든 구성 삭제",
@@ -500,7 +507,7 @@ class SsakWindowSplitController(QObject):
             slot.layouts_by_topology.clear()
             slot.name = ""
             self._persist_and_refresh()
-            self._notify_toast(f"슬롯 {slot_id}의 모든 화면 구성 배치({removed_count}개)를 비웠습니다.")
+            self._notify_toast(f"{slot_id}번 작업공간의 모든 화면 구성 배치({removed_count}개)를 비웠습니다.")
             return
 
         had_current = topo in slot.layouts_by_topology
@@ -509,9 +516,9 @@ class SsakWindowSplitController(QObject):
             slot.name = ""
         self._persist_and_refresh()
         if had_current:
-            self._notify_toast(f"슬롯 {slot_id}의 현재 화면 구성 배치만 비웠습니다.")
+            self._notify_toast(f"{slot_id}번 작업공간의 현재 화면 구성 배치만 비웠습니다.")
         else:
-            self._notify_toast(f"슬롯 {slot_id}에는 현재 화면 구성 배치가 없습니다.")
+            self._notify_toast(f"{slot_id}번 작업공간에는 현재 화면 구성 배치가 없습니다.")
 
     def _toggle_pad_layout(self) -> None:
         self._config.pad_layout = (
@@ -615,7 +622,7 @@ class SsakWindowSplitController(QObject):
                 app_label=c.target_label,
                 reason_title=f"{c.target_label} 단축키({c.shortcut}) 등록 실패",
                 cause=c.reason,
-                action_hint="설정 → 단축키 탭에서 다른 키 조합으로 변경하거나 비워서 끌 수 있습니다.",
+                action_hint="설정의 '일반'에서 다른 키 조합으로 변경하거나 비워서 끌 수 있습니다.",
                 technical_detail=f"shortcut={c.shortcut}",
             )
             for c in conflicts
@@ -754,7 +761,7 @@ class SsakWindowSplitController(QObject):
         ):
             self._tray.show_balloon(
                 f"{APP_NAME} 업데이트 안내",
-                f"새 버전 v{latest}이 출시되었습니다. 설정 → 업데이트 확인에서 내려받을 수 있습니다.",
+                f"새 버전 v{latest}이 출시되었습니다. 설정의 '일반'에서 내려받을 수 있습니다.",
             )
             return
 
@@ -884,6 +891,7 @@ def main() -> int:
         return _run_self_check()
 
     set_dpi_awareness_v2()
+    set_app_user_model_id(APP_USER_MODEL_ID)
 
     QGuiApplication.setHighDpiScaleFactorRoundingPolicy(
         Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
@@ -892,7 +900,7 @@ def main() -> int:
     app.setApplicationName(APP_NAME)
     app.setApplicationDisplayName(APP_NAME)
     app.setApplicationVersion(APP_VERSION)
-    app.setWindowIcon(make_app_icon(64))
+    app.setWindowIcon(make_app_icon())
     app.setQuitOnLastWindowClosed(False)
 
     # 단일 인스턴스 보장 (Local\ Named Mutex + IPC 기존 창 활성화)
@@ -900,12 +908,19 @@ def main() -> int:
     if not mutex.acquire():
         if not _notify_running_instance():
             # m11: 기존 인스턴스와 통신할 수 없을 때 무반응 종료 대신 안내창 표시
-            QMessageBox.information(
-                None,
-                APP_NAME,
-                f"{APP_NAME}이(가) 이미 실행 중입니다.\n"
-                "시스템 트레이에서 아이콘을 확인하거나, 응답이 없다면 작업 관리자에서 기존 프로세스를 종료한 뒤 다시 실행해 주세요.",
-            )
+            init_app_font(app)
+            theme = get_theme("light")
+            app.setStyleSheet(build_stylesheet(theme))
+            ConfirmDialog(
+                title=f"{APP_NAME}이 이미 켜져 있습니다",
+                message=(
+                    "작업 표시줄 오른쪽 트레이에서 아이콘을 눌러 주세요. "
+                    "아이콘이 없거나 응답이 없다면 작업 관리자에서 끝낸 뒤 다시 켜 주세요."
+                ),
+                confirm_label="확인",
+                cancel_label="",
+                theme=theme,
+            ).exec()
         return 0
 
     try:

@@ -1,408 +1,261 @@
-"""QT_QPA_PLATFORM=offscreen 기반 UI 스크린샷 5종 생성 스크립트 (실제 바탕화면 창 미간섭)."""
+"""모든 화면을 가짜 데이터로 그려 PNG 로 저장한다. 창을 화면에 띄우지 않고, 실제 설정과 실제 창은 건드리지 않는다.
+
+    python scripts/capture_shots.py --out <폴더> [--theme light|dark] [--scale 1.25] [--long] [--only 이름]
+"""
 
 from __future__ import annotations
 
+import argparse
 import os
 import sys
 import tempfile
 from pathlib import Path
 
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from PySide6.QtGui import QColor, QPainter, QPixmap
-from PySide6.QtWidgets import QApplication
-
-from app.models import (
-    LAUNCH_POLICY_AUTO_LAUNCH,
-    LAUNCH_POLICY_RUNNING_ONLY,
-    AppConfig,
-    AutoPlaceRule,
-    LiveWindow,
-    MonitorInfo,
-    NormRect,
-    PixelRect,
-    WindowRule,
+TOPO = "2모니터"
+SLOTS = (
+    ("편집 모드", "film", "#b7a3ff"),
+    ("문서 작업", "doc", "#f8a5b1"),
+    ("자료 조사", "globe", "#aadaff"),
+    ("온라인 수업", "monitor", "#ffcf43"),
+    ("음악 감상", "audio", "#f2bbff"),
+    ("영상 회의", "chat", "#a5e8be"),
+    ("코딩", "code", "#ff9d6a"),
+    ("게임", "grid", "#75dddc"),
 )
-from app.promo import default_promo
-from app.switcher import SwitchIssue, SwitchReport
-from app.ui.capture_dialog import CaptureDialog
-from app.ui.dialogs import ConfirmDialog, ErrorReportDialog, ExitPromoDialog
-from app.ui.pad import VirtualPadWindow
-from app.ui.settings import SettingsWindow
-from app.ui.snap_overlay import SnapOverlayWindow
-from app.ui.theme import build_stylesheet, get_theme, init_app_font
-
-OUT_DIR = Path(tempfile.gettempdir()) / "shots-window-split"
 
 
-def _mock_monitors() -> list[MonitorInfo]:
-    return [
-        MonitorInfo(
-            index=0,
-            device_name="\\\\.\\DISPLAY1",
-            is_primary=True,
-            work_rect=PixelRect(0, 0, 2560, 1400),
-            monitor_rect=PixelRect(0, 0, 2560, 1440),
-            dpi_x=120,
-            dpi_y=120,
-        ),
-        MonitorInfo(
-            index=1,
-            device_name="\\\\.\\DISPLAY2",
-            is_primary=False,
-            work_rect=PixelRect(2560, 0, 4480, 1040),
-            monitor_rect=PixelRect(2560, 0, 4480, 1080),
-            dpi_x=96,
-            dpi_y=96,
-        ),
+def build_data(long_names: bool):
+    from app.models import (
+        LAUNCH_POLICY_AUTO_LAUNCH,
+        LAUNCH_POLICY_RUNNING_ONLY,
+        AppConfig,
+        AutoPlaceRule,
+        LiveWindow,
+        MonitorInfo,
+        NormRect,
+        PixelRect,
+        WindowRule,
+    )
+
+    monitors = [
+        MonitorInfo(0, "\\\\.\\DISPLAY1", True, PixelRect(0, 0, 1920, 1040), PixelRect(0, 0, 1920, 1080)),
+        MonitorInfo(1, "\\\\.\\DISPLAY2", False, PixelRect(1920, 0, 3840, 1040), PixelRect(1920, 0, 3840, 1080)),
     ]
-
-
-def _mock_config() -> AppConfig:
     cfg = AppConfig(
-        theme="dark",
         snap_enabled=True,
-        snap_template_id="split_3",
-        minimize_others_on_switch=True,
         auto_place_enabled=True,
         auto_place_rules=[
-            AutoPlaceRule(
-                rule_id="a1",
-                app_label="VS Code",
-                exe_name="Code.exe",
-                monitor_index=0,
-                rect=NormRect(0.0, 0.0, 0.5, 1.0),
-            ),
-            AutoPlaceRule(
-                rule_id="a2",
-                app_label="Chrome",
-                exe_name="chrome.exe",
-                monitor_index=1,
-                rect=NormRect(0.0, 0.0, 1.0, 1.0),
-            ),
+            AutoPlaceRule("a1", "VS Code", "Code.exe", monitor_index=0, rect=NormRect(0.0, 0.0, 0.5, 1.0)),
+            AutoPlaceRule("a2", "Chrome", "chrome.exe", monitor_index=1, rect=NormRect(0.0, 0.0, 1.0, 1.0)),
         ],
     )
     cfg.ensure_nine_slots()
-
-    s1 = cfg.get_slot(1)
-    s1.name = "편집 모드"
-    s1.icon = "film"
-    s1.accent = "#ff6f42"
-    s1.set_rules_for_topology(
-        "2모니터",
-        [
-            WindowRule(
-                app_label="Premiere Pro (타임라인)",
-                exe_name="Adobe Premiere Pro.exe",
-                exe_path="C:\\Program Files\\Adobe\\Adobe Premiere Pro\\Adobe Premiere Pro.exe",
-                title_contains="타임라인",
-                order_index=0,
-                monitor_index=0,
-                rect=NormRect(0.0, 0.0, 0.65, 1.0),
-                launch_policy=LAUNCH_POLICY_AUTO_LAUNCH,
-            ),
-            WindowRule(
-                app_label="Premiere Pro (프로그램 모니터)",
-                exe_name="Adobe Premiere Pro.exe",
-                exe_path="C:\\Program Files\\Adobe\\Adobe Premiere Pro\\Adobe Premiere Pro.exe",
-                title_contains="모니터",
-                order_index=1,
-                monitor_index=0,
-                rect=NormRect(0.65, 0.0, 0.35, 1.0),
-                launch_policy=LAUNCH_POLICY_RUNNING_ONLY,
-                include_tool_window=True,
-            ),
-            WindowRule(
-                app_label="소스 폴더 (탐색기)",
-                exe_name="explorer.exe",
-                exe_path="C:\\Windows\\explorer.exe",
-                monitor_index=1,
-                rect=NormRect(0.0, 0.0, 1.0, 1.0),
-                launch_policy=LAUNCH_POLICY_RUNNING_ONLY,
-            ),
-        ],
-    )
-
-    s2 = cfg.get_slot(2)
-    s2.name = "개발 모드"
-    s2.icon = "code"
-    s2.accent = "#3b82f6"
-    s2.set_rules_for_topology(
-        "2모니터",
-        [
-            WindowRule(
-                app_label="Claude Code",
-                exe_name="Claude.exe",
-                exe_path="C:\\Users\\User\\AppData\\Local\\AnthropicClaude\\Claude.exe",
-                monitor_index=0,
-                rect=NormRect(0.0, 0.0, 0.5, 1.0),
-                launch_policy=LAUNCH_POLICY_AUTO_LAUNCH,
-            ),
-            WindowRule(
-                app_label="Codex / VS Code",
-                exe_name="Code.exe",
-                exe_path="C:\\Users\\User\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe",
-                monitor_index=0,
-                rect=NormRect(0.5, 0.0, 0.5, 1.0),
-                launch_policy=LAUNCH_POLICY_AUTO_LAUNCH,
-            ),
-            WindowRule(
-                app_label="문서 브라우저",
-                exe_name="chrome.exe",
-                exe_path="C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
-                monitor_index=1,
-                rect=NormRect(0.0, 0.0, 1.0, 1.0),
-                launch_policy=LAUNCH_POLICY_RUNNING_ONLY,
-            ),
-        ],
-    )
-
-    s3 = cfg.get_slot(3)
-    s3.name = "문서 모드"
-    s3.icon = "doc"
-    s3.accent = "#10b981"
-    s3.set_rules_for_topology(
-        "2모니터",
-        [
-            WindowRule(
-                app_label="Notion",
-                exe_name="Notion.exe",
-                monitor_index=0,
-                rect=NormRect(0.0, 0.0, 0.55, 1.0),
-            ),
-            WindowRule(
-                app_label="Chrome 리서치",
-                exe_name="chrome.exe",
-                monitor_index=0,
-                rect=NormRect(0.55, 0.0, 0.45, 1.0),
-            ),
-        ],
-    )
-
-    s4 = cfg.get_slot(4)
-    s4.name = "썸네일 작업"
-    s4.icon = "palette"
-    s4.accent = "#8b5cf6"
-    s4.set_rules_for_topology(
-        "2모니터",
-        [
-            WindowRule(
-                app_label="Photoshop",
-                exe_name="Photoshop.exe",
-                monitor_index=0,
-                rect=NormRect(0.0, 0.0, 1.0, 1.0),
-            ),
-        ],
-    )
-
-    return cfg
-
-
-def _mock_live_windows(include_tools: bool) -> list[LiveWindow]:
-    items = [
-        LiveWindow(
-            hwnd=1002,
-            pid=102,
-            exe_name="Claude.exe",
-            exe_path="C:\\Apps\\Claude.exe",
-            class_name="Chrome_WidgetWin_1",
-            title="Claude — 싹싹김치 창분할 기획 및 코드 리뷰",
-            rect=PixelRect(0, 0, 1280, 1400),
-            extended_rect=PixelRect(0, 0, 1280, 1400),
-            monitor_index=0,
-        ),
-        LiveWindow(
-            hwnd=1003,
-            pid=103,
-            exe_name="Code.exe",
-            exe_path="C:\\Apps\\Code.exe",
-            class_name="Chrome_WidgetWin_1",
-            title="switcher.py — Visual Studio Code",
-            rect=PixelRect(1280, 0, 2560, 1400),
-            extended_rect=PixelRect(1280, 0, 2560, 1400),
-            monitor_index=0,
-        ),
-        LiveWindow(
-            hwnd=1004,
-            pid=104,
-            exe_name="chrome.exe",
-            exe_path="C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
-            class_name="Chrome_WidgetWin_1",
-            title="싹싹김치 공홈 — Google Chrome",
-            rect=PixelRect(2560, 0, 3520, 1040),
-            extended_rect=PixelRect(2560, 0, 3520, 1040),
-            monitor_index=1,
-        ),
-        LiveWindow(
-            hwnd=1006,
-            pid=104,
-            exe_name="chrome.exe",
-            exe_path="C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
-            class_name="Chrome_WidgetWin_1",
-            title="GitHub Releases — Google Chrome",
-            rect=PixelRect(3520, 0, 4480, 1040),
-            extended_rect=PixelRect(3520, 0, 4480, 1040),
-            monitor_index=1,
-        ),
+    edit = [
+        WindowRule(app_label="Premiere Pro", exe_name="Adobe Premiere Pro.exe", monitor_index=0,
+                   rect=NormRect(0.0, 0.0, 0.64, 1.0), launch_policy=LAUNCH_POLICY_AUTO_LAUNCH),
+        WindowRule(app_label="파일 탐색기", exe_name="explorer.exe", monitor_index=0,
+                   rect=NormRect(0.64, 0.0, 0.36, 1.0), launch_policy=LAUNCH_POLICY_RUNNING_ONLY),
+        WindowRule(app_label="Chrome", exe_name="chrome.exe", monitor_index=1,
+                   rect=NormRect(0.0, 0.0, 1.0, 1.0), launch_policy=LAUNCH_POLICY_AUTO_LAUNCH),
     ]
-    if include_tools:
-        items.append(
-            LiveWindow(
-                hwnd=1005,
-                pid=101,
-                exe_name="Adobe Premiere Pro.exe",
-                exe_path="C:\\Program Files\\Adobe\\Adobe Premiere Pro.exe",
-                class_name="DroverLord",
-                title="Program Monitor (분리 패널)",
-                rect=PixelRect(1664, 0, 2560, 1400),
-                extended_rect=PixelRect(1664, 0, 2560, 1400),
-                monitor_index=0,
-                is_tool_window=True,
-            )
-        )
-    return items
+    if long_names:
+        edit[0].app_label = "아주 긴 이름을 가진 영상 편집 프로그램 2026 한국어 정식판.final_final_v12"
+        edit[1].title_contains = "2026년 12월 촬영본 원본 보관함 (백업 전)"
+        edit += [
+            WindowRule(app_label=f"보조 창 {i}", exe_name="tool.exe", order_index=i, monitor_index=i % 2,
+                       rect=NormRect(0.1 * i, 0.1 * i, 0.4, 0.4))
+            for i in range(1, 6)
+        ]
+    for sid, (name, icon, accent) in enumerate(SLOTS, 1):
+        slot = cfg.get_slot(sid)
+        slot.name, slot.icon, slot.accent = name, icon, accent
+        slot.set_rules_for_topology(TOPO, edit if sid == 1 else [
+            WindowRule(app_label="Chrome", exe_name="chrome.exe", rect=NormRect(0.0, 0.0, 1.0, 1.0))
+        ])
+    if long_names:
+        cfg.get_slot(1).name = "편집 모드 · 유튜브 장편과 쇼츠 같이"
+        cfg.get_slot(4).name = "온라인 수업과 회의 준비 자료"
 
+    def window(hwnd, exe, title, rect, mon):
+        return LiveWindow(hwnd, hwnd, exe, f"C:\\Apps\\{exe}", "Main", title, rect, rect, mon)
 
-def _grab_with_backdrop(widget, bg_hex: str = "#0e0b0a", pad: int = 24) -> QPixmap:
-    widget.show()
-    QApplication.processEvents()
-    pm = widget.grab()
-    canvas = QPixmap(pm.width() + pad * 2, pm.height() + pad * 2)
-    canvas.fill(QColor(bg_hex))
-    p = QPainter(canvas)
-    p.drawPixmap(pad, pad, pm)
-    p.end()
-    widget.hide()
-    return canvas
+    windows = [
+        window(1, "Adobe Premiere Pro.exe", "인터뷰_최종.prproj - Adobe Premiere Pro", PixelRect(0, 0, 1229, 1040), 0),
+        window(2, "explorer.exe", "2026년 12월 촬영본", PixelRect(1229, 0, 1920, 1040), 0),
+        window(3, "chrome.exe", "자료 조사 노트 - 이름이 아주 길어서 한 줄에 다 들어가지 않는 문서 - Google Chrome",
+               PixelRect(1920, 0, 3840, 1040), 1),
+    ]
+    return cfg, monitors, windows
 
 
 def main() -> int:
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
-    app = QApplication(sys.argv)
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out", default=str(Path(tempfile.gettempdir()) / "shots-window-split"))
+    ap.add_argument("--theme", default="light", choices=("light", "dark"))
+    ap.add_argument("--scale", default="1")
+    ap.add_argument("--long", action="store_true", help="긴 이름과 많은 앱으로 그린다")
+    ap.add_argument("--only", default="", help="이 글자가 들어간 화면만")
+    args = ap.parse_args()
+    os.environ["QT_SCALE_FACTOR"] = args.scale
+
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QColor, QGuiApplication, QPainter, QPixmap
+    from PySide6.QtWidgets import QApplication, QWidget
+
+    from app import APP_VERSION
+    from app.promo import default_promo
+    from app.switcher import SwitchIssue
+    from app.ui.capture_dialog import CaptureDialog
+    from app.ui.dialogs import (
+        ConfirmDialog,
+        ErrorReportDialog,
+        ExitPromoDialog,
+        SwitchProgressDialog,
+        UpdateDialog,
+    )
+    from app.ui.pad import VirtualPadWindow
+    from app.ui.settings import SettingsWindow
+    from app.ui.snap_overlay import SnapOverlayWindow
+    from app.ui.theme import build_stylesheet, get_theme, init_app_font
+    from app.ui.widgets import TextPromptDialog
+
+    QGuiApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
+    app = QApplication(sys.argv[:1])
     init_app_font(app)
-    theme = get_theme("dark")
+    theme = get_theme(args.theme)
     app.setStyleSheet(build_stylesheet(theme))
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    cfg, monitors, windows = build_data(args.long)
+    cfg.theme = args.theme
+    suffix = f"-{args.theme}" + ("-long" if args.long else "") + (f"-{args.scale}x" if args.scale != "1" else "")
+    saved = 0
 
-    monitors = _mock_monitors()
-    cfg = _mock_config()
+    def wanted(name: str) -> bool:
+        return args.only in name
 
-    # 1. 가상 패드 3x3
-    pad = VirtualPadWindow(cfg, theme, "2모니터")
-    pad.refresh(cfg, theme, "2모니터", active_slot_id=1)
-    ok_report = SwitchReport(slot_id=1, slot_name="편집 모드", topology="2모니터", moved_count=3)
-    pad.show_toast(ok_report.summary_text())
-    _grab_with_backdrop(pad, "#100d0b", pad=28).save(str(OUT_DIR / "01-virtual-pad.png"))
+    def shot(name: str, widget: QWidget, size=None, backdrop: str = "") -> None:
+        nonlocal saved
+        # 화면에 나타나지 않고 초점도 가져가지 않는다
+        widget.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        widget.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        widget.show()
+        if size:
+            widget.resize(*size)
+        for _ in range(3):
+            app.processEvents()
+        pm = widget.grab()
+        if backdrop:
+            canvas = QPixmap(pm.size())
+            canvas.setDevicePixelRatio(pm.devicePixelRatio())
+            canvas.fill(QColor(backdrop))
+            painter = QPainter(canvas)
+            painter.drawPixmap(0, 0, pm)
+            painter.end()
+            pm = canvas
+        pm.save(str(out / f"{name}{suffix}.png"))
+        saved += 1
 
-    # 2. 메인 설정창 (모니터 미리보기 + 앱별 실행 정책)
-    settings = SettingsWindow(cfg, monitors, theme)
-    settings.select_page(0)
-    settings.select_slot(1)
-    settings.resize(1080, 720)
-    settings.show()
-    QApplication.processEvents()
-    settings.grab().save(str(OUT_DIR / "02-settings-main.png"))
-    settings.hide()
+    if wanted("settings"):
+        win = SettingsWindow(cfg, monitors, theme)
+        for w, h in ((400, 600), (520, 760), (669, 769), (700, 600), (900, 760), (1280, 900)):
+            shot(f"settings-{w}x{h}", win, (w, h))
+        win.select_slot(9)
+        for w, h in ((400, 600), (900, 760)):
+            shot(f"settings-empty-{w}x{h}", win, (w, h))
+        win.select_slot(1)
+        win.show_toast("3개 창을 제자리에 놓았습니다.", undo_callback=lambda: None)
+        shot("settings-toast-900x760", win, (900, 760))
+        win._toast.hide()
+        for index, page in ((1, "switch"), (2, "snap"), (3, "general")):
+            win.select_page(index)
+            for w, h in ((400, 600), (900, 760)):
+                shot(f"settings-{page}-{w}x{h}", win, (w, h))
+                bar = win._pages.currentWidget().findChildren(type(win._work_scroll))[0].verticalScrollBar()
+                if bar.maximum():
+                    bar.setValue(bar.maximum())
+                    shot(f"settings-{page}-{w}x{h}-bottom", win, (w, h))
+                    bar.setValue(0)
+        win.hide()
 
-    # 3. 현재 화면 캡처 다이얼로그
-    cap = CaptureDialog(
-        config=cfg,
-        monitors=monitors,
-        windows_provider=_mock_live_windows,
-        theme=theme,
-        initial_slot_id=5,
-        own_pid=99999,
-    )
-    cap.resize(760, 640)
-    cap.show()
-    QApplication.processEvents()
-    cap.grab().save(str(OUT_DIR / "03-capture-dialog.png"))
-    cap.hide()
+    if wanted("pad"):
+        pad = VirtualPadWindow(cfg, theme, TOPO)
+        pad.refresh(cfg, theme, TOPO, 1)
+        for w, h in ((64, 64), (64, 200), (200, 64), (130, 130), (200, 200), (640, 98), (100, 640), (406, 441),
+                     (504, 504), (640, 640)):
+            shot(f"pad-{w}x{h}", pad, (w, h), "#d4d2ca")
+        pad.resize(406, 441)
+        pad._buttons[4]._hovered = True
+        pad._buttons[1]._keyboard_focus = True
+        pad._buttons[1].hasFocus = lambda: True
+        shot("pad-hover-focus", pad, (406, 441), "#d4d2ca")
+        pad.hide()
 
-    # 4. 자석 스냅 오버레이 미리보기
-    overlay = SnapOverlayWindow(theme)
-    demo_mon = MonitorInfo(
-        index=0,
-        device_name="\\\\.\\DISPLAY1",
-        is_primary=True,
-        work_rect=PixelRect(0, 0, 1280, 720),
-        monitor_rect=PixelRect(0, 0, 1280, 720),
-    )
-    overlay.set_state(demo_mon, cfg.active_snap_template(), active_zone_idx=1)
-    overlay.setGeometry(0, 0, 1280, 720)
-    overlay.show()
-    QApplication.processEvents()
-    ov_pm = overlay.grab()
-    bg_desk = QPixmap(1280, 720)
-    bg_desk.fill(QColor("#1f242d"))
-    dp = QPainter(bg_desk)
-    dp.drawPixmap(0, 0, ov_pm)
-    dp.end()
-    bg_desk.save(str(OUT_DIR / "04-snap-overlay.png"))
-    overlay.hide()
+    if wanted("capture"):
+        dlg = CaptureDialog(cfg, monitors, lambda _tools: windows, theme, initial_slot_id=9, own_pid=99)
+        for w, h in ((484, 572), (760, 720)):
+            shot(f"capture-{w}x{h}", dlg, (w, h), "#d4d2ca")
+        dlg.hide()
 
-    # 5. 필수 상태창 모음 (실제 SwitchReport.summary_text() 사용)
-    sample_issue = SwitchIssue(
-        app_label="작업 관리자 (Taskmgr)",
-        reason_title="작업 관리자 창을 이동하지 못했습니다",
+    issue = SwitchIssue(
+        app_label="작업 관리자",
+        reason_title="작업 관리자 창을 옮기지 못했습니다",
         cause="관리자 권한으로 실행된 프로그램이라 일반 권한 앱에서 위치를 바꿀 수 없습니다.",
         action_hint="창을 직접 옮기거나, 싹싹김치 창분할을 관리자 권한으로 실행해 주세요.",
-        technical_detail="exe=Taskmgr.exe, hwnd=0x001A04B2, win32=5 (ERROR_ACCESS_DENIED)",
+        technical_detail="exe=Taskmgr.exe, win32=5",
     )
-    sample_report = SwitchReport(
-        slot_id=2,
-        slot_name="개발 모드",
-        topology="2모니터",
-        moved_count=2,
-        issues=[sample_issue],
+    issue2 = SwitchIssue(
+        app_label="Chrome",
+        reason_title="창을 찾지 못했습니다",
+        cause="저장할 때의 창 제목과 맞는 창이 없습니다.",
+        action_hint="창을 연 뒤 작업공간을 다시 눌러 주세요.",
     )
-    err_dlg = ErrorReportDialog(
-        title="'개발 모드' 전환 중 확인이 필요한 항목",
-        summary=sample_report.summary_text(),
-        issues=sample_report.issues,
-        theme=theme,
-    )
-    err_dlg.show()
-    QApplication.processEvents()
-    pm_err = err_dlg.grab()
-    err_dlg.hide()
+    new_version = {
+        "kind": "new_version",
+        "latest": "1.1.0",
+        "release_notes": "작업공간 전환이 빨라졌습니다.",
+        "download_url": "https://github.com/gyqls051-arch/ssakssak-window-split/releases",
+    }
+    dialogs = {
+        "dialog-clear": lambda: ConfirmDialog(
+            "1번 작업공간 비우기",
+            "1번 작업공간('편집 모드')에서 어떤 배치를 삭제할까요?\n\n기본은 현재 화면 구성(2모니터)의 배치만 삭제합니다. "
+            "다른 모니터 구성용으로 저장한 배치는 그대로 남습니다.",
+            "현재 구성만 비우기", "취소", destructive=True, theme=theme, alternative_label="모든 화면 구성 비우기"),
+        "dialog-notice": lambda: ConfirmDialog(
+            "싹싹김치 창분할이 이미 켜져 있습니다", "작업 표시줄 오른쪽 트레이에서 아이콘을 눌러 주세요.", "확인", "", theme=theme),
+        "dialog-error": lambda: ErrorReportDialog(
+            "'편집 모드' 전환 중 확인이 필요한 항목", "창 2개를 놓았고 2개를 확인해 주세요.", [issue, issue2], theme),
+        "dialog-progress": lambda: SwitchProgressDialog("편집 모드", theme),
+        "dialog-title-rule": lambda: TextPromptDialog(
+            "제목으로 창 구분하기", "같은 앱의 창이 여러 개일 때, 창 제목에 이 글이 들어간 창만 고릅니다. 비우면 제목을 따지지 않습니다.",
+            "", "예: 타임라인", theme),
+        "dialog-exit": lambda: ExitPromoDialog(default_promo(), theme),
+        "dialog-update-new": lambda: UpdateDialog(new_version, APP_VERSION, theme),
+        "dialog-update-latest": lambda: UpdateDialog({"kind": "uptodate", "latest": APP_VERSION}, APP_VERSION, theme),
+        "dialog-update-error": lambda: UpdateDialog({"kind": "error"}, APP_VERSION, theme),
+        "dialog-update-stop": lambda: UpdateDialog(
+            {"kind": "killswitch", "message": "이 버전은 더 이상 쓸 수 없습니다."}, APP_VERSION, theme),
+    }
+    for name, make in dialogs.items():
+        if wanted(name):
+            dlg = make()
+            if name == "dialog-progress":
+                dlg.update_progress(45, "Premiere Pro 창이 뜨기를 기다리는 중")
+            shot(name, dlg, backdrop="#d4d2ca")
+            dlg.hide()
 
-    promo_dlg = ExitPromoDialog(default_promo(), theme)
-    promo_dlg.show()
-    QApplication.processEvents()
-    pm_promo = promo_dlg.grab()
-    promo_dlg.hide()
+    if wanted("snap-overlay"):
+        overlay = SnapOverlayWindow(theme)
+        overlay._template, overlay._active_zone_idx = cfg.active_snap_template(), 1
+        shot("snap-overlay", overlay, (1280, 720), "#6f8296")
+        overlay.hide()
 
-    confirm_dlg = ConfirmDialog(
-        title="슬롯 1 덮어쓰기",
-        message="슬롯 1('편집 모드')에는 2모니터 구성에 앱 3개가 저장되어 있습니다.\n현재 화면 배치로 덮어쓸까요?",
-        confirm_label="덮어쓰기",
-        cancel_label="취소",
-        theme=theme,
-    )
-    confirm_dlg.show()
-    QApplication.processEvents()
-    pm_confirm = confirm_dlg.grab()
-    confirm_dlg.hide()
-
-    gap = 24
-    right_h = pm_promo.height() + gap + pm_confirm.height()
-    total_w = gap + pm_err.width() + gap + max(pm_promo.width(), pm_confirm.width()) + gap
-    total_h = gap + max(pm_err.height(), right_h) + gap
-    composite = QPixmap(total_w, total_h)
-    composite.fill(QColor("#100d0b"))
-    cp = QPainter(composite)
-    cp.drawPixmap(gap, gap, pm_err)
-    rx = gap + pm_err.width() + gap
-    cp.drawPixmap(rx, gap, pm_promo)
-    cp.drawPixmap(rx, gap + pm_promo.height() + gap, pm_confirm)
-    cp.end()
-    composite.save(str(OUT_DIR / "05-exit-promo-and-states.png"))
-
-    print("Saved 5 screenshots to:", OUT_DIR)
+    print(f"{saved}장 저장: {out}")
     return 0
 
 

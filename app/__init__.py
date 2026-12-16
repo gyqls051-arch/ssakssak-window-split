@@ -23,3 +23,4 @@ HOMEPAGE_URL = "https://www.ssakkimchi.com/"
 # 사용자 세션별 단일 인스턴스 잠금 (다른 Windows 사용자 세션과 충돌하지 않도록 Local\ 사용)
 MUTEX_NAME = "Local\\SsakKimchi_WindowSplit_SingleInstance_v1"
 IPC_SERVER_NAME = "SSAKKIMCHI_WINDOWSPLIT_IPC_v1"
+APP_USER_MODEL_ID = "SsakKimchi.WindowSplit"  # installer.iss 의 바로 가기와 같은 값

@@ -504,9 +504,13 @@ def test_m17_offscreen_pad_detection_and_m18_svg_qss_and_m4_m16_dialogs() -> Non
     assert _is_rect_visible_on_screens(QRect(100, 100, 400, 380), [_FakeScreen()]) is True
 
     # M18: 체크·드롭다운 SVG 자산 실존 및 QSS 포함
-    qss = build_stylesheet(theme)
-    assert "check_white.svg" in qss
-    assert "chevron_down_dark.svg" in qss
+    for name, files in (
+        ("light", ("check_white.svg", "chevron_down_light.svg")),
+        ("dark", ("check_dark.svg", "chevron_down_dark.svg")),
+    ):
+        qss = build_stylesheet(get_theme(name))
+        assert all(f in qss for f in files), name
+    assert (ROOT / "app" / "assets" / "check_dark.svg").is_file()
     assert (ROOT / "app" / "assets" / "check_white.svg").is_file()
     assert (ROOT / "app" / "assets" / "chevron_down_dark.svg").is_file()
     assert (ROOT / "app" / "assets" / "chevron_down_light.svg").is_file()

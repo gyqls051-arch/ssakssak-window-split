@@ -1,4 +1,4 @@
-"""현재 화면 배치 원클릭 캡처 다이얼로그 (실시간 모니터 미리보기 + 창 체크박스 + 다중 창/분리 패널 지원)."""
+"""현재 화면 배치 저장 창과 모니터 미리보기."""
 
 from __future__ import annotations
 
@@ -6,12 +6,10 @@ import os
 from typing import Callable
 
 from PySide6.QtCore import QRectF, Qt
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
+from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import (
     QCheckBox,
-    QComboBox,
     QDialog,
-    QFrame,
     QHBoxLayout,
     QLineEdit,
     QPushButton,
@@ -32,22 +30,13 @@ from app.models import (
 from app.monitor import find_monitor_for_rect, pixel_to_norm, resolve_target_monitor, topology_key
 from app.switcher import capture_windows_to_rules
 from app.ui.dialogs import ConfirmDialog
-from app.ui.icons import make_icon
-from app.ui.theme import ThemeTokens, plain_label, ui_font
-
-WINDOW_PREVIEW_COLORS = [
-    "#ff6f42",
-    "#3b82f6",
-    "#10b981",
-    "#8b5cf6",
-    "#f59e0b",
-    "#ec4899",
-    "#06b6d4",
-]
+from app.ui.icons import color_icon, make_icon
+from app.ui.theme import WINDOW_COLORS, WINDOW_INK, ThemeTokens, plain_label, ui_font
+from app.ui.widgets import ElideLabel, QuietCombo, SoftDialog, describe_rect, icon_button, rule_line
 
 
 class MonitorPreviewCanvas(QWidget):
-    """1·2·3대+ 멀티모니터와 저장/선택된 창 영역을 비율 그대로 시각화하는 캔버스."""
+    """모니터와 창 배치를 실제 비율로 보여 주는 미리보기."""
 
     def __init__(
         self,
@@ -60,7 +49,14 @@ class MonitorPreviewCanvas(QWidget):
         self._monitors = monitors
         self._rules = rules
         self._theme = theme
-        self.setMinimumHeight(156)
+        self._message = ""
+        self.setMinimumHeight(110)
+        self.setAccessibleName("모니터 배치 미리보기")
+
+    def set_message(self, message: str) -> None:
+        """저장된 창이 없을 때 모니터 위에 보일 글."""
+        self._message = message
+        self.update()
 
     def update_preview(
         self,
@@ -78,86 +74,107 @@ class MonitorPreviewCanvas(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         t = self._theme
+        w, h = float(self.width()), float(self.height())
+        small = h < 170
 
-        p.setPen(QPen(QColor(t.border), 1.0))
-        p.setBrush(QColor(t.surface_inset))
-        p.drawRoundedRect(QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0), 12.0, 12.0)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(t.preview))
+        p.drawRoundedRect(QRectF(0, 0, w, h), 16.0 if small else 24.0, 16.0 if small else 24.0)
 
         if not self._monitors:
-            p.setPen(QColor(t.muted))
+            p.setPen(QColor(t.preview_ink))
+            p.setFont(ui_font(14))
             p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "연결된 모니터 정보를 불러올 수 없습니다.")
             p.end()
             return
 
-        min_x = min(m.monitor_rect.left for m in self._monitors)
-        min_y = min(m.monitor_rect.top for m in self._monitors)
-        max_x = max(m.monitor_rect.right for m in self._monitors)
-        max_y = max(m.monitor_rect.bottom for m in self._monitors)
-        total_w = max(1, max_x - min_x)
-        total_h = max(1, max_y - min_y)
+        rects = [m.monitor_rect for m in self._monitors]
+        min_x, min_y = min(r.left for r in rects), min(r.top for r in rects)
+        total_w = max(1, max(r.right for r in rects) - min_x)
+        total_h = max(1, max(r.bottom for r in rects) - min_y)
 
-        pad_x, pad_top, pad_bottom = 18.0, 16.0, 24.0
-        avail_w = max(60.0, self.width() - pad_x * 2)
-        avail_h = max(60.0, self.height() - pad_top - pad_bottom)
-        scale = min(avail_w / total_w, avail_h / total_h)
-
-        draw_w = total_w * scale
-        draw_h = total_h * scale
-        offset_x = (self.width() - draw_w) / 2.0
-        offset_y = pad_top + (avail_h - draw_h) / 2.0
+        side, top, bottom = (7.0, 6.0, 24.0) if small else (24.0, 18.0, 34.0)
+        gap = 5.0 if small else 10.0
+        scale = min((w - side * 2) / total_w, (h - top - bottom) / total_h)
+        off_x = (w - total_w * scale) / 2
+        off_y = top + (h - top - bottom - total_h * scale) / 2
+        frame = 3.0 if small else 5.0
 
         mon_rects: dict[int, QRectF] = {}
-        for mon in self._monitors:
-            mr = mon.monitor_rect
-            rx = offset_x + (mr.left - min_x) * scale
-            ry = offset_y + (mr.top - min_y) * scale
-            rw = max(36.0, mr.width * scale)
-            rh = max(24.0, mr.height * scale)
-            m_rect = QRectF(rx + 2, ry + 2, rw - 4, rh - 4)
-            mon_rects[mon.index] = m_rect
+        for mon, r in zip(self._monitors, rects):
+            mon_rects[mon.index] = QRectF(
+                off_x + (r.left - min_x) * scale + gap / 2,
+                off_y + (r.top - min_y) * scale + gap / 2,
+                max(30.0, r.width * scale - gap),
+                max(20.0, r.height * scale - gap),
+            )
 
-            p.setPen(QPen(QColor(t.border_strong), 1.4))
-            p.setBrush(QColor(t.bg_elevated))
-            p.drawRoundedRect(m_rect, 7.0, 7.0)
-
-            lbl_rect = QRectF(m_rect.x(), m_rect.bottom() + 2, m_rect.width(), 16)
-            p.setFont(ui_font(8, QFont.Weight.DemiBold))
-            p.setPen(QColor(t.muted))
-            tag = f"모니터 {mon.index + 1}" + (" (주)" if mon.is_primary else "") + f" · {mon.scale_percent}%"
-            fm = QFontMetrics(p.font())
-            p.drawText(lbl_rect, Qt.AlignmentFlag.AlignCenter, fm.elidedText(tag, Qt.TextElideMode.ElideRight, int(lbl_rect.width())))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(t.monitor))
+        for rect in mon_rects.values():
+            p.drawRoundedRect(rect, 8.0 if small else 10.0, 8.0 if small else 10.0)
 
         for idx, rule in enumerate(self._rules):
             if not rule.enabled:
                 continue
-            target_mon, _ = resolve_target_monitor(self._monitors, rule.monitor_index, rule.monitor_device)
-            m_rect = mon_rects.get(target_mon.index)
+            target, _ = resolve_target_monitor(self._monitors, rule.monitor_index, rule.monitor_device)
+            m_rect = mon_rects.get(target.index)
             if m_rect is None:
                 continue
+            inner = m_rect.adjusted(frame, frame, -frame, -frame)
             nr = rule.rect.clamped()
-            wx = m_rect.x() + nr.x * m_rect.width() + 3
-            wy = m_rect.y() + nr.y * m_rect.height() + 3
-            ww = max(16.0, nr.w * m_rect.width() - 6)
-            wh = max(14.0, nr.h * m_rect.height() - 6)
-            w_rect = QRectF(wx, wy, ww, wh)
+            box = QRectF(
+                inner.x() + nr.x * inner.width() + 0.75,
+                inner.y() + nr.y * inner.height() + 0.75,
+                max(12.0, nr.w * inner.width() - 1.5),
+                max(10.0, nr.h * inner.height() - 1.5),
+            )
+            p.setPen(QPen(QColor(t.monitor), 1.5))
+            p.setBrush(QColor(WINDOW_COLORS[idx % len(WINDOW_COLORS)]))
+            p.drawRoundedRect(box, 6.0, 6.0)
+            p.setPen(QColor(WINDOW_INK))
+            p.setFont(ui_font(max(13, min(18, round(w * 0.0175))), 780))
+            fm = p.fontMetrics()
+            if box.height() >= fm.height() and box.width() >= 22:
+                name = fm.elidedText(rule.app_label, Qt.TextElideMode.ElideRight, int(box.width() - 8))
+                p.drawText(box.adjusted(4, 0, -4, 0), Qt.AlignmentFlag.AlignCenter, name)
 
-            color = QColor(WINDOW_PREVIEW_COLORS[idx % len(WINDOW_PREVIEW_COLORS)])
-            fill = QColor(color.red(), color.green(), color.blue(), 64 if t.name == "dark" else 48)
-            p.setPen(QPen(color, 1.6))
-            p.setBrush(fill)
-            p.drawRoundedRect(w_rect, 5.0, 5.0)
+        p.setFont(ui_font(13 if small else 14))
+        for mon in self._monitors:
+            rect = mon_rects[mon.index]
+            label = QRectF(rect.x(), rect.bottom() + (2 if small else 6), rect.width(), 18)
+            inside = label.bottom() > h or any(label.intersects(o) for o in mon_rects.values())
+            if inside:  # 위아래로 놓인 모니터는 이름을 화면 안쪽 아래에 쓴다
+                label.moveBottom(rect.bottom() - frame - 2)
+            text = f"모니터 {mon.index + 1}" + (" · 주 화면" if mon.is_primary else "")
+            shown = p.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, int(rect.width()))
+            if inside:
+                chip = QRectF(0, 0, p.fontMetrics().horizontalAdvance(shown) + 14, 20)
+                chip.moveCenter(label.center())
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QColor(t.monitor))
+                p.drawRoundedRect(chip, 8, 8)
+                p.setPen(QColor("#ffffff"))
+            else:
+                p.setPen(QColor(t.preview_ink))
+            p.drawText(label, Qt.AlignmentFlag.AlignCenter, shown)
 
-            p.setFont(ui_font(8, QFont.Weight.Bold))
+        if self._message and not self._rules:
+            p.setFont(ui_font(15, 710))
+            fm = p.fontMetrics()
+            shown = fm.elidedText(self._message, Qt.TextElideMode.ElideRight, int(w - 56))
+            chip = QRectF(0, 0, fm.horizontalAdvance(shown) + 30, 38)
+            chip.moveCenter(QRectF(0, 0, w, h - (bottom - top)).center())
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(t.bg))
+            p.drawRoundedRect(chip, 19, 19)
             p.setPen(QColor(t.ink))
-            fm = QFontMetrics(p.font())
-            title = fm.elidedText(rule.app_label, Qt.TextElideMode.ElideRight, int(w_rect.width() - 6))
-            p.drawText(w_rect.adjusted(3, 0, -3, 0), Qt.AlignmentFlag.AlignCenter, title)
-
+            p.drawText(chip, Qt.AlignmentFlag.AlignCenter, shown)
         p.end()
 
 
-class CaptureDialog(QDialog):
-    """현재 화면에 열려 있는 창을 체크박스로 골라 1~9번 슬롯에 원클릭 저장하는 다이얼로그."""
+class CaptureDialog(SoftDialog):
+    """지금 열려 있는 창을 골라 1~9번 작업공간에 저장하는 창."""
 
     def __init__(
         self,
@@ -169,7 +186,7 @@ class CaptureDialog(QDialog):
         own_pid: int | None = None,
         parent: QWidget | None = None,
     ) -> None:
-        super().__init__(parent)
+        super().__init__("현재 화면 배치 저장", theme, parent, resizable=True)
         self._config = config
         self._monitors = monitors
         self._windows_provider = windows_provider
@@ -185,117 +202,104 @@ class CaptureDialog(QDialog):
         self.result_accent: str = SLOT_ACCENTS[0][0]
         self.result_rules: list[WindowRule] = []
 
-        self.setWindowTitle("현재 화면 배치 캡처")
-        self.setModal(True)
-        self.resize(740, 620)
+        # 화면보다 크게 열리지 않게 하고, 좁혀도 저장 단추가 남게 한다
+        screen = self.screen()
+        avail = screen.availableGeometry() if screen is not None else None
+        room_w, room_h = (avail.width(), avail.height()) if avail is not None else (1280, 720)
+        self.setMinimumSize(min(452, room_w), min(540, room_h))
+        self.resize(min(760, room_w), min(720, room_h))
 
-        root = QVBoxLayout(self)
-        root.setContentsMargins(22, 20, 22, 18)
-        root.setSpacing(14)
+        root = self.root
+        root.setSpacing(12)
+        head = self.add_heading("현재 화면 저장", close=True)
+        head.setToolTip(f"모니터 {len(monitors)}대 구성으로 저장합니다")
 
-        head = QHBoxLayout()
-        title = plain_label("현재 화면 배치 저장", role="title")
-        head.addWidget(title)
-        head.addStretch(1)
-        topo_badge = plain_label(f"현재 구성: {self._topo} ({len(monitors)}대)", role="badge")
-        head.addWidget(topo_badge)
-        root.addLayout(head)
-
-        meta_card = QFrame()
-        meta_card.setObjectName("Card")
-        ml = QHBoxLayout(meta_card)
-        ml.setContentsMargins(14, 12, 14, 12)
-        ml.setSpacing(10)
-
-        ml.addWidget(plain_label("저장 슬롯"))
-        self._slot_combo = QComboBox()
-        self._slot_combo.setMinimumWidth(180)
+        slot_row = QHBoxLayout()
+        slot_row.setSpacing(8)
+        self._slot_combo = QuietCombo()
+        self._slot_combo.setAccessibleName("저장할 작업공간")
         for s in config.slots:
             cnt = s.active_rule_count(self._topo)
-            label = f"{s.slot_id}번 — {s.name or '비어 있음'}" + (f" (앱 {cnt}개)" if cnt else "")
+            label = f"{s.slot_id}. {s.name or '빈 공간'}" + (f" (앱 {cnt}개)" if cnt else "")
             self._slot_combo.addItem(label, s.slot_id)
         self._slot_combo.setCurrentIndex(max(0, min(8, initial_slot_id - 1)))
         self._slot_combo.currentIndexChanged.connect(self._on_slot_changed)
-        ml.addWidget(self._slot_combo)
+        slot_row.addWidget(self._slot_combo, 1)
 
-        ml.addWidget(plain_label("이름"))
         self._name_edit = QLineEdit()
-        self._name_edit.setMinimumWidth(130)
-        self._name_edit.setPlaceholderText("예: 편집 모드, 개발 모드")
+        self._name_edit.setPlaceholderText("이름 (예: 편집 모드)")
+        self._name_edit.setAccessibleName("작업공간 이름")
         self._name_edit.setMaxLength(28)
-        ml.addWidget(self._name_edit, 1)
-
-        self._icon_combo = QComboBox()
-        for key, k_label in SLOT_ICON_KEYS:
-            self._icon_combo.addItem(make_icon(key, theme.ink, 16), k_label, key)
-        ml.addWidget(self._icon_combo)
-
-        self._accent_combo = QComboBox()
-        for hex_col, c_label in SLOT_ACCENTS:
-            self._accent_combo.addItem(make_icon("grid", hex_col, 14), c_label, hex_col)
-        ml.addWidget(self._accent_combo)
-        root.addWidget(meta_card)
+        slot_row.addWidget(self._name_edit, 1)
+        root.addLayout(slot_row)
 
         self._preview = MonitorPreviewCanvas(monitors, [], theme)
-        root.addWidget(self._preview)
+        root.addWidget(self._preview, 2)
 
         opt_row = QHBoxLayout()
-        self._count_lbl = plain_label("포함할 창을 선택하세요", role="section")
+        opt_row.setSpacing(6)
+        self._count_lbl = plain_label("저장할 창", role="section")
         opt_row.addWidget(self._count_lbl)
         opt_row.addStretch(1)
-
-        self._tool_chk = QCheckBox("실험적: 분리 패널(툴윈도우) 포함")
-        self._tool_chk.setChecked(config.include_tool_windows_experimental)
-        self._tool_chk.setToolTip(
-            "Premiere Pro 분리 패널 등 특수 툴윈도우까지 목록에 표시합니다. 일부 앱은 재실행 시 위치가 달라질 수 있습니다."
-        )
-        self._tool_chk.toggled.connect(self._reload_windows)
-        opt_row.addWidget(self._tool_chk)
-
-        refresh_btn = QPushButton("새로고침")
-        refresh_btn.setIcon(make_icon("refresh", theme.ink_secondary, 15))
+        for text, handler in (
+            ("전체 선택", lambda: self._set_all_checked(True)),
+            ("선택 해제", lambda: self._set_all_checked(False)),
+        ):
+            btn = QPushButton(text)
+            btn.setProperty("variant", "bare")
+            btn.setAutoDefault(False)
+            btn.clicked.connect(handler)
+            opt_row.addWidget(btn)
+        refresh_btn = icon_button("refresh", "창 목록 새로고침", theme.ink)
+        refresh_btn.setAutoDefault(False)
         refresh_btn.clicked.connect(self._reload_windows)
         opt_row.addWidget(refresh_btn)
         root.addLayout(opt_row)
 
-        tool_hint = plain_label(
-            "같은 프로그램의 여러 창(예: 크롬 2개, 프리미어 좌/우 창)은 위치 순서대로 자동 번호(#1, #2)가 매겨집니다.",
-            role="muted",
-            word_wrap=True,
-        )
-        root.addWidget(tool_hint)
-
         self._scroll = QScrollArea()
         self._scroll.setWidgetResizable(True)
         self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self._scroll.viewport().setAutoFillBackground(False)
+        self._scroll.setMinimumHeight(96)
         self._list_host = QWidget()
-        self._list_host.setStyleSheet("background: transparent;")
         self._list_layout = QVBoxLayout(self._list_host)
-        self._list_layout.setContentsMargins(0, 0, 4, 0)
-        self._list_layout.setSpacing(6)
+        self._list_layout.setContentsMargins(0, 0, 6, 0)
+        self._list_layout.setSpacing(0)
         self._scroll.setWidget(self._list_host)
-        root.addWidget(self._scroll, 1)
+        root.addWidget(self._scroll, 3)
+
+        look_row = QHBoxLayout()
+        look_row.setSpacing(8)
+        self._icon_combo = QuietCombo(pill=True)
+        self._icon_combo.setAccessibleName("아이콘")
+        for key, k_label in SLOT_ICON_KEYS:
+            self._icon_combo.addItem(make_icon(key, theme.ink, 18), k_label, key)
+        look_row.addWidget(self._icon_combo, 1)
+        self._accent_combo = QuietCombo(pill=True)
+        self._accent_combo.setAccessibleName("색")
+        for hex_col, c_label in SLOT_ACCENTS:
+            self._accent_combo.addItem(color_icon(hex_col), c_label, hex_col)
+        look_row.addWidget(self._accent_combo, 1)
+        self._tool_chk = QCheckBox("분리 패널 포함")
+        self._tool_chk.setChecked(config.include_tool_windows_experimental)
+        self._tool_chk.setToolTip(
+            "실험 기능: Premiere Pro 분리 패널 같은 보조 창도 목록에 보입니다. 일부 앱은 다시 켤 때 위치가 달라질 수 있습니다."
+        )
+        self._tool_chk.toggled.connect(self._reload_windows)
+        look_row.addWidget(self._tool_chk)
+        root.addLayout(look_row)
 
         footer = QHBoxLayout()
-        sel_all_btn = QPushButton("전체 선택")
-        sel_all_btn.setProperty("variant", "ghost")
-        sel_all_btn.clicked.connect(lambda: self._set_all_checked(True))
-        footer.addWidget(sel_all_btn)
-
-        sel_none_btn = QPushButton("선택 해제")
-        sel_none_btn.setProperty("variant", "ghost")
-        sel_none_btn.clicked.connect(lambda: self._set_all_checked(False))
-        footer.addWidget(sel_none_btn)
-
+        footer.setSpacing(8)
         footer.addStretch(1)
-
         cancel_btn = QPushButton("취소")
+        cancel_btn.setProperty("scale", "mid")
+        cancel_btn.setAutoDefault(False)
         cancel_btn.clicked.connect(self.reject)
         footer.addWidget(cancel_btn)
-
-        self._save_btn = QPushButton("슬롯에 저장하기")
+        self._save_btn = QPushButton("저장")
         self._save_btn.setProperty("variant", "primary")
+        self._save_btn.setProperty("scale", "mid")
+        self._save_btn.setDefault(True)
         self._save_btn.clicked.connect(self._on_save)
         footer.addWidget(self._save_btn)
         root.addLayout(footer)
@@ -314,7 +318,7 @@ class CaptureDialog(QDialog):
         a_idx = self._accent_combo.findData(slot.accent)
         if a_idx >= 0:
             self._accent_combo.setCurrentIndex(a_idx)
-        self._save_btn.setText(f"슬롯 {sid}에 저장하기")
+        self._save_btn.setText(f"{sid}번에 저장")
 
     def _reload_windows(self) -> None:
         raw_windows = list(self._windows_provider(self._tool_chk.isChecked()))
@@ -332,7 +336,7 @@ class CaptureDialog(QDialog):
 
         if not self._live_windows:
             empty = plain_label(
-                "현재 화면에 캡처할 수 있는 일반 프로그램 창이 없습니다. 앱을 연 뒤 '새로고침'을 눌러 주세요.",
+                "저장할 수 있는 창이 없습니다. 앱을 연 뒤 새로고침을 눌러 주세요.",
                 role="muted",
                 word_wrap=True,
             )
@@ -346,39 +350,28 @@ class CaptureDialog(QDialog):
                 app_counts[key] = app_counts.get(key, 0) + 1
 
             for win in self._live_windows:
-                row_card = QFrame()
-                row_card.setObjectName("InsetCard")
-                rl = QHBoxLayout(row_card)
-                rl.setContentsMargins(12, 9, 12, 9)
-                rl.setSpacing(10)
+                row = QWidget()
+                rl = QHBoxLayout(row)
+                rl.setContentsMargins(6, 8, 0, 8)
+                rl.setSpacing(12)
+
+                key = (win.aumid or win.exe_name).lower()
+                name = win.display_app_name
+                if app_counts.get(key, 0) > 1:
+                    name += f" #{win.order_index + 1}"
+                if win.is_tool_window:
+                    name += " (분리 패널)"
 
                 chk = QCheckBox()
+                chk.setAccessibleName(f"{name}, {win.title}")
                 chk.setChecked(win.show_state != "minimized")
                 chk.toggled.connect(self._update_preview)
                 rl.addWidget(chk)
 
                 info_col = QVBoxLayout()
-                info_col.setSpacing(2)
-
-                title_row = QHBoxLayout()
-                title_row.setSpacing(6)
-                app_lbl = plain_label(win.display_app_name)
-                app_lbl.setStyleSheet("font-size: 13px; font-weight: 700;")
-                title_row.addWidget(app_lbl)
-
-                key = (win.aumid or win.exe_name).lower()
-                if app_counts.get(key, 0) > 1:
-                    ord_pill = plain_label(f"창 #{win.order_index + 1}", role="badge")
-                    title_row.addWidget(ord_pill)
-                if win.is_tool_window:
-                    t_pill = plain_label("분리 패널", role="pill")
-                    title_row.addWidget(t_pill)
-                title_row.addStretch(1)
-                info_col.addLayout(title_row)
-
-                sub_title = win.title if len(win.title) <= 44 else win.title[:41] + "…"
-                sub_lbl = plain_label(sub_title, role="muted")
-                info_col.addWidget(sub_lbl)
+                info_col.setSpacing(1)
+                info_col.addWidget(ElideLabel(name, role="name"))
+                info_col.addWidget(ElideLabel(win.title, role="muted"))
                 rl.addLayout(info_col, 1)
 
                 ref_rect = win.capture_rect
@@ -387,19 +380,15 @@ class CaptureDialog(QDialog):
                     if self._monitors
                     else resolve_target_monitor(self._monitors, win.monitor_index)[0]
                 )
-                nr = pixel_to_norm(ref_rect, mon.work_rect)
-                pos_text = (
-                    f"모니터 {mon.index + 1} · "
-                    f"{round(nr.w * 100)}×{round(nr.h * 100)}%"
+                pos_text = f"모니터 {mon.index + 1} · " + describe_rect(
+                    pixel_to_norm(ref_rect, mon.work_rect), win.show_state == "maximized"
                 )
-                if win.show_state == "maximized":
-                    pos_text += " · 최대화"
-                elif win.show_state == "minimized":
+                if win.show_state == "minimized":
                     pos_text += " · 최소화"
-                pos_lbl = plain_label(pos_text, role="pill")
-                rl.addWidget(pos_lbl)
+                rl.addWidget(plain_label(pos_text, role="muted"))
 
-                self._list_layout.addWidget(row_card)
+                self._list_layout.addWidget(row)
+                self._list_layout.addWidget(rule_line())
                 self._row_checks.append((chk, win))
 
         self._list_layout.addStretch(1)
@@ -416,7 +405,7 @@ class CaptureDialog(QDialog):
         selected = self._selected_windows()
         rules = capture_windows_to_rules(selected, self._monitors, all_windows=self._live_windows)
         self._preview.update_preview(self._monitors, rules, self._theme)
-        self._count_lbl.setText(f"열린 창 {len(self._live_windows)}개 중 {len(selected)}개 선택됨")
+        self._count_lbl.setText(f"저장할 창 {len(selected)}/{len(self._live_windows)}")
         self._save_btn.setEnabled(len(selected) > 0)
 
     def _on_save(self) -> None:
@@ -425,10 +414,10 @@ class CaptureDialog(QDialog):
         existing_count = slot.active_rule_count(self._topo)
         if existing_count > 0:
             dlg = ConfirmDialog(
-                title=f"슬롯 {sid} 덮어쓰기",
+                title=f"{sid}번을 덮어쓸까요?",
                 message=(
-                    f"슬롯 {sid}('{slot.name or f'슬롯 {sid}'}')에는 현재 {self._topo} 구성에 "
-                    f"앱 {existing_count}개가 저장되어 있습니다.\n선택한 현재 화면 배치로 덮어쓸까요?"
+                    f"'{slot.name or f'작업공간 {sid}'}'에 앱 {existing_count}개 배치가 저장되어 있습니다.\n"
+                    "저장하면 지금 고른 창 배치로 바뀝니다."
                 ),
                 confirm_label="덮어쓰기",
                 cancel_label="취소",
