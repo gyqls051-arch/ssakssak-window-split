@@ -19,8 +19,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app import APP_NAME, DEFAULT_OFFCUT_URL, LATEST_RELEASE_URL, RELEASES_URL
-from app.promo import FIXED_PROMO_BADGE, PROMO_EXIT_IMAGE, PromoInfo
+from app import APP_NAME, LATEST_RELEASE_URL, RELEASES_URL
+from app.promo import PROMO_BADGE, PROMO_BUTTON, PROMO_DESC, PROMO_IMAGE, PROMO_TITLE, PROMO_URL
 from app.storage import is_safe_https_url
 from app.switcher import SwitchIssue
 from app.ui.icons import character_pixmap, make_app_icon, make_icon
@@ -357,13 +357,11 @@ class ExitPromoDialog(SoftDialog):
 
     def __init__(
         self,
-        promo: PromoInfo,
         theme: ThemeTokens,
         on_snooze_today: Callable[[], None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__("싹싹김치 창분할 종료 안내", theme, parent)
-        self._promo = promo
         self._on_snooze_today = on_snooze_today
         self.root.setSpacing(14)
 
@@ -374,13 +372,13 @@ class ExitPromoDialog(SoftDialog):
         head.addWidget(icon)
         head.addWidget(plain_label(APP_NAME, role="section"))
         head.addStretch(1)
-        head.addWidget(plain_label(FIXED_PROMO_BADGE, role="ad"), 0, Qt.AlignmentFlag.AlignVCenter)
+        head.addWidget(plain_label(PROMO_BADGE, role="ad"), 0, Qt.AlignmentFlag.AlignVCenter)
         head.addWidget(self.close_button())
         self.root.addLayout(head)
 
         image = self._load_promo_image()
         if image.isNull():
-            self._build_text_card(self.root, promo)
+            self._build_text_card(self.root)
         else:
             self._build_image_card(self.root, image)
 
@@ -389,7 +387,7 @@ class ExitPromoDialog(SoftDialog):
         self._snooze_chk = QCheckBox("오늘 하루 보지 않기")
         bottom.addWidget(self._snooze_chk)
         bottom.addStretch(1)
-        open_btn = _button(promo.button or "OFFCUT 살펴보기", "line")
+        open_btn = _button(PROMO_BUTTON, "line")
         open_btn.clicked.connect(self._open_promo)
         bottom.addWidget(open_btn)
         exit_btn = _button("종료하기", "primary")
@@ -400,7 +398,7 @@ class ExitPromoDialog(SoftDialog):
         exit_btn.setFocus()
 
     def _load_promo_image(self) -> QPixmap:
-        return QPixmap(asset_path(PROMO_EXIT_IMAGE))
+        return QPixmap(asset_path(PROMO_IMAGE))
 
     def _build_image_card(self, root: QVBoxLayout, image: QPixmap) -> None:
         screen = self.screen() or QGuiApplication.primaryScreen()
@@ -427,19 +425,19 @@ class ExitPromoDialog(SoftDialog):
         label.clicked.connect(self._open_promo)
         root.addWidget(label, 0, Qt.AlignmentFlag.AlignHCenter)
 
-    def _build_text_card(self, root: QVBoxLayout, promo: PromoInfo) -> None:
+    def _build_text_card(self, root: QVBoxLayout) -> None:
         card = QFrame()
         card.setObjectName("InsetCard")
         cl = QVBoxLayout(card)
         cl.setContentsMargins(18, 18, 18, 18)
         cl.setSpacing(8)
-        cl.addWidget(plain_label(promo.title, role="section", word_wrap=True))
-        cl.addWidget(plain_label(promo.desc, word_wrap=True))
+        cl.addWidget(plain_label(PROMO_TITLE, role="section", word_wrap=True))
+        cl.addWidget(plain_label(PROMO_DESC, word_wrap=True))
         card.setMinimumWidth(400)
         root.addWidget(card)
 
     def _open_promo(self) -> None:
-        open_safe_external_url(DEFAULT_OFFCUT_URL)
+        open_safe_external_url(PROMO_URL)
         self._finish()
 
     def _finish(self) -> None:

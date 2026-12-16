@@ -750,7 +750,7 @@ class SettingsWindow(KeyboardFocusWindow, QMainWindow):
         self.set_update_auto_check_enabled(True)
         self._note(
             lay,
-            "꺼도 사용 중지 안내가 있는지는 시작할 때 한 번 확인합니다. 새 버전 알림과 배너 정보는 받지 않습니다.",
+            "꺼도 사용 중지 안내가 있는지는 시작할 때 한 번 확인합니다. 새 버전 알림은 받지 않습니다.",
         )
 
         self._section(lay, "패드")
