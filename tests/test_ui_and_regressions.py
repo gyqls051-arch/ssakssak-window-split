@@ -94,10 +94,9 @@ def test_b2_lgpl_onedir_and_full_license_texts() -> None:
     assert "Qt Exception" not in notices
     assert "shiboken6" in notices
     assert "onedir" in notices
-    # n11: OpenSSL 및 Mesa(opengl32sw.dll) 고지 포함 + 포터블 최상위 복사
+    # n11: OpenSSL 고지 포함 + 포터블 최상위 복사. GPL 전용 부품과 안 쓰는 Mesa 는 포장에서 뺀다.
     assert "OpenSSL" in notices
-    assert "opengl32sw.dll" in notices
-    assert "Mesa" in notices
+    assert "qt6virtualkeyboard" in spec and "opengl32sw" in spec
     assert "shutil.copytree" in spec
 
     release_yml = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
