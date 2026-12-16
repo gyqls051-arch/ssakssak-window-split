@@ -71,16 +71,40 @@ def _app_identity_matches(rule: WindowRule, win: LiveWindow) -> bool:
 
 # ── 제목으로 같은 문서인지 보기 ───────────────────────────────
 
+# 제목에 붙는 표시는 어느 앱이 붙이는지 아는 것만 지운다. 다른 앱에서는 파일 이름이나 검색어의 일부일 수 있다
+# ("(1) 견적서.docx" 와 "(2) 견적서.docx", "● 중요.docx" 와 "중요.docx", "A* - 위키백과" 와 "A - 위키백과").
 _COUNTER = re.compile(r"^\(\d{1,3}\+?\)\s+")  # "(3) 받은편지함". 연도 같은 네 자리 수는 제목이다
-_UNSAVED = re.compile(r"^[*●•]\s*|\s*[*●•](?=$|\s+[-–—]\s)")  # "*메모", "A.prproj *", "A ● - 앱"
+_BROWSERS = ("chrome.exe", "msedge.exe", "whale.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe")
+_STAR_FIRST = re.compile(r"^\*")  # "*메모.txt - 메모장"
+_STAR_LAST = re.compile(r"\s\*$")  # "... A.prproj *"
+_DOT_FIRST = re.compile(r"^●\s")  # "● a.py - 폴더 - Visual Studio Code"
+_UNSAVED = {
+    "notepad.exe": _STAR_FIRST, "notepad++.exe": _STAR_FIRST,
+    "adobe premiere pro.exe": _STAR_LAST, "afterfx.exe": _STAR_LAST, "photoshop.exe": _STAR_LAST,
+    "code.exe": _DOT_FIRST, "cursor.exe": _DOT_FIRST,
+}
+_FILE_NAME = re.compile(r"[^\s.]\.[A-Za-z0-9]{1,10}(?![A-Za-z0-9])")  # 확장자가 있는 이름
 
 
-def title_key(title: str) -> str:
-    """문서를 구분하는 제목 전체. 저장 안 됨 표시와 앞의 알림 숫자만 빼고 나머지는 한 글자도 줄이지 않는다.
+def title_key(title: str, exe_name: str) -> str:
+    """문서를 구분하는 제목 전체. 아는 앱의 알림 숫자와 저장 안 됨 표시만 하나 빼고 한 글자도 줄이지 않는다.
 
     앞부분이 같거나 비슷하다는 이유로 같은 문서로 보면 다른 문서를 옮기게 된다 ("회의 - 고객A" 와 "회의 - 고객C").
     """
-    return _UNSAVED.sub("", _COUNTER.sub("", _UNSAVED.sub("", title.strip()))).strip()
+    text, exe = title.strip(), exe_name.strip().lower()
+    has_file = _FILE_NAME.search(text) is not None
+    if exe in _BROWSERS and not has_file:
+        return _COUNTER.sub("", text)
+    # 이름 없는 새 문서("*제목 없음")는 서로 다른 문서일 수 있어 파일 이름이 있을 때만 지운다
+    if exe in _UNSAVED and has_file:
+        return _UNSAVED[exe].sub("", text)
+    return text
+
+
+def is_same_title(rule: WindowRule, win: LiveWindow) -> bool:
+    """칸에 기억한 제목과 창 제목이 같은 문서를 가리키는지. 앱이 같은지는 부르는 쪽에서 본다."""
+    key = title_key(win.title, win.exe_name)
+    return bool(key) and title_key(rule.title_hint, win.exe_name) == key
 
 
 @dataclass
@@ -161,11 +185,7 @@ def match_rules(
                     pair(r_idx, w_idx)
                     break
 
-    keys = [title_key(win.title) for win in candidates]
-    same_title = [
-        {i for i in windows if keys[i] == title_key(rule.title_hint)} if title_key(rule.title_hint) else set()
-        for rule, windows in zip(enabled, usable)
-    ]
+    same_title = [{i for i, w in windows.items() if is_same_title(rule, w)} for rule, windows in zip(enabled, usable)]
     levels = (
         {r: same_title[r] for r, rule in enumerate(enabled) if rule.pinned},
         dict(enumerate(same_title)),
@@ -184,7 +204,7 @@ def match_rules(
                 if step == 3 and (
                     enabled[r_idx].saved_among_many
                     # 기억한 문서가 있는 칸은, 같은 앱의 다른 창이나 다른 칸이 있으면 남은 창이 그 문서인지 알 수 없다
-                    or (title_key(enabled[r_idx].title_hint) and (len(usable[r_idx]) > 1 or sum(w_idx in u for u in usable) > 1))
+                    or (enabled[r_idx].title_hint.strip() and (len(usable[r_idx]) > 1 or sum(w_idx in u for u in usable) > 1))
                 ):
                     continue
                 if sum(w_idx in others for others in free.values()) == 1:

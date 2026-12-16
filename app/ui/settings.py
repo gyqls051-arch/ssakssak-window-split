@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (
 )
 
 from app import APP_NAME, APP_VERSION, RELEASES_URL
-from app.matcher import same_app_windows, title_key
+from app.matcher import is_same_title, same_app_windows, title_key
 from app.models import (
     LAUNCH_POLICY_AUTO_LAUNCH,
     LAUNCH_POLICY_INHERIT,
@@ -1252,15 +1252,15 @@ class SettingsWindow(KeyboardFocusWindow, QMainWindow):
         rules = self._config.get_slot(self._selected_slot_id).rules_for_topology(self._topo)
         if not 0 <= row_idx < len(rules):
             return
-        rule, key = rules[row_idx], title_key(win.title)
-        twins = sum(title_key(w.title) == key for w in windows)
+        rule, key = rules[row_idx], title_key(win.title, win.exe_name)
+        twins = sum(title_key(w.title, w.exe_name) == key for w in windows)
         open_now = {(w.hwnd, w.pid) for w in windows}
 
         def points_here(other: WindowRule) -> bool:
             session = (other.session_hwnd, other.session_pid)
             if session in open_now:
                 return session == (win.hwnd, win.pid)
-            return twins == 1 and bool(key) and title_key(other.title_hint) == key
+            return twins == 1 and is_same_title(other, win)
 
         others = [i for i, r in enumerate(rules) if i != row_idx and r.enabled and same_app_windows(r, [win]) and points_here(r)]
         taken = next((i for i in others if rules[i].pinned), None)

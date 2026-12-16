@@ -173,7 +173,7 @@ def test_r2_restart_same_app_two_windows_tables_and_partial_match(tmp_path) -> N
             return WindowOpResult(ok=True)
 
     # 표 1: 슬롯 1 = A(11)를 왼쪽, 슬롯 2 = B(12)를 왼쪽 → JSON 저장/재로딩 → 1→2→1→2 = 11, 12, 11, 12
-    w_a = _win(11, "Code.exe", "Project A", left=0, pid=300)
+    w_a = _win(11, "Code.exe", "Project A.py", left=0, pid=300)
     w_b = _win(12, "Code.exe", "Project B", left=960, pid=300)
     slot1_rules = capture_windows_to_rules([w_a], monitors, all_windows=[w_a, w_b])
     slot2_rules = capture_windows_to_rules([w_b], monitors, all_windows=[w_a, w_b])
@@ -192,7 +192,7 @@ def test_r2_restart_same_app_two_windows_tables_and_partial_match(tmp_path) -> N
 
     # 재시작 후 B가 왼쪽(left=0), A가 오른쪽(left=960)으로 순서가 뒤집힌 상태에서도 정확 구분
     live1 = [
-        _win(11, "Code.exe", "Project A", left=960, pid=900),
+        _win(11, "Code.exe", "Project A.py", left=960, pid=900),
         _win(12, "Code.exe", "Project B", left=0, pid=900),
     ]
     backend1 = _StatefulBackend(live1)
@@ -202,12 +202,12 @@ def test_r2_restart_same_app_two_windows_tables_and_partial_match(tmp_path) -> N
     assert backend1.moved_hwnds == [11, 12, 11, 12]
 
     # 표 2: 슬롯 1 = A왼쪽·B오른쪽, 슬롯 2 = B왼쪽·A오른쪽 → JSON 저장/재로딩 → 1→2→1 = A, B, A가 왼쪽
-    a_left = _win(11, "Code.exe", "Project A", left=0, pid=300)
+    a_left = _win(11, "Code.exe", "Project A.py", left=0, pid=300)
     b_right = _win(12, "Code.exe", "Project B", left=960, pid=300)
     s1_swap = capture_windows_to_rules([a_left, b_right], monitors, all_windows=[a_left, b_right])
 
     b_left = _win(12, "Code.exe", "Project B", left=0, pid=300)
-    a_right = _win(11, "Code.exe", "Project A", left=960, pid=300)
+    a_right = _win(11, "Code.exe", "Project A.py", left=960, pid=300)
     s2_swap = capture_windows_to_rules([b_left, a_right], monitors, all_windows=[b_left, a_right])
 
     cfg2 = AppConfig()
@@ -219,7 +219,7 @@ def test_r2_restart_same_app_two_windows_tables_and_partial_match(tmp_path) -> N
     reloaded2 = load_config(cfg2_path).config
 
     live2 = [
-        _win(11, "Code.exe", "Project A", left=0, pid=901),
+        _win(11, "Code.exe", "Project A.py", left=0, pid=901),
         _win(12, "Code.exe", "Project B", left=960, pid=901),
     ]
     backend2 = _StatefulBackend(live2)
@@ -229,21 +229,21 @@ def test_r2_restart_same_app_two_windows_tables_and_partial_match(tmp_path) -> N
         sw2.switch_slot(reloaded2.get_slot(sid), reloaded2)
         leftmost = min(backend2.windows, key=lambda w: w.rect.left)
         left_titles.append(leftmost.title)
-    assert left_titles == ["Project A", "Project B", "Project A"]
+    assert left_titles == ["Project A.py", "Project B", "Project A.py"]
 
     # 제목 전체가 같은 창이 하나면 그 창. 일부만 같거나 하나도 같지 않으면 순번으로 짐작하지 않는다
     r_partial = WindowRule(
         app_label="Code",
         exe_name="Code.exe",
         class_name="Chrome_WidgetWin_1",
-        title_hint="Project A",
+        title_hint="Project A.py",
         order_index=0,
     )
     m_uniq, _ = match_rules_to_windows(
         [r_partial],
         [
             _win(21, "Code.exe", "Other Repo", left=0),
-            _win(22, "Code.exe", "● Project A", left=960),
+            _win(22, "Code.exe", "● Project A.py", left=960),
         ],
         own_pid=9999,
     )
