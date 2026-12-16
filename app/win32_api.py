@@ -390,6 +390,29 @@ def get_window_physical_rect(hwnd: int) -> PixelRect | None:
     return _rect_to_pixel(wr)
 
 
+def set_app_user_model_id(app_id: str) -> None:
+    """작업 표시줄이 이 앱을 자기 이름과 아이콘으로 묶게 한다 (python.exe 로 묶이지 않게)."""
+    if not IS_WINDOWS:
+        return
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(ctypes.c_wchar_p(app_id))
+    except (AttributeError, OSError):
+        pass
+
+
+def round_window_corners(hwnd: int) -> None:
+    """Windows 11 에서 테두리 없는 창에 둥근 모서리와 그림자를 준다 (지원하지 않으면 그대로)."""
+    if not IS_WINDOWS:
+        return
+    try:
+        value = ctypes.c_int(2)  # DWMWCP_ROUND
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(
+            ctypes.c_void_p(hwnd), 33, ctypes.byref(value), ctypes.sizeof(value)
+        )
+    except (AttributeError, OSError):
+        pass
+
+
 def get_dll_directory() -> str | None:
     """현재 프로세스의 SetDllDirectory 설정 값을 읽는다."""
     if not IS_WINDOWS or not hasattr(_kernel32, "GetDllDirectoryW"):

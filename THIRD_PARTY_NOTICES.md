@@ -45,3 +45,10 @@
 - **라이선스:** MIT License (`MIT`)
 - **출처:** https://www.mesa3d.org/ 및 https://docs.mesa3d.org/license.html
 - **포함 방식:** Qt 6 / PySide6 Windows 배포본에 소프트웨어 OpenGL 폴백 렌더링용 `opengl32sw.dll`이 `_internal/PySide6/` 디렉터리에 동적 라이브러리 형태로 포함.
+
+## 7. Pretendard 1.3.9 (글꼴)
+- **라이선스:** SIL Open Font License 1.1 (`OFL-1.1`)
+- **전문 파일:** [LICENSES/PRETENDARD-OFL-1.1.txt](LICENSES/PRETENDARD-OFL-1.1.txt)
+- **저작권:** Copyright (c) 2021, Kil Hyung-jin
+- **출처:** https://github.com/orioncactus/pretendard
+- **포함 방식:** `PretendardVariable.ttf` 를 고치지 않고 `_internal/app/assets/` 에 넣어 앱 안에서만 씁니다. Windows 에 설치하지 않습니다.

@@ -1,14 +1,13 @@
-"""5대 필수 UI 상태창(확인·실패·로딩/진행·빈 상태·완료 토스트) 및 OFFCUT 1회 팝업 / 업데이트 안내창."""
+"""확인·실패·진행·알림 창과 종료 안내, 업데이트 안내창."""
 
 from __future__ import annotations
 
 from typing import Callable
 
-from PySide6.QtCore import QSize, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QDesktopServices, QGuiApplication, QPixmap
+from PySide6.QtCore import QRectF, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QColor, QDesktopServices, QGuiApplication, QPainter, QPainterPath, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
-    QDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -20,12 +19,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app import DEFAULT_OFFCUT_URL, LATEST_RELEASE_URL, RELEASES_URL
+from app import APP_NAME, DEFAULT_OFFCUT_URL, LATEST_RELEASE_URL, RELEASES_URL
 from app.promo import FIXED_PROMO_BADGE, PROMO_EXIT_IMAGE, PromoInfo
 from app.storage import is_safe_https_url
 from app.switcher import SwitchIssue
-from app.ui.icons import make_icon
+from app.ui.icons import character_pixmap, make_app_icon, make_icon
 from app.ui.theme import ThemeTokens, asset_path, plain_label
+from app.ui.widgets import SoftDialog
 from ssak_update import format_update_notice
 from app.updater import is_allowed_release_url
 
@@ -35,6 +35,20 @@ def open_safe_external_url(url: str) -> bool:
     if not is_safe_https_url(url):
         return False
     return QDesktopServices.openUrl(QUrl(url))
+
+
+def _rounded(pm: QPixmap, radius: float) -> QPixmap:
+    out = QPixmap(pm.size())
+    out.setDevicePixelRatio(pm.devicePixelRatio())
+    out.fill(Qt.GlobalColor.transparent)
+    p = QPainter(out)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    path = QPainterPath()
+    path.addRoundedRect(QRectF(0, 0, pm.width() / pm.devicePixelRatio(), pm.height() / pm.devicePixelRatio()), radius, radius)
+    p.setClipPath(path)
+    p.drawPixmap(0, 0, pm)
+    p.end()
+    return out
 
 
 class _ClickableLabel(QLabel):
@@ -49,10 +63,19 @@ class _ClickableLabel(QLabel):
         super().mousePressEvent(event)
 
 
-class ConfirmDialog(QDialog):
-    """1) 확인창: 되돌리기 어려운 동작에 구체적 동사 라벨 버튼을 제공한다.
+def _button(label: str, variant: str = "", size: str = "mid") -> QPushButton:
+    btn = QPushButton(label)
+    if variant:
+        btn.setProperty("variant", variant)
+    btn.setProperty("scale", size)
+    btn.setAutoDefault(False)
+    return btn
 
-    파괴적(destructive=True) 동작에서는 Enter 오작동 방지를 위해 '취소'를 기본 버튼으로 둔다.
+
+class ConfirmDialog(SoftDialog):
+    """확인창. 되돌리기 어려운 동작은 '취소'가 기본 단추이고 처음 초점도 받는다.
+
+    cancel_label 을 비우면 단추 하나짜리 안내창이 된다.
     """
 
     def __init__(
@@ -66,70 +89,44 @@ class ConfirmDialog(QDialog):
         parent: QWidget | None = None,
         alternative_label: str | None = None,
     ) -> None:
-        super().__init__(parent)
+        super().__init__(title, theme, parent)
         self.alternative_chosen = False
-        self.setWindowTitle(title)
-        self.setModal(True)
-        self.setMinimumWidth(400)
-        self.setMaximumWidth(480)
-
-        root = QVBoxLayout(self)
-        root.setContentsMargins(22, 20, 22, 18)
-        root.setSpacing(14)
-
-        head = QHBoxLayout()
-        head.setSpacing(10)
-        if theme is not None:
-            icon_lbl = QLabel()
-            ico_color = theme.danger if destructive else theme.accent
-            icon_lbl.setPixmap(make_icon("warning", ico_color, 24).pixmap(24, 24))
-            head.addWidget(icon_lbl)
-        title_lbl = plain_label(title, role="title", word_wrap=True)
-        head.addWidget(title_lbl, 1)
-        root.addLayout(head)
-
-        body = plain_label(message, role="muted", word_wrap=True)
-        body.setStyleSheet("font-size: 13px;")
-        root.addWidget(body)
+        self.set_card_width(400, 480)
+        self.add_heading(title)
+        self.root.addWidget(plain_label(message, word_wrap=True))
+        self.root.addSpacing(4)
 
         btns = QHBoxLayout()
         btns.setSpacing(8)
         btns.addStretch(1)
-
-        self.cancel_btn = QPushButton(cancel_label)
+        self.cancel_btn = _button(cancel_label)
         self.cancel_btn.clicked.connect(self.reject)
+        self.cancel_btn.setVisible(bool(cancel_label))
+        self.confirm_btn = _button(confirm_label, "danger" if destructive else "primary")
+        self.confirm_btn.clicked.connect(self.accept)
         btns.addWidget(self.cancel_btn)
+        btns.addWidget(self.confirm_btn)
+        self.root.addLayout(btns)
 
+        # 범위가 더 넓은 동작은 주 단추와 떨어진 아래 줄에 둔다
         self.alternative_btn: QPushButton | None = None
         if alternative_label:
-            self.alternative_btn = QPushButton(alternative_label)
-            self.alternative_btn.setProperty("variant", "danger" if destructive else "")
+            self.alternative_btn = _button(alternative_label, "bare", "")
             self.alternative_btn.clicked.connect(self._choose_alternative)
-            btns.addWidget(self.alternative_btn)
+            self.root.addWidget(self.alternative_btn, 0, Qt.AlignmentFlag.AlignRight)
 
-        self.confirm_btn = QPushButton(confirm_label)
-        self.confirm_btn.setProperty("variant", "danger" if destructive else "primary")
-        self.confirm_btn.clicked.connect(self.accept)
-        btns.addWidget(self.confirm_btn)
-
-        if destructive:
-            self.cancel_btn.setDefault(True)
-            self.cancel_btn.setAutoDefault(True)
-            self.confirm_btn.setDefault(False)
-            self.confirm_btn.setAutoDefault(False)
-        else:
-            self.confirm_btn.setDefault(True)
-            self.confirm_btn.setAutoDefault(True)
-
-        root.addLayout(btns)
+        first = self.cancel_btn if destructive else self.confirm_btn
+        first.setAutoDefault(True)
+        first.setDefault(True)
+        first.setFocus()
 
     def _choose_alternative(self) -> None:
         self.alternative_chosen = True
         self.accept()
 
 
-class ErrorReportDialog(QDialog):
-    """2) 실패·오류창: 무엇이 실패했는지 + 원인 + 다음 행동 + 재시도 + 접히는 기술 상세."""
+class ErrorReportDialog(SoftDialog):
+    """무엇이 안 됐는지 · 원인 · 다음에 할 일 · 다시 시도 · 접히는 기술 정보."""
 
     retry_requested = Signal()
 
@@ -142,160 +139,115 @@ class ErrorReportDialog(QDialog):
         can_retry: bool = True,
         parent: QWidget | None = None,
     ) -> None:
-        super().__init__(parent)
-        self.setWindowTitle(title)
-        self.setModal(True)
-        self.setMinimumWidth(480)
-        self.setMaximumWidth(620)
-
-        root = QVBoxLayout(self)
-        root.setContentsMargins(22, 20, 22, 18)
-        root.setSpacing(14)
-
-        header = QHBoxLayout()
-        header.setSpacing(10)
-        ico = QLabel()
-        ico.setPixmap(make_icon("warning", theme.danger, 26).pixmap(26, 26))
-        header.addWidget(ico)
-        t_lbl = plain_label(title, role="title", word_wrap=True)
-        header.addWidget(t_lbl, 1)
-        root.addLayout(header)
-
-        sub = plain_label(summary, role="muted", word_wrap=True)
-        sub.setStyleSheet("font-size: 13px;")
-        root.addWidget(sub)
+        super().__init__(title, theme, parent)
+        self.set_card_width(460, 560)
+        self.add_heading(title, close=True)
+        self.root.addWidget(plain_label(summary, word_wrap=True))
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        scroll.viewport().setAutoFillBackground(False)
         container = QWidget()
-        container.setStyleSheet("background: transparent;")
         c_layout = QVBoxLayout(container)
-        c_layout.setContentsMargins(0, 0, 4, 0)
-        c_layout.setSpacing(10)
+        c_layout.setContentsMargins(0, 0, 6, 0)
+        c_layout.setSpacing(8)
 
         tech_lines: list[str] = []
         for idx, issue in enumerate(issues, start=1):
             card = QFrame()
             card.setObjectName("InsetCard")
             cl = QVBoxLayout(card)
-            cl.setContentsMargins(14, 12, 14, 12)
-            cl.setSpacing(5)
-
-            rt = plain_label(issue.reason_title, word_wrap=True)
-            rt.setStyleSheet(f"font-size: 13px; font-weight: 700; color: {theme.danger};")
-            cl.addWidget(rt)
-
-            cause_lbl = plain_label(f"원인: {issue.cause}", word_wrap=True)
-            cause_lbl.setStyleSheet("font-size: 12.5px;")
-            cl.addWidget(cause_lbl)
-
-            hint_lbl = plain_label(f"해결 방법: {issue.action_hint}", word_wrap=True)
-            hint_lbl.setStyleSheet(f"font-size: 12.5px; color: {theme.muted};")
-            cl.addWidget(hint_lbl)
-
+            cl.setContentsMargins(16, 14, 16, 14)
+            cl.setSpacing(6)
+            cl.addWidget(plain_label(issue.reason_title, role="danger", word_wrap=True))
+            cl.addWidget(plain_label(issue.cause, role="muted", word_wrap=True))
+            cl.addWidget(plain_label(issue.action_hint, word_wrap=True))
             c_layout.addWidget(card)
             if issue.technical_detail:
                 tech_lines.append(f"[{idx}] {issue.app_label}: {issue.technical_detail}")
 
         scroll.setWidget(container)
-        # m2: 빈 여백 없이 내용 높이에 맞춰 min(내용, 240)으로 고정
-        container.setFixedWidth(440)
+        # 빈 여백 없이 내용 높이에 맞추되 길면 목록만 굴린다
+        container.setFixedWidth(404)
         container.adjustSize()
-        content_h = container.sizeHint().height()
-        scroll.setFixedHeight(min(max(content_h + 6, 84), 240))
+        self._issue_scroll = scroll
+        scroll.setFixedHeight(min(max(container.sizeHint().height() + 2, 84), 260))
         container.setMinimumWidth(0)
         container.setMaximumWidth(16777215)
-        root.addWidget(scroll)
+        self.root.addWidget(scroll)
 
-        # 접히는 기술 상세
         self._detail_box = QPlainTextEdit()
         self._detail_box.setReadOnly(True)
-        self._detail_box.setMaximumHeight(96)
+        self._detail_box.setFixedHeight(96)
         self._detail_box.setPlainText("\n".join(tech_lines) or "추가 기술 정보가 없습니다.")
         self._detail_box.setVisible(False)
-
-        toggle_btn = QPushButton("기술 상세 보기")
-        toggle_btn.setProperty("variant", "ghost")
-        toggle_btn.setStyleSheet(f"color: {theme.muted}; font-size: 12px; text-align: left;")
-
-        def _toggle_details() -> None:
-            vis = not self._detail_box.isVisible()
-            self._detail_box.setVisible(vis)
-            toggle_btn.setText("기술 상세 접기" if vis else "기술 상세 보기")
-            self.adjustSize()
-
-        toggle_btn.clicked.connect(_toggle_details)
-        root.addWidget(toggle_btn, 0, Qt.AlignmentFlag.AlignLeft)
-        root.addWidget(self._detail_box)
+        self.root.addWidget(self._detail_box)
 
         footer = QHBoxLayout()
+        footer.setSpacing(8)
+        self._toggle_btn = _button("기술 정보 보기", "bare", "")
+        self._toggle_btn.clicked.connect(self._toggle_details)
+        footer.addWidget(self._toggle_btn)
         footer.addStretch(1)
-        if can_retry:
-            retry_btn = QPushButton("다시 시도하기")
-            retry_btn.setProperty("variant", "primary")
-            retry_btn.clicked.connect(self._on_retry)
-            footer.addWidget(retry_btn)
-
-        close_btn = QPushButton("닫기")
+        close_btn = _button("닫기", "" if can_retry else "primary")
         close_btn.clicked.connect(self.accept)
         footer.addWidget(close_btn)
-        root.addLayout(footer)
+        if can_retry:
+            retry_btn = _button("다시 시도", "primary")
+            retry_btn.clicked.connect(self._on_retry)
+            footer.addWidget(retry_btn)
+        self.root.addLayout(footer)
+        close_btn.setFocus()
+
+    def _toggle_details(self) -> None:
+        vis = self._detail_box.isHidden()
+        self._detail_box.setVisible(vis)
+        self._toggle_btn.setText("기술 정보 접기" if vis else "기술 정보 보기")
+        self.adjustSize()
 
     def _on_retry(self) -> None:
         self.retry_requested.emit()
         self.accept()
 
 
-class SwitchProgressDialog(QDialog):
-    """3) 로딩·진행창: 꺼진 앱 자동 실행 대기 시 진행률(%)·단계·취소 버튼(Esc 연동) 제공."""
+class SwitchProgressDialog(SoftDialog):
+    """작업공간을 바꾸는 동안의 단계·진행률·중단 단추 (Esc 로도 중단)."""
 
     cancel_requested = Signal()
 
     def __init__(self, slot_label: str, theme: ThemeTokens, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
+        super().__init__(f"'{slot_label}' 전환 중", theme, parent)
         self._allow_close = False
-        self.setWindowTitle(f"'{slot_label}' 전환 중")
         self.setModal(False)
         self.setWindowFlags(
-            Qt.WindowType.Dialog
-            | Qt.WindowType.WindowStaysOnTopHint
-            | Qt.WindowType.CustomizeWindowHint
-            | Qt.WindowType.WindowTitleHint
+            Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint
         )
-        self.setFixedWidth(400)
+        self.set_card_width(400, 400)
+        self.add_heading(f"'{slot_label}' 전환 중", role="section")
 
-        root = QVBoxLayout(self)
-        root.setContentsMargins(22, 18, 22, 18)
-        root.setSpacing(12)
-
-        top = QHBoxLayout()
-        ico = QLabel()
-        ico.setPixmap(make_icon("bolt", theme.accent, 22).pixmap(22, 22))
-        top.addWidget(ico)
-        title = plain_label(f"'{slot_label}' 작업공간으로 전환하는 중…", role="section")
-        top.addWidget(title, 1)
-        root.addLayout(top)
-
-        self._step_label = plain_label("저장된 앱 창 상태를 확인하고 있습니다…", role="muted", word_wrap=True)
-        root.addWidget(self._step_label)
+        line = QHBoxLayout()
+        self._step_label = plain_label("저장된 앱 창을 확인하고 있습니다.", role="muted", word_wrap=True)
+        line.addWidget(self._step_label, 1)
+        self._percent = plain_label("8%", role="name")
+        line.addWidget(self._percent, 0, Qt.AlignmentFlag.AlignBottom)
+        self.root.addLayout(line)
 
         self._bar = QProgressBar()
         self._bar.setRange(0, 100)
         self._bar.setValue(8)
-        self._bar.setFormat("%p%")
-        root.addWidget(self._bar)
+        self._bar.setTextVisible(False)
+        self._bar.setAccessibleName("전환 진행률")
+        self.root.addWidget(self._bar)
 
-        row = QHBoxLayout()
-        row.addStretch(1)
-        self._cancel_btn = QPushButton("전환 중단 (Esc)")
+        self._cancel_btn = _button("전환 중단")
+        self._cancel_btn.setToolTip("Esc")
         self._cancel_btn.clicked.connect(self._on_cancel)
-        row.addWidget(self._cancel_btn)
-        root.addLayout(row)
+        self.root.addWidget(self._cancel_btn, 0, Qt.AlignmentFlag.AlignRight)
 
     def update_progress(self, percent: int, step_text: str) -> None:
-        self._bar.setValue(max(0, min(100, percent)))
+        value = max(0, min(100, percent))
+        self._bar.setValue(value)
+        self._percent.setText(f"{value}%")
         self._step_label.setText(step_text)
 
     def finish_and_close(self) -> None:
@@ -313,79 +265,28 @@ class SwitchProgressDialog(QDialog):
         if not self._cancel_btn.isEnabled():
             return
         self._cancel_btn.setEnabled(False)
-        self._step_label.setText("전환을 안전하게 중단하는 중…")
+        self._step_label.setText("안전하게 중단하는 중입니다.")
         self.cancel_requested.emit()
 
 
-class EmptyStateCard(QFrame):
-    """4) 빈 상태(온보딩): 한 줄 설명 + 바로 시작 CTA 버튼."""
-
-    action_clicked = Signal()
-
-    def __init__(
-        self,
-        title: str,
-        description: str,
-        action_label: str,
-        theme: ThemeTokens,
-        icon_name: str = "capture",
-        parent: QWidget | None = None,
-    ) -> None:
-        super().__init__(parent)
-        self.setObjectName("InsetCard")
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(24, 24, 24, 24)
-        layout.setSpacing(10)
-        layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
-
-        icon_box = QLabel()
-        icon_box.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        icon_box.setFixedSize(48, 48)
-        icon_box.setStyleSheet(
-            f"background-color: {theme.accent_soft}; border-radius: 14px; border: 1px solid {theme.border};"
-        )
-        icon_box.setPixmap(make_icon(icon_name, theme.accent, 24).pixmap(24, 24))
-        layout.addWidget(icon_box, 0, Qt.AlignmentFlag.AlignCenter)
-
-        t_lbl = plain_label(title, role="section")
-        t_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        layout.addWidget(t_lbl)
-
-        d_lbl = plain_label(description, role="muted", word_wrap=True)
-        d_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        d_lbl.setMaximumWidth(420)
-        layout.addWidget(d_lbl)
-
-        cta = QPushButton(action_label)
-        cta.setProperty("variant", "primary")
-        cta.setIcon(make_icon("plus", theme.accent_ink, 16))
-        cta.clicked.connect(self.action_clicked.emit)
-        layout.addWidget(cta, 0, Qt.AlignmentFlag.AlignCenter)
-
-
 class ToastOverlay(QFrame):
-    """5) 완료 알림: 작업 흐름을 방해하지 않는 가벼운 토스트 배너 (선택적 되돌리기 버튼 지원)."""
+    """하던 일을 막지 않는 짧은 알림 (되돌리기 단추 선택)."""
 
     def __init__(self, theme: ThemeTokens, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._theme = theme
         self._undo_cb: Callable[[], None] | None = None
-        self.setObjectName("Card")
+        self._icon_name = "check"
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(12, 8, 12, 8)
-        layout.setSpacing(8)
+        layout.setContentsMargins(18, 12, 14, 12)
+        layout.setSpacing(12)
 
         self._ico = QLabel()
-        self._ico.setPixmap(make_icon("check", theme.success, 16).pixmap(16, 16))
         layout.addWidget(self._ico)
-
         self._text = plain_label("", word_wrap=True)
-        self._text.setStyleSheet("font-size: 12px; font-weight: 600;")
         layout.addWidget(self._text, 1)
-
-        self._undo_btn = QPushButton("되돌리기")
-        self._undo_btn.setProperty("variant", "ghost")
-        self._undo_btn.setStyleSheet(f"color: {theme.accent}; font-size: 12px; font-weight: 700; padding: 3px 8px;")
+        self._undo_btn = _button("되돌리기", "toast", "")
         self._undo_btn.clicked.connect(self._handle_undo)
         self._undo_btn.hide()
         layout.addWidget(self._undo_btn)
@@ -393,12 +294,14 @@ class ToastOverlay(QFrame):
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.timeout.connect(self._on_timeout)
+        self.apply_theme(theme)
         self.hide()
 
     def apply_theme(self, theme: ThemeTokens) -> None:
         self._theme = theme
-        self._ico.setPixmap(make_icon("check", theme.success, 16).pixmap(16, 16))
-        self._undo_btn.setStyleSheet(f"color: {theme.accent}; font-size: 12px; font-weight: 700; padding: 3px 8px;")
+        self._ico.setPixmap(make_icon(self._icon_name, theme.toast_ink, 20).pixmap(20, 20))
+        self._text.setStyleSheet(f"color: {theme.toast_ink}; font-size: 15px; font-weight: 640;")
+        self.update()
 
     def show_message(
         self,
@@ -407,20 +310,38 @@ class ToastOverlay(QFrame):
         duration_ms: int = 3200,
         undo_callback: Callable[[], None] | None = None,
     ) -> None:
-        ico_name = "warning" if is_warning else "check"
-        ico_color = self._theme.warning if is_warning else self._theme.success
-        self._ico.setPixmap(make_icon(ico_name, ico_color, 16).pixmap(16, 16))
+        self._icon_name = "warning" if is_warning else "check"
+        self.apply_theme(self._theme)
         self._text.setText(message)
+        self.setAccessibleName(message)
         self._undo_cb = undo_callback
         self._undo_btn.setVisible(undo_callback is not None)
         self.show()
-        self._timer.start(max(duration_ms, 5000) if undo_callback is not None else duration_ms)
+        # 긴 글은 읽을 시간을 더 준다
+        read_ms = max(duration_ms, min(9000, 1400 + len(message) * 70))
+        self._timer.start(max(read_ms, 5000) if undo_callback is not None else read_ms)
+
+    def fit_width(self, width: int) -> None:
+        """한 줄에 들어가면 글 길이만큼, 아니면 width 안에서 줄을 바꾼다."""
+        fixed = 18 + 20 + 12 + 14 + (self._undo_btn.sizeHint().width() + 12 if not self._undo_btn.isHidden() else 0)
+        text_w = self._text.fontMetrics().horizontalAdvance(self._text.text()) + 6
+        self.setFixedWidth(min(width, fixed + text_w))
+        text_h = self._text.heightForWidth(self.width() - fixed)
+        self.setFixedHeight(max(48, text_h + 26))
+
+    def paintEvent(self, _event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(self._theme.toast))
+        p.drawRoundedRect(QRectF(self.rect()), 18.0, 18.0)
 
     def _handle_undo(self) -> None:
         cb = self._undo_cb
         self._undo_cb = None
         self._undo_btn.hide()
         self._timer.stop()
+        self.hide()
         if cb is not None:
             cb()
 
@@ -430,8 +351,8 @@ class ToastOverlay(QFrame):
         self.hide()
 
 
-class ExitPromoDialog(QDialog):
-    """완전 종료 시 1회 노출되는 가벼운 OFFCUT 이미지 팝업."""
+class ExitPromoDialog(SoftDialog):
+    """앱을 완전히 끝낼 때 한 번만 뜨는 추천 도구 안내."""
 
     def __init__(
         self,
@@ -440,46 +361,42 @@ class ExitPromoDialog(QDialog):
         on_snooze_today: Callable[[], None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
-        super().__init__(parent)
+        super().__init__("싹싹김치 창분할 종료 안내", theme, parent)
         self._promo = promo
         self._on_snooze_today = on_snooze_today
-        self.setWindowTitle("싹싹김치 창분할 종료 안내")
-        self.setModal(True)
-        self.setMaximumWidth(500)
+        self.root.setSpacing(14)
 
-        root = QVBoxLayout(self)
-        root.setContentsMargins(12, 10, 12, 12)
-        root.setSpacing(10)
-
-        badge_row = QHBoxLayout()
-        badge = plain_label(FIXED_PROMO_BADGE, role="badge")
-        badge_row.addWidget(badge)
-        badge_row.addStretch(1)
-        free_tag = plain_label("100% 무료 로컬 유틸리티", role="muted")
-        badge_row.addWidget(free_tag)
-        root.addLayout(badge_row)
+        head = QHBoxLayout()
+        head.setSpacing(10)
+        icon = QLabel()
+        icon.setPixmap(make_app_icon().pixmap(26, 26))
+        head.addWidget(icon)
+        head.addWidget(plain_label(APP_NAME, role="section"))
+        head.addStretch(1)
+        head.addWidget(plain_label(FIXED_PROMO_BADGE, role="ad"), 0, Qt.AlignmentFlag.AlignVCenter)
+        head.addWidget(self.close_button())
+        self.root.addLayout(head)
 
         image = self._load_promo_image()
         if image.isNull():
-            self._build_text_card(root, promo, theme)
+            self._build_text_card(self.root, promo)
         else:
-            self._build_image_card(root, image)
-
-        open_btn = QPushButton(promo.button or "OFFCUT 살펴보기")
-        open_btn.setProperty("variant", "primary")
-        open_btn.clicked.connect(self._open_promo)
-        root.addWidget(open_btn, 0, Qt.AlignmentFlag.AlignLeft)
+            self._build_image_card(self.root, image)
 
         bottom = QHBoxLayout()
+        bottom.setSpacing(8)
         self._snooze_chk = QCheckBox("오늘 하루 보지 않기")
         bottom.addWidget(self._snooze_chk)
         bottom.addStretch(1)
-
-        exit_btn = QPushButton("종료하기")
+        open_btn = _button(promo.button or "OFFCUT 살펴보기", "line")
+        open_btn.clicked.connect(self._open_promo)
+        bottom.addWidget(open_btn)
+        exit_btn = _button("종료하기", "primary")
         exit_btn.setDefault(True)
         exit_btn.clicked.connect(self._finish)
         bottom.addWidget(exit_btn)
-        root.addLayout(bottom)
+        self.root.addLayout(bottom)
+        exit_btn.setFocus()
 
     def _load_promo_image(self) -> QPixmap:
         return QPixmap(asset_path(PROMO_EXIT_IMAGE))
@@ -487,8 +404,8 @@ class ExitPromoDialog(QDialog):
     def _build_image_card(self, root: QVBoxLayout, image: QPixmap) -> None:
         screen = self.screen() or QGuiApplication.primaryScreen()
         available = screen.availableGeometry().size() if screen is not None else QSize(1280, 720)
-        max_width = min(430, max(220, available.width() - 64))
-        max_height = min(322, max(150, available.height() - 190))
+        max_width = min(448, max(220, available.width() - 64))
+        max_height = min(336, max(150, available.height() - 260))
         logical_size = image.size().scaled(QSize(max_width, max_height), Qt.KeepAspectRatio)
 
         dpr = screen.devicePixelRatio() if screen is not None else 1.0
@@ -499,7 +416,7 @@ class ExitPromoDialog(QDialog):
 
         label = _ClickableLabel()
         label.setObjectName("AdImage")
-        label.setPixmap(shown)
+        label.setPixmap(_rounded(shown, 15.0))
         label.setFixedSize(logical_size)
         alt = "광고: OFFCUT 사이트 열기"
         label.setAccessibleName(alt)
@@ -509,20 +426,15 @@ class ExitPromoDialog(QDialog):
         label.clicked.connect(self._open_promo)
         root.addWidget(label, 0, Qt.AlignmentFlag.AlignHCenter)
 
-    def _build_text_card(self, root: QVBoxLayout, promo: PromoInfo, theme: ThemeTokens) -> None:
+    def _build_text_card(self, root: QVBoxLayout, promo: PromoInfo) -> None:
         card = QFrame()
         card.setObjectName("InsetCard")
         cl = QVBoxLayout(card)
-        cl.setContentsMargins(16, 16, 16, 16)
+        cl.setContentsMargins(18, 18, 18, 18)
         cl.setSpacing(8)
-
-        title = plain_label(promo.title)
-        title.setStyleSheet(f"font-size: 17px; font-weight: 800; color: {theme.ink};")
-        cl.addWidget(title)
-
-        desc = plain_label(promo.desc, word_wrap=True)
-        desc.setStyleSheet(f"font-size: 13px; color: {theme.ink_secondary}; line-height: 1.5;")
-        cl.addWidget(desc)
+        cl.addWidget(plain_label(promo.title, role="section", word_wrap=True))
+        cl.addWidget(plain_label(promo.desc, word_wrap=True))
+        card.setMinimumWidth(400)
         root.addWidget(card)
 
     def _open_promo(self) -> None:
@@ -535,8 +447,37 @@ class ExitPromoDialog(QDialog):
         self.accept()
 
 
-class UpdateDialog(QDialog):
-    """공식 GitHub Releases 페이지로만 안내하는 수동 업데이트 창."""
+class _Hero(QWidget):
+    """대화상자 위쪽의 보라색 면과 캐릭터."""
+
+    def __init__(self, theme: ThemeTokens, small: str, title: str) -> None:
+        super().__init__()
+        self._theme = theme
+        self.setFixedHeight(124)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(24, 22, 150, 20)
+        lay.setSpacing(6)
+        for text, role in ((small, "name"), (title, "title")):
+            lbl = plain_label(text, role=role, word_wrap=role == "title")
+            lbl.setStyleSheet(f"color: {theme.header_ink};")
+            lay.addWidget(lbl)
+        lay.addStretch(1)
+
+    def paintEvent(self, _event) -> None:
+        p = QPainter(self)
+        p.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform, True)
+        w, h = self.width(), self.height()
+        path = QPainterPath()
+        path.addRoundedRect(QRectF(0, 0, w, h), 24.0, 24.0)
+        p.setClipPath(path)
+        p.fillPath(path, QColor(self._theme.header))
+        p.translate(w - 108, h / 2 + 8)
+        p.rotate(-8)
+        p.drawPixmap(QRectF(-50, -51, 100, 102), character_pixmap(), QRectF(character_pixmap().rect()))
+
+
+class UpdateDialog(SoftDialog):
+    """공식 GitHub 배포 페이지로만 안내하는 업데이트 창."""
 
     def __init__(
         self,
@@ -548,7 +489,7 @@ class UpdateDialog(QDialog):
         on_skip: Callable[[str], bool] | None = None,
         prefs: object | dict | None = None,
     ) -> None:
-        super().__init__(parent)
+        super().__init__("업데이트 안내", theme, parent)
         data = self._decision_dict(decision)
         self._on_snooze = on_snooze
         self._on_skip = on_skip
@@ -557,65 +498,71 @@ class UpdateDialog(QDialog):
 
         candidate_url = str(data.get("download_url") or data.get("manual_url") or LATEST_RELEASE_URL)
         self._url = candidate_url if is_allowed_release_url(candidate_url) else LATEST_RELEASE_URL
-        self.setWindowTitle("업데이트 안내")
-        self.setModal(True)
-        self.setMinimumWidth(470)
-        self.setMaximumWidth(560)
-
-        root = QVBoxLayout(self)
-        root.setContentsMargins(22, 20, 22, 18)
-        root.setSpacing(12)
+        self.set_card_width(460, 460)
+        s = self.SHADOW
+        self.root.setContentsMargins(s, s, s, s + 20)
+        self.root.setSpacing(0)
 
         title_text = {
-            "new_version": "새 버전이 출시되었습니다",
-            "force_update": "중요 업데이트 안내",
-            "manual_update": "수동 확인이 필요한 업데이트",
+            "new_version": "새 버전이 나왔어요",
+            "force_update": "꼭 필요한 업데이트",
+            "manual_update": "직접 확인할 업데이트",
             "killswitch": "사용 중지 안내",
         }.get(kind, "업데이트 확인")
-        t_lbl = plain_label(title_text, role="title")
-        root.addWidget(t_lbl)
-
-        ver_lbl = plain_label(
-            f"현재 버전 v{current_version}" + (f"  →  최신 버전 v{latest}" if latest else ""),
-            role="badge",
+        version_text = f"지금 {current_version}" + (
+            f"  →  새 버전 {latest}" if latest and latest != current_version else ""
         )
-        root.addWidget(ver_lbl, 0, Qt.AlignmentFlag.AlignLeft)
+        self._hero = _Hero(theme, version_text, title_text)
+        self.root.addWidget(self._hero)
+        close = self.close_button()
+        close.setParent(self)
+        close.setIcon(make_icon("close", theme.header_ink, 18))
+        close.move(s + 460 - 48, s + 12)
 
+        body = QVBoxLayout()
+        body.setContentsMargins(24, 20, 24, 0)
+        body.setSpacing(12)
         notice = format_update_notice(current_version, data, prefs=prefs)
-        msg_lbl = plain_label(notice or str(data.get("message") or "업데이트 정보를 확인하지 못했습니다."), word_wrap=True)
-        msg_lbl.setStyleSheet("font-size: 13px;")
-        root.addWidget(msg_lbl)
-
-        note = plain_label(
-            "이 앱은 업데이트 파일을 자동으로 덮어쓰지 않습니다. 공식 GitHub 릴리스 페이지에서 직접 내려받아 설치해 주세요.",
-            role="muted",
-            word_wrap=True,
+        body.addWidget(
+            plain_label(notice or str(data.get("message") or "업데이트 정보를 확인하지 못했습니다."), word_wrap=True)
         )
-        root.addWidget(note)
+        body.addWidget(
+            plain_label(
+                "업데이트 파일을 자동으로 덮어쓰지 않습니다. GitHub 배포 페이지에서 직접 내려받아 설치해 주세요.",
+                role="muted",
+                word_wrap=True,
+            )
+        )
+        body.addSpacing(4)
 
-        row = QHBoxLayout()
-        row.setSpacing(8)
-        row.addStretch(1)
-        close_btn = QPushButton("닫기")
+        main_row = QHBoxLayout()
+        main_row.setSpacing(8)
+        first: QPushButton | None = None
+        if kind in ("new_version", "force_update", "manual_update", "killswitch"):
+            first = _button(" GitHub에서 받기", "primary")
+            first.setIcon(make_icon("save", theme.accent_ink, 20))
+            first.clicked.connect(self._open_releases)
+            main_row.addWidget(first)
+        close_btn = _button("닫기", "" if first else "primary")
         close_btn.clicked.connect(self.reject)
-        row.addWidget(close_btn)
+        main_row.addWidget(close_btn)
+        main_row.addStretch(1)
+        body.addLayout(main_row)
 
         if kind in ("new_version", "manual_update") and not bool(data.get("required", False)):
-            snooze_btn = QPushButton("7일 동안 안 보기")
+            later = QHBoxLayout()
+            snooze_btn = _button("7일 동안 안 보기", "bare", "")
             snooze_btn.clicked.connect(self._handle_snooze)
-            row.addWidget(snooze_btn)
+            later.addWidget(snooze_btn)
+            later.addStretch(1)
             if kind == "new_version" and latest:
-                skip_btn = QPushButton("이 버전 건너뛰기")
+                skip_btn = _button("이 버전 건너뛰기", "bare", "")
                 skip_btn.clicked.connect(lambda: self._handle_skip(latest))
-                row.addWidget(skip_btn)
-
-        if kind in ("new_version", "force_update", "manual_update", "killswitch"):
-            dl_btn = QPushButton("GitHub 릴리스 페이지 열기")
-            dl_btn.setProperty("variant", "primary")
-            dl_btn.clicked.connect(self._open_releases)
-            row.addWidget(dl_btn)
-
-        root.addLayout(row)
+                later.addWidget(skip_btn)
+            body.addLayout(later)
+        self.root.addLayout(body)
+        (first or close_btn).setFocus()
+        close.raise_()
 
     @staticmethod
     def _decision_dict(decision: dict | object) -> dict:

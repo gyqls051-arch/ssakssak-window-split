@@ -1,23 +1,12 @@
-"""Stream Deck형 플로팅 가상 패드 (3x3 그리드 / 1x9 컴팩트 스트립, 고정/팝업 2가지 모드)."""
+"""늘 떠 있는 작은 패드. 시안 7-split-pad 처럼 창 전체를 번호 칸에 쓴다 (고정/팝업 2가지 방식)."""
 
 from __future__ import annotations
 
 from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QKeyEvent, QMouseEvent, QPainter, QPen
-from PySide6.QtWidgets import (
-    QFrame,
-    QHBoxLayout,
-    QLabel,
-    QMenu,
-    QPushButton,
-    QSizePolicy,
-    QVBoxLayout,
-    QApplication,
-    QWidget,
-)
+from PySide6.QtGui import QColor, QKeyEvent, QMouseEvent, QPainter, QPen
+from PySide6.QtWidgets import QApplication, QMenu, QPushButton, QToolTip, QWidget
 
 from app.models import (
-    PAD_LAYOUT_GRID,
     PAD_LAYOUT_STRIP,
     PAD_MAX_HEIGHT,
     PAD_MAX_WIDTH,
@@ -35,17 +24,64 @@ from app.ui.pad_layout import (
 )
 from app.ui.dialogs import ToastOverlay
 from app.ui.icons import draw_vector_icon, make_app_icon, make_icon
-from app.ui.theme import ThemeTokens, plain_label, ui_font
+from app.ui.theme import (
+    PAD_ACTIVE,
+    PAD_ACTIVE_INK,
+    PAD_BG,
+    PAD_HOVER_INK,
+    PAD_INK,
+    PAD_KEY,
+    PAD_KEY_HOVER,
+    ThemeTokens,
+    ui_font,
+)
 
 
 class PadKey(QPushButton):
     """패드 위 단추. 조금이라도 시스템 끌기 거리 이상 움직이면 클릭 대신 패드를 옮긴다."""
 
+    paints_own_focus = True
+
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._press_pos: QPoint | None = None
         self._dragging = False
+        self._hovered = False
+        self._keyboard_focus = False
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setMouseTracking(True)
+
+    def enterEvent(self, event) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def focusInEvent(self, event) -> None:
+        reason = event.reason()
+        if reason != Qt.FocusReason.ActiveWindowFocusReason:
+            self._keyboard_focus = reason != Qt.FocusReason.MouseFocusReason
+        super().focusInEvent(event)
+
+    def paint_key(self, p: QPainter, fill: str) -> None:
+        """둥근 칸 하나. 키보드 초점이 있으면 흰 선을 두르고 칸을 그만큼 줄인다."""
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        radius = max(9.0, min(min(self.window().width(), self.window().height()) * 0.06, 22.0))
+        rect = QRectF(self.rect())
+        if self.hasFocus() and self._keyboard_focus:
+            p.setPen(QPen(QColor("#ffffff"), 2.0))
+            p.drawRoundedRect(rect.adjusted(1, 1, -1, -1), radius, radius)
+            rect.adjust(4, 4, -4, -4)
+            radius = max(5.0, radius - 4)
+        elif self.isDown():
+            rect.adjust(1, 1, -1, -1)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(fill))
+        p.drawRoundedRect(rect, radius, radius)
 
     def _pad(self) -> "VirtualPadWindow | None":
         win = self.window()
@@ -99,18 +135,37 @@ class PadKey(QPushButton):
         super().mouseReleaseEvent(event)
 
 
-class _KeyArea(QWidget):
-    """칸이 놓이는 자리. 크기가 바뀌면 언제나 칸을 다시 놓는다."""
+class _MoreKey(PadKey):
+    """아홉 칸이 다 안 들어갈 때 마지막 칸: 다음 작업공간."""
 
-    resized = Signal()
+    def paintEvent(self, _event) -> None:
+        p = QPainter(self)
+        self.paint_key(p, PAD_KEY_HOVER if self._hovered else PAD_KEY)
+        ink = PAD_HOVER_INK if self._hovered else PAD_INK
+        box = QRect(0, 0, 20, 20)
+        box.moveCenter(self.rect().center())
+        make_icon("more", ink, 20).paint(p, box)
 
-    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt override
-        super().resizeEvent(event)
-        self.resized.emit()
+
+class _FoldKey(PadKey):
+    """가장 작을 때는 앱 아이콘만 보인다. 누르면 펼쳐진다."""
+
+    def paintEvent(self, _event) -> None:
+        p = QPainter(self)
+        # 아이콘 둘레의 투명한 곳도 잡고 끌 수 있게 눈에 안 보이는 바탕을 깐다
+        p.fillRect(self.rect(), QColor(0, 0, 0, 1))
+        side = min(self.width(), self.height())
+        box = QRect(0, 0, side, side)
+        box.moveCenter(self.rect().center())
+        make_app_icon().paint(p, box)
+        if self.hasFocus() and self._keyboard_focus:
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            p.setPen(QPen(QColor("#ffffff"), 2.0))
+            p.drawRoundedRect(QRectF(box).adjusted(1, 1, -1, -1), side * 0.24, side * 0.24)
 
 
 class PadSlotButton(PadKey):
-    """가상 패드 개별 키 버튼 (슬롯 번호 1~9, 벡터 아이콘, 악센트, 짧은 이름, 앱 수 / 빈 슬롯 CTA)."""
+    """작업공간 한 칸: 큰 번호, 이름, 작업공간 색. 칸이 작으면 이름 대신 색 막대를 그린다."""
 
     capture_requested = Signal(int)
     edit_requested = Signal(int)
@@ -132,9 +187,7 @@ class PadSlotButton(PadKey):
         self._topology_key = topology_key
         self._compact = compact
         self._is_active = is_active
-        self._hovered = False
 
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.customContextMenuRequested.connect(self._open_context_menu)
@@ -158,13 +211,28 @@ class PadSlotButton(PadKey):
         self.update()
 
     def _sync_tooltip(self) -> None:
+        sid = self._slot.slot_id
         count = self._slot.active_rule_count(self._topology_key)
-        hk = self._slot.hotkey or "단축키 없음"
+        hk = f"\n{self._slot.hotkey}" if self._slot.hotkey else ""
         if count > 0:
-            name = self._slot.name or f"슬롯 {self._slot.slot_id}"
-            self.setToolTip(f"[{self._slot.slot_id}] {name} · 앱 {count}개 ({hk})\n우클릭으로 덮어쓰기/편집")
+            name = self._slot.name or f"작업공간 {sid}"
+            self.setToolTip(f"{sid} {name} · 앱 {count}개{hk}")
         else:
-            self.setToolTip(f"슬롯 {self._slot.slot_id} 비어 있음 · 클릭하면 현재 화면 배치를 저장합니다 ({hk})")
+            name = self._slot.name or "빈 공간"
+            self.setToolTip(f"{sid} {name} · 누르면 현재 화면을 저장합니다{hk}")
+        self.setAccessibleName(f"{sid} {name}" + (", 지금 쓰는 작업공간" if self._is_active else ""))
+
+    def label_text(self) -> str:
+        if self._slot.name:
+            return self._slot.name
+        filled = self._slot.active_rule_count(self._topology_key) > 0
+        return f"작업공간 {self._slot.slot_id}" if filled else "빈 공간"
+
+    def focusInEvent(self, event) -> None:
+        super().focusInEvent(event)
+        # 이름이 안 보이는 작은 칸은 키보드로 옮겨 가도 이름을 알려 준다
+        if self._compact and self._keyboard_focus and self.isVisible():
+            QToolTip.showText(self.mapToGlobal(QPoint(0, self.height())), self.toolTip(), self)
 
     def _on_clicked(self) -> None:
         count = self._slot.active_rule_count(self._topology_key)
@@ -177,20 +245,20 @@ class PadSlotButton(PadKey):
         menu = QMenu(self)
         count = self._slot.active_rule_count(self._topology_key)
         if count > 0:
-            act_go = menu.addAction("이 작업공간으로 전환")
+            act_go = menu.addAction("지금 전환")
             act_go.triggered.connect(lambda: self.switch_requested.emit(self._slot.slot_id))
-            act_cap = menu.addAction("현재 화면으로 덮어쓰기…")
+            act_cap = menu.addAction("현재 화면으로 다시 저장")
             act_cap.triggered.connect(lambda: self.capture_requested.emit(self._slot.slot_id))
         else:
-            act_cap = menu.addAction("현재 화면 배치 저장…")
+            act_cap = menu.addAction("현재 화면 저장")
             act_cap.triggered.connect(lambda: self.capture_requested.emit(self._slot.slot_id))
 
-        act_edit = menu.addAction("설정창에서 세부 편집…")
+        act_edit = menu.addAction("작업공간 편집")
         act_edit.triggered.connect(lambda: self.edit_requested.emit(self._slot.slot_id))
 
         if count > 0:
             menu.addSeparator()
-            act_clear = menu.addAction("슬롯 비우기…")
+            act_clear = menu.addAction("작업공간 비우기")
             act_clear.triggered.connect(lambda: self.clear_requested.emit(self._slot.slot_id))
         pad = self._pad()
         if pad is not None:
@@ -199,148 +267,52 @@ class PadSlotButton(PadKey):
 
         menu.exec(self.mapToGlobal(pos))
 
-    def enterEvent(self, event) -> None:
-        self._hovered = True
-        self.update()
-        super().enterEvent(event)
-
-    def leaveEvent(self, event) -> None:
-        self._hovered = False
-        self.update()
-        super().leaveEvent(event)
-
     def paintEvent(self, _event) -> None:
         p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-
-        t = self._theme
-        count = self._slot.active_rule_count(self._topology_key)
-        is_empty = count == 0
-        accent = QColor(self._slot.accent or t.accent)
-
-        rect = QRectF(1.5, 1.5, self.width() - 3.0, self.height() - 3.0)
-        if self.isDown():
-            rect.translate(0, 1.0)
-
-        if self.width() < 56 or self.height() < 52:
-            # 초소형 셀: 겹침·잘림을 피하려고 번호만 크게 그린다.
-            if is_empty:
-                bg = QColor(t.card_hover if self._hovered else t.surface_inset)
-                border_color = QColor(t.accent if self._hovered else t.border_strong)
-                pen = QPen(border_color, 1.4, Qt.PenStyle.DashLine)
-            else:
-                bg = QColor(t.card_hover if (self._hovered or self._is_active) else t.card)
-                pen = QPen(accent if (self._hovered or self._is_active) else QColor(t.border_strong), 1.4)
-            p.setPen(pen)
-            p.setBrush(bg)
-            p.drawRoundedRect(rect, 9.0, 9.0)
-            side = min(rect.width(), rect.height())
-            p.setFont(ui_font(max(9, int(side * 0.34)), QFont.Weight.Bold))
-            if is_empty:
-                p.setPen(QColor(t.accent if self._hovered else t.muted))
-                p.drawText(rect, Qt.AlignmentFlag.AlignCenter, "+")
-            else:
-                p.setPen(QColor(accent if self._is_active else t.ink))
-                p.drawText(rect, Qt.AlignmentFlag.AlignCenter, str(self._slot.slot_id))
-            p.end()
-            return
-
-        if is_empty:
-            bg = QColor(t.card_hover if self._hovered else t.surface_inset)
-            border_color = QColor(t.accent if self._hovered else t.border_strong)
-            pen = QPen(border_color, 1.4, Qt.PenStyle.DashLine)
+        empty = self._slot.active_rule_count(self._topology_key) == 0
+        if self._is_active:
+            fill, ink = PAD_ACTIVE, PAD_ACTIVE_INK
+        elif self._hovered:
+            fill, ink = PAD_KEY_HOVER, PAD_HOVER_INK
         else:
-            if self._is_active:
-                bg = QColor(t.card_hover)
-                pen = QPen(accent, 2.0)
-            elif self._hovered:
-                bg = QColor(t.card_hover)
-                pen = QPen(accent, 1.6)
-            else:
-                bg = QColor(t.card)
-                pen = QPen(QColor(t.border_strong), 1.2)
+            fill, ink = PAD_KEY, PAD_INK
+        self.paint_key(p, fill)
 
-        p.setPen(pen)
-        p.setBrush(bg)
-        p.drawRoundedRect(rect, 13.0, 13.0)
-
-        num_rect = QRectF(rect.x() + 7, rect.y() + 6, 19, 17)
-        p.setPen(Qt.PenStyle.NoPen)
-        if not is_empty and self._is_active:
-            p.setBrush(accent)
-            num_ink = QColor("#ffffff")
-        else:
-            p.setBrush(QColor(t.bg_elevated))
-            num_ink = QColor(t.muted)
-        p.drawRoundedRect(num_rect, 5.0, 5.0)
-        p.setFont(ui_font(9, QFont.Weight.Bold))
-        p.setPen(num_ink)
-        p.drawText(num_rect, Qt.AlignmentFlag.AlignCenter, str(self._slot.slot_id))
-
-        if not is_empty:
-            badge_text = f"{count}" if self._compact else f"앱 {count}"
-            bw = 22.0 if self._compact else 38.0
-            b_rect = QRectF(rect.right() - bw - 7, rect.y() + 6, bw, 17)
-            soft = QColor(accent.red(), accent.green(), accent.blue(), 42 if t.name == "dark" else 30)
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(soft)
-            p.drawRoundedRect(b_rect, 5.0, 5.0)
-            p.setFont(ui_font(8, QFont.Weight.Bold))
-            p.setPen(accent)
-            p.drawText(b_rect, Qt.AlignmentFlag.AlignCenter, badge_text)
-
-        ico_box_sz = 26.0 if self._compact else 34.0
-        ico_x = rect.center().x() - ico_box_sz / 2
-        ico_y = rect.y() + (23.0 if self._compact else 27.0)
-        ico_box = QRectF(ico_x, ico_y, ico_box_sz, ico_box_sz)
-        p.setPen(Qt.PenStyle.NoPen)
-        if is_empty:
-            p.setBrush(QColor(t.bg_elevated))
-            p.drawRoundedRect(ico_box, 8.0, 8.0)
-            draw_vector_icon(
-                p,
-                "plus",
-                ico_box.adjusted(6, 6, -6, -6),
-                QColor(t.accent if self._hovered else t.muted),
-                stroke_width=1.8,
-            )
-        else:
-            tint = QColor(accent.red(), accent.green(), accent.blue(), 44 if t.name == "dark" else 28)
-            p.setBrush(tint)
-            p.drawRoundedRect(ico_box, 9.0, 9.0)
-            draw_vector_icon(
-                p,
-                self._slot.icon,
-                ico_box.adjusted(7, 7, -7, -7),
-                accent,
-                stroke_width=1.9,
-            )
-
-        label_y = ico_box.bottom() + (4.0 if self._compact else 7.0)
-        label_rect = QRectF(rect.x() + 6, label_y, rect.width() - 12, 20)
-        font = ui_font(8 if self._compact else 9, QFont.Weight.Bold if not is_empty else QFont.Weight.Medium)
-        p.setFont(font)
-        fm = QFontMetrics(font)
-        raw_text = (
-            ("+ 저장" if self._compact else "+ 현재 화면 저장")
-            if is_empty
-            else (self._slot.name or f"슬롯 {self._slot.slot_id}")
+        w, h = float(self.width()), float(self.height())
+        label = not self._compact
+        num_color = QColor(ink)
+        if empty and not self._is_active and not self._hovered:
+            num_color.setAlpha(165)
+        num = int(min(66.0, w * 0.58, h * (0.49 if label else 0.64)))
+        size = min(18, int(w / 6)) if label else 0
+        # 시안처럼 번호와 이름을 한 덩이로 가운데에 둔다 (이름 줄 높이는 글자의 1.5배)
+        block = num + (2 + size * 1.5 if label else 0)
+        top = (h - block) / 2
+        p.setPen(num_color)
+        p.setFont(ui_font(num, 820, 96.0))
+        p.drawText(
+            QRectF(0, top - num * 0.25, w, num * 1.5), Qt.AlignmentFlag.AlignCenter, str(self._slot.slot_id)
         )
-        elided = fm.elidedText(raw_text, Qt.TextElideMode.ElideRight, int(label_rect.width()))
-        p.setPen(QColor(t.muted if is_empty else t.ink))
-        p.drawText(label_rect, Qt.AlignmentFlag.AlignCenter, elided)
-
-        if not self._compact and not is_empty:
-            hk_rect = QRectF(rect.x() + 6, label_rect.bottom() - 1, rect.width() - 12, 15)
-            p.setFont(ui_font(7))
-            p.setPen(QColor(t.faint))
-            p.drawText(hk_rect, Qt.AlignmentFlag.AlignCenter, self._slot.hotkey or "단축키 없음")
-
-        p.end()
+        accent = QColor(self._slot.accent or PAD_ACTIVE)
+        if label:
+            p.setFont(ui_font(size, 710, 96.0))
+            room = w - 12
+            text = p.fontMetrics().elidedText(self.label_text(), Qt.TextElideMode.ElideRight, int(room))
+            p.drawText(QRectF(6, top + num + 2, room, size * 1.5), Qt.AlignmentFlag.AlignCenter, text)
+            if not empty and min(w, h) >= 112:
+                side = min(24.0, w * 0.15)
+                on_dark = not self._is_active and not self._hovered
+                box = QRectF(w - side - 12, 12, side, side)
+                draw_vector_icon(p, self._slot.icon, box, accent if on_dark else QColor(ink), 1.8)
+        elif not empty:
+            bar = QRectF(w * 0.385, h * 0.94 - 4, w * 0.23, 4)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(ink) if self._is_active else accent)
+            p.drawRoundedRect(bar, 2, 2)
 
 
 class VirtualPadWindow(QWidget):
-    """Stream Deck 스타일 플로팅 가상 패드 메인 창."""
+    """패드 창. 모양은 설정 창 색과 상관없이 늘 어둡다."""
 
     slot_switch_requested = Signal(int)
     slot_capture_requested = Signal(int)
@@ -374,85 +346,21 @@ class VirtualPadWindow(QWidget):
         self._layout_info: PadLayoutInfo | None = None
         self._last_unfolded_size: QSize | None = None
 
-        self.setWindowTitle("싹싹김치 창분할 — 가상 패드")
-        self.setWindowIcon(make_app_icon(64))
+        self.setWindowTitle("싹싹김치 창분할 패드")
+        self.setWindowIcon(make_app_icon())
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setMouseTracking(True)
         self.setMinimumSize(PAD_MIN_WIDTH, PAD_MIN_HEIGHT)
         self.setMaximumSize(PAD_MAX_WIDTH, PAD_MAX_HEIGHT)
         self._apply_window_flags()
 
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(6, 6, 6, 6)
-
-        self._shell = QFrame()
-        self._shell.setObjectName("PadShell")
-        shell_layout = QVBoxLayout(self._shell)
-        shell_layout.setContentsMargins(14, 12, 14, 14)
-        shell_layout.setSpacing(10)
-
-        header = QHBoxLayout()
-        header.setSpacing(8)
-
-        brand_ico = QLabel()
-        brand_ico.setPixmap(make_app_icon(22).pixmap(22, 22))
-        header.addWidget(brand_ico)
-        self._brand_ico = brand_ico
-        self._shell_layout = shell_layout
-
-        self._title_lbl = plain_label("싹싹김치 창분할")
-        self._title_lbl.setStyleSheet("font-size: 13px; font-weight: 800;")
-        header.addWidget(self._title_lbl)
-
-        self._topo_pill = plain_label(topology_key, role="pill")
-        header.addWidget(self._topo_pill)
-
-        header.addStretch(1)
-
-        self._layout_btn = QPushButton()
-        self._layout_btn.setProperty("variant", "ghost")
-        self._layout_btn.setFixedSize(30, 28)
-        self._layout_btn.clicked.connect(self.toggle_layout_requested.emit)
-        header.addWidget(self._layout_btn)
-
-        self._mode_btn = QPushButton()
-        self._mode_btn.setProperty("variant", "ghost")
-        self._mode_btn.setFixedSize(30, 28)
-        self._mode_btn.clicked.connect(self.toggle_mode_requested.emit)
-        header.addWidget(self._mode_btn)
-
-        self._settings_btn = QPushButton()
-        self._settings_btn.setProperty("variant", "ghost")
-        self._settings_btn.setFixedSize(30, 28)
-        self._settings_btn.setToolTip("설정 및 작업공간 관리 열기")
-        self._settings_btn.clicked.connect(self.open_settings_requested.emit)
-        header.addWidget(self._settings_btn)
-
-        self._minimize_btn = QPushButton()
-        self._minimize_btn.setProperty("variant", "ghost")
-        self._minimize_btn.setFixedSize(30, 28)
-        self._minimize_btn.setToolTip("최소화 (트레이·단축키로 다시 열기)")
-        self._minimize_btn.clicked.connect(self.minimize_to_tray)
-        header.addWidget(self._minimize_btn)
-
-        self._hide_btn = QPushButton()
-        self._hide_btn.setProperty("variant", "ghost")
-        self._hide_btn.setFixedSize(30, 28)
-        self._hide_btn.setToolTip("트레이로 숨기기 (Esc)")
-        self._hide_btn.clicked.connect(self.hide_requested.emit)
-        header.addWidget(self._hide_btn)
-
-        shell_layout.addLayout(header)
-
-        self._key_area = _KeyArea()
-        self._key_area.resized.connect(self._place_keys)
-        shell_layout.addWidget(self._key_area, 1)
+        # 칸들이 앉는 바탕. 접히면 통째로 숨고 펼치기 단추만 남는다
+        self._key_area = QWidget(self)
 
         # 페이지 스트립 모드의 '더 보기' 단추 (미리 만들어 두고 필요할 때만 배치)
-        self._more_btn = PadKey(self._key_area)
-        self._more_btn.setText("…")
-        self._more_btn.setProperty("variant", "ghost")
+        self._more_btn = _MoreKey(self._key_area)
         self._more_btn.setToolTip("다음 작업공간")
+        self._more_btn.setAccessibleName("다음 작업공간")
         self._more_btn.clicked.connect(self._advance_page)
         self._more_btn.hide()
 
@@ -462,7 +370,6 @@ class VirtualPadWindow(QWidget):
                 slot=slot,
                 theme=theme,
                 topology_key=topology_key,
-                compact=(config.pad_layout == PAD_LAYOUT_STRIP),
                 is_active=(slot.slot_id == self._active_slot_id),
                 parent=self._key_area,
             )
@@ -472,10 +379,6 @@ class VirtualPadWindow(QWidget):
             btn.clear_requested.connect(self.slot_clear_requested.emit)
             self._buttons.append(btn)
 
-        self._footer_hint = plain_label("", role="muted")
-        self._footer_hint.setStyleSheet("font-size: 11px;")
-        shell_layout.addWidget(self._footer_hint)
-
         # 알림은 칸 자리를 빼앗지 않게 패드 바깥에 따로 띄운다
         self._toast = ToastOverlay(theme, self)
         self._toast.setWindowFlags(
@@ -483,21 +386,11 @@ class VirtualPadWindow(QWidget):
         )
         self._toast.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
 
-        outer.addWidget(self._shell)
-        self._chrome = [
-            brand_ico, self._title_lbl, self._topo_pill, self._layout_btn, self._mode_btn,
-            self._settings_btn, self._minimize_btn, self._hide_btn, self._footer_hint,
-        ]
-
-        # 접힘(64x64급) 모드에서 크롬 대신 보이는 펼치기 단추
-        self._fold_btn = PadKey()
-        self._fold_btn.setIcon(make_app_icon(40))
-        self._fold_btn.setIconSize(QSize(36, 36))
+        # 접힘(64x64급) 모드에서 칸 대신 보이는 펼치기 단추
+        self._fold_btn = _FoldKey(self)
         self._fold_btn.setToolTip("패드 펼치기")
-        self._fold_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._fold_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self._fold_btn.setAccessibleName("패드 펼치기")
         self._fold_btn.clicked.connect(self.unfold)
-        outer.addWidget(self._fold_btn)
         self._fold_btn.hide()
 
         initial_size = config.pad_size or [406, 441]
@@ -534,38 +427,7 @@ class VirtualPadWindow(QWidget):
         if active_slot_id is not None:
             self._active_slot_id = active_slot_id
 
-        self._topo_pill.setText(topology_key)
-        is_strip = config.pad_layout == PAD_LAYOUT_STRIP
-        is_pinned = config.pad_mode == PAD_MODE_PINNED
-        pop_hk = config.popup_hotkey or "트레이 아이콘"
-
-        self._layout_btn.setIcon(
-            make_icon("grid" if is_strip else "strip", theme.ink_secondary, 16)
-        )
-        self._layout_btn.setToolTip(
-            "3×3 가상 패드로 보기" if is_strip else "1×9 컴팩트 가로 바로 보기"
-        )
-
-        self._mode_btn.setIcon(
-            make_icon("pin", theme.accent if is_pinned else theme.muted, 16)
-        )
-        self._mode_btn.setToolTip(
-            "현재: 항상 위 고정 (클릭 시 팝업 자동 숨김으로 전환)"
-            if is_pinned
-            else f"현재: 팝업 모드 ({pop_hk}로 호출, 클릭·Esc 후 자동 숨김)"
-        )
-
-        self._settings_btn.setIcon(make_icon("settings", theme.ink_secondary, 16))
-        self._hide_btn.setIcon(make_icon("close", theme.muted, 15))
         self._toast.apply_theme(theme)
-
-        mode_label = (
-            "항상 위 고정 모드"
-            if is_pinned
-            else f"팝업 모드 · {pop_hk} 호출 / 클릭·Esc 자동 숨김"
-        )
-        snap_label = "자석 스냅 켜짐 (Shift+드래그)" if config.snap_enabled else "자석 스냅 꺼짐"
-        self._footer_hint.setText(f"{mode_label}  ·  {snap_label}")
 
         for slot, btn in zip(config.slots, self._buttons):
             btn.update_slot(
@@ -585,8 +447,7 @@ class VirtualPadWindow(QWidget):
     def _place_toast(self) -> None:
         if not self._toast.isVisible():
             return
-        self._toast.setFixedWidth(max(240, min(360, self.width())))
-        self._toast.adjustSize()
+        self._toast.fit_width(max(240, min(400, self.width())))
         frame = self.frameGeometry()
         x, y = frame.center().x() - self._toast.width() // 2, frame.bottom() + 6
         screen = self.screen() or QApplication.primaryScreen()
@@ -618,6 +479,9 @@ class VirtualPadWindow(QWidget):
                 self._handle_slot_switch(slot_id)
             else:
                 self.slot_capture_requested.emit(slot_id)
+            return
+        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and isinstance(self.focusWidget(), PadKey):
+            self.focusWidget().click()
             return
         super().keyPressEvent(event)
 
@@ -790,43 +654,38 @@ class VirtualPadWindow(QWidget):
         self._relayout()
         self._place_toast()
 
+    def paintEvent(self, _event) -> None:
+        if self._layout_info is not None and self._layout_info.is_fold:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        radius = max(14.0, min(min(self.width(), self.height()) * 0.08, 32.0))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(PAD_BG))
+        p.drawRoundedRect(QRectF(self.rect()), radius, radius)
+
     def _relayout(self) -> None:
-        """현재 창 크기에 맞춰 접힘/위 막대 여부를 정하고 칸을 다시 놓는다."""
+        """현재 창 크기에 맞춰 접힘 여부를 정하고 칸을 다시 놓는다."""
         if not getattr(self, "_buttons", None) or not hasattr(self, "_fold_btn"):
             return
-        previous = self._layout_info
         self._layout_info = compute_pad_layout(self.width(), self.height())
         fold = self._layout_info.is_fold
-        self._shell.setVisible(not fold)
+        self._key_area.setGeometry(self.rect())
+        self._fold_btn.setGeometry(self.rect())
+        self._key_area.setVisible(not fold)
         self._fold_btn.setVisible(fold)
+        self.update()
         if fold:
-            if previous is not None and not previous.is_fold:
-                self._last_unfolded_size = QSize(self.width(), self.height())
             return
         if self.width() >= 200 and self.height() >= 200:
             self._last_unfolded_size = QSize(self.width(), self.height())
-
-        # 위 막대와 아래 글은 칸이 넉넉할 때만 보인다. 좁으면 창 전체를 칸에 쓰고,
-        # 같은 기능은 오른쪽 클릭 메뉴와 트레이에서 쓴다.
-        roomy = self.width() >= 300 and self.height() >= 300
-        for w in self._chrome:
-            w.setVisible(roomy)
-        self.layout().setContentsMargins(*((6,) * 4 if roomy else (0,) * 4))
-        self._shell_layout.setContentsMargins(*((8, 12, 8, 8) if roomy else (0,) * 4))
-        self._shell_layout.setSpacing(6 if roomy else 0)
-        self.layout().activate()
-        self._shell_layout.activate()
         self._place_keys()
 
     def _place_keys(self) -> None:
-        """칸 자리의 실제 크기로 배치를 새로 계산한다. 보이지 않는 칸은 반드시 숨긴다."""
-        if self._layout_info is None or self._layout_info.is_fold or not getattr(self, "_buttons", None):
+        """칸을 배치한다. 보이지 않는 칸은 반드시 숨긴다."""
+        info = self._layout_info
+        if info is None or info.is_fold or not getattr(self, "_buttons", None):
             return
-        area = self._key_area.size()
-        info = compute_pad_layout(area.width(), area.height())
-        if info.is_fold:  # 창은 접힘 크기가 아닌데 자리가 아직 정해지지 않은 순간
-            return
-        self._layout_info = info
         paged = info.mode == PAD_MODE_PAGED
         if not paged:
             self._page_offset = 0
@@ -863,16 +722,23 @@ class VirtualPadWindow(QWidget):
         menu.exec(event.globalPos())
 
     def add_pad_actions(self, menu: QMenu) -> None:
-        """위 막대가 숨는 작은 크기에서도 모든 기능에 닿게 하는 패드 메뉴."""
+        """패드에는 단추 줄이 없으므로 패드 기능은 모두 이 메뉴에 둔다."""
         if self._layout_info is not None and self._layout_info.is_fold:
             menu.addAction("패드 펼치기").triggered.connect(self.unfold)
-        menu.addAction(self._layout_btn.toolTip()).triggered.connect(self.toggle_layout_requested.emit)
-        menu.addAction(
-            "쓰고 나면 숨기기로 바꾸기" if self._config.pad_mode == PAD_MODE_PINNED else "항상 위에 고정하기"
-        ).triggered.connect(self.toggle_mode_requested.emit)
-        menu.addAction("설정 열기").triggered.connect(self.open_settings_requested.emit)
-        menu.addAction("최소화").triggered.connect(self.minimize_to_tray)
-        menu.addAction("트레이로 숨기기").triggered.connect(self.hide_requested.emit)
+        menu.setToolTipsVisible(True)
+        strip = self._config.pad_layout == PAD_LAYOUT_STRIP
+        menu.addAction("3×3 칸으로 보기" if strip else "한 줄로 보기").triggered.connect(
+            lambda: self.toggle_layout_requested.emit()
+        )
+        pinned = menu.addAction("항상 위에 고정")
+        pinned.setCheckable(True)
+        pinned.setChecked(self._config.pad_mode == PAD_MODE_PINNED)
+        pinned.setToolTip("끄면 전환하거나 다른 창을 누를 때 패드가 숨습니다")
+        pinned.triggered.connect(lambda: self.toggle_mode_requested.emit())
+        menu.addSeparator()
+        menu.addAction("설정").triggered.connect(lambda: self.open_settings_requested.emit())
+        menu.addAction("최소화").triggered.connect(lambda: self.minimize_to_tray())
+        menu.addAction("트레이로 숨기기").triggered.connect(lambda: self.hide_requested.emit())
 
     def unfold(self) -> None:
         """접힘 상태에서 직전(또는 기본) 크기로 펼친다."""
@@ -900,7 +766,7 @@ class VirtualPadWindow(QWidget):
 
     def minimize_to_tray(self) -> None:
         """도구 창은 작업 표시줄 단추가 없으므로 최소화 상태로 둔다.
-        트레이 메뉴·팝업 단축키·설정의 '가상 패드 띄우기'로 복원한다."""
+        트레이 메뉴·단축키·설정 창의 '패드 열기'로 복원한다."""
         self.showMinimized()
 
     def _enable_tracking_recursive(self) -> None:

@@ -23,8 +23,8 @@ class TrayController(QObject):
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
-        self._tray = QSystemTrayIcon(make_app_icon(64), self)
-        self._tray.setToolTip(f"{APP_NAME} — 작업공간 즉시 전환")
+        self._tray = QSystemTrayIcon(make_app_icon(), self)
+        self._tray.setToolTip(APP_NAME)
         self._menu = QMenu()
         self._tray.setContextMenu(self._menu)
         self._tray.activated.connect(self._on_activated)
@@ -38,43 +38,39 @@ class TrayController(QObject):
 
     def show_balloon(self, title: str, message: str, is_warning: bool = False) -> None:
         if QSystemTrayIcon.isSystemTrayAvailable() and self._tray.isVisible():
-            icon = (
-                QSystemTrayIcon.MessageIcon.Warning
-                if is_warning
-                else QSystemTrayIcon.MessageIcon.Information
-            )
-            self._tray.showMessage(title, message, icon, 3500)
+            # 알림에도 Windows 기본 그림 대신 앱 아이콘을 쓴다
+            self._tray.showMessage(title, message, make_app_icon(), 3500)
 
     def rebuild_menu(self, config: AppConfig, topology_key: str) -> None:
         self._menu.clear()
 
-        act_pad = QAction("가상 패드 열기 / 숨기기", self._menu)
+        act_pad = QAction("패드 열기 / 숨기기", self._menu)
         act_pad.triggered.connect(self.toggle_pad_requested.emit)
         self._menu.addAction(act_pad)
 
-        act_reset_pos = QAction("가상 패드 위치 초기화", self._menu)
+        act_reset_pos = QAction("패드 위치 초기화", self._menu)
         act_reset_pos.triggered.connect(self.reset_pad_position_requested.emit)
         self._menu.addAction(act_reset_pos)
 
-        act_settings = QAction("설정 및 작업공간 관리…", self._menu)
+        act_settings = QAction("작업공간과 설정", self._menu)
         act_settings.triggered.connect(self.open_settings_requested.emit)
         self._menu.addAction(act_settings)
 
         self._menu.addSeparator()
 
-        quick_menu = QMenu("빠른 작업공간 전환 (1~9)", self._menu)
+        quick_menu = QMenu("작업공간 전환", self._menu)
         for slot in config.slots:
             count = slot.active_rule_count(topology_key)
-            name = slot.name or f"빈 슬롯 {slot.slot_id}"
-            suffix = f" (앱 {count}개)" if count > 0 else " (비어 있음)"
-            act = QAction(f"{slot.slot_id}. {name}{suffix}", quick_menu)
+            name = slot.name or (f"작업공간 {slot.slot_id}" if count > 0 else "빈 공간")
+            suffix = f" (앱 {count}개)" if count > 0 else ""
+            act = QAction(f"{slot.slot_id}  {name}{suffix}", quick_menu)
             act.setEnabled(count > 0)
             sid = slot.slot_id
             act.triggered.connect(lambda _checked=False, s=sid: self.switch_slot_requested.emit(s))
             quick_menu.addAction(act)
         self._menu.addMenu(quick_menu)
 
-        act_snap = QAction("자석 스냅 (Shift + 드래그)", self._menu)
+        act_snap = QAction("자석 스냅 (Shift를 누르고 끌기)", self._menu)
         act_snap.setCheckable(True)
         act_snap.setChecked(config.snap_enabled)
         act_snap.triggered.connect(self.toggle_snap_requested.emit)

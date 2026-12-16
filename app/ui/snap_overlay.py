@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QRect, QRectF, Qt
-from PySide6.QtGui import QColor, QFont, QGuiApplication, QPainter, QPen
+from PySide6.QtGui import QColor, QGuiApplication, QPainter, QPen
 from PySide6.QtWidgets import QWidget
 
 from app.models import MonitorInfo, PixelRect, SnapTemplate
 from app.monitor import rects_differ_significantly
-from app.ui.theme import ThemeTokens, ui_font
+from app.ui.theme import PAD_BG, PAD_INK, ThemeTokens, ui_font
 from app.win32_api import IS_WINDOWS, get_window_physical_rect, set_window_physical_rect
 
 
@@ -162,13 +162,14 @@ class SnapOverlayWindow(QWidget):
         h = float(self.height())
         outer_gap = 10.0
 
-        # 은은한 반투명 딤 배경
-        painter.fillRect(self.rect(), QColor(18, 14, 12, 85))
+        painter.fillRect(self.rect(), QColor(21, 18, 31, 85))
 
-        accent = QColor(self._theme.accent)
-        card_fill = QColor(36, 30, 25, 195) if self._theme.name == "dark" else QColor(255, 252, 247, 210)
-        border_idle = QColor(245, 239, 230, 95) if self._theme.name == "dark" else QColor(60, 48, 36, 110)
-        ink = QColor("#f5efe6") if self._theme.name == "dark" else QColor("#221c14")
+        t = self._theme
+        accent = QColor(t.accent)
+        card_fill = QColor(t.bg)
+        card_fill.setAlpha(210)
+        border_idle = QColor(t.border_strong)
+        border_idle.setAlpha(150)
 
         # m7: 실제 판정 영역(0..w, 0..h)과 1:1 일치하도록 전체 작업 영역에 존을 그림
         for idx, zone in enumerate(self._template.zones):
@@ -181,47 +182,49 @@ class SnapOverlayWindow(QWidget):
 
             is_active = idx == self._active_zone_idx
             if is_active:
-                fill = QColor(accent.red(), accent.green(), accent.blue(), 72)
-                pen = QPen(accent, 3.0)
+                fill = QColor(t.header)
+                fill.setAlpha(225)
+                pen = QPen(QColor(t.bg), 3.0)
             else:
                 fill = card_fill
                 pen = QPen(border_idle, 1.8, Qt.PenStyle.DashLine)
 
             painter.setPen(pen)
             painter.setBrush(fill)
-            painter.drawRoundedRect(rect, 16.0, 16.0)
+            painter.drawRoundedRect(rect, 24.0, 24.0)
 
             badge_w, badge_h = 36.0, 36.0
             bx = rect.center().x() - badge_w / 2
             by = rect.center().y() - 38.0
             badge_rect = QRectF(bx, by, badge_w, badge_h)
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(accent if is_active else QColor(accent.red(), accent.green(), accent.blue(), 170))
-            painter.drawRoundedRect(badge_rect, 10.0, 10.0)
+            ink = QColor(t.header_ink if is_active else t.ink)
+            painter.setBrush(QColor(t.header_ink) if is_active else accent)
+            painter.drawRoundedRect(badge_rect, 11.0, 11.0)
 
-            painter.setFont(ui_font(13, QFont.Weight.Bold))
-            painter.setPen(QColor("#ffffff"))
+            painter.setFont(ui_font(18, 760))
+            painter.setPen(QColor(t.header) if is_active else QColor(t.accent_ink))
             painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, str(idx + 1))
 
-            painter.setFont(ui_font(14, QFont.Weight.Bold))
-            painter.setPen(QColor("#ffffff") if is_active else ink)
+            painter.setFont(ui_font(20, 760))
+            painter.setPen(ink)
             lbl_rect = QRectF(rect.x() + 12, by + badge_h + 12, rect.width() - 24, 28)
             painter.drawText(lbl_rect, Qt.AlignmentFlag.AlignCenter, zone.label)
 
-            painter.setFont(ui_font(11))
-            painter.setPen(QColor(255, 255, 255, 215) if is_active else QColor(ink.red(), ink.green(), ink.blue(), 175))
+            painter.setFont(ui_font(15))
+            painter.setPen(ink)
             pct_text = f"{round(r.w * 100)}% × {round(r.h * 100)}%"
             pct_rect = QRectF(rect.x() + 12, by + badge_h + 40, rect.width() - 24, 22)
             painter.drawText(pct_rect, Qt.AlignmentFlag.AlignCenter, pct_text)
 
         # 안내 필은 실제 영역 위에 가볍게 겹쳐 표시 (경계선 왜곡 없음)
         pill_w = min(600.0, w - 40.0)
-        pill_rect = QRectF((w - pill_w) / 2.0, 18.0, pill_w, 34.0)
-        painter.setPen(QPen(QColor(255, 255, 255, 55), 1.0))
-        painter.setBrush(QColor(22, 18, 16, 232))
-        painter.drawRoundedRect(pill_rect, 17.0, 17.0)
-        painter.setFont(ui_font(10, QFont.Weight.DemiBold))
-        painter.setPen(QColor("#f5efe6"))
-        hint = f"자석 스냅 · {self._template.name} — 마우스를 놓으면 배치, Esc로 취소"
+        pill_rect = QRectF((w - pill_w) / 2.0, 18.0, pill_w, 44.0)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(PAD_BG))
+        painter.drawRoundedRect(pill_rect, 18.0, 18.0)
+        painter.setFont(ui_font(15, 710))
+        painter.setPen(QColor(PAD_INK))
+        hint = f"{self._template.name} · 마우스를 놓으면 붙고 Esc를 누르면 취소됩니다"
         painter.drawText(pill_rect, Qt.AlignmentFlag.AlignCenter, hint)
         painter.end()

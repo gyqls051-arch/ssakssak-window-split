@@ -2,9 +2,11 @@
 #define MyAppName "싹싹김치 창분할"
 #define MyAppEnName "SsakKimchi Window Split"
 #define MyAppVersion "1.0.0"
-#define MyAppPublisher "싹싹김치 (SsakSsak Kimchi)"
+#define MyAppPublisher "싹싹김치"
 #define MyAppURL "https://www.ssakkimchi.com"
 #define MyAppExeName "SsakKimchiWindowSplit.exe"
+; app/__init__.py 의 APP_USER_MODEL_ID 와 같은 값
+#define MyAppUserModelID "SsakKimchi.WindowSplit"
 
 [Setup]
 AppId={{8F54A3E1-9F67-4B8D-A90E-7D6C4A19E3B2}
@@ -20,6 +22,14 @@ DisableProgramGroupPage=yes
 LicenseFile=FREEWARE_LICENSE.txt
 SetupIconFile=app\assets\app_icon.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
+UninstallDisplayName={#MyAppName}
+WizardImageFile=installer_art\inno-side-*.bmp
+WizardSmallImageFile=installer_art\inno-small-*.bmp
+VersionInfoVersion={#MyAppVersion}
+VersionInfoCompany={#MyAppPublisher}
+VersionInfoDescription={#MyAppName} 설치
+VersionInfoProductName={#MyAppName}
+VersionInfoCopyright=© {#MyAppPublisher}
 PrivilegesRequired=lowest
 OutputDir=dist
 OutputBaseFilename=SsakKimchiWindowSplit-Setup
@@ -50,8 +60,8 @@ Source: "LICENSES\*"; DestDir: "{app}\LICENSES"; Flags: ignoreversion recursesub
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "SsakKimchiWindowSplit"; Flags: dontcreatekey uninsdeletevalue
 
 [Icons]
-Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
+Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; AppUserModelID: "{#MyAppUserModelID}"
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; AppUserModelID: "{#MyAppUserModelID}"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{#MyAppName} 지금 실행"; Flags: nowait postinstall skipifsilent

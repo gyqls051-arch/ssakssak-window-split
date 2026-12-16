@@ -79,7 +79,7 @@ class SwitchReport:
         return len(self.issues) > 0
 
     def summary_text(self) -> str:
-        name = self.slot_name or f"슬롯 {self.slot_id}"
+        name = self.slot_name or f"작업공간 {self.slot_id}"
         if self.cancelled:
             return f"'{name}' 전환을 취소했습니다. (적용된 창 {self.moved_count}개)"
         parts: list[str] = [f"창 {self.moved_count}개 배치"]
@@ -384,7 +384,7 @@ class WorkspaceSwitcher:
                 app_label=rule.app_label,
                 reason_title=f"{rule.app_label} 프로그램이 응답하지 않아 건너뛰었습니다",
                 cause=res.message or "프로그램이 로딩 중이거나 일시적으로 멈춰 있습니다.",
-                action_hint="프로그램 로딩이 끝난 뒤 슬롯을 한 번 더 눌러 주세요.",
+                action_hint="프로그램 로딩이 끝난 뒤 작업공간을 한 번 더 눌러 주세요.",
                 technical_detail=f"exe={rule.exe_name}, hwnd={win.hwnd}, hung=True",
             )
         if res.access_denied:
@@ -416,7 +416,7 @@ class WorkspaceSwitcher:
         rules = [r for r in slot.rules_for_topology(topo) if r.enabled]
         report = SwitchReport(
             slot_id=slot.slot_id,
-            slot_name=slot.name or f"슬롯 {slot.slot_id}",
+            slot_name=slot.name or f"작업공간 {slot.slot_id}",
             topology=topo,
         )
         if not rules:
@@ -530,7 +530,7 @@ class WorkspaceSwitcher:
                             ),
                             cause=err,
                             action_hint=(
-                                "프로그램 안에서 필요한 창을 직접 연 뒤 슬롯을 다시 눌러 주세요."
+                                "프로그램 안에서 필요한 창을 직접 연 뒤 작업공간을 다시 눌러 주세요."
                                 if already_running
                                 else "설정창에서 이 앱의 실행 파일(.exe) 경로를 다시 지정하거나 '켜진 것만 배치하기'로 변경해 주세요."
                             ),
@@ -626,7 +626,7 @@ class WorkspaceSwitcher:
                             app_label=rule.app_label,
                             reason_title=f"{rule.app_label} 창이 제한 시간 내에 열리지 않았습니다",
                             cause=f"{int(config.launch_timeout_sec)}초 동안 새 창을 기다렸지만 아직 표시되지 않았습니다.",
-                            action_hint="무거운 앱(예: Premiere Pro)은 로딩이 길 수 있습니다. 완전히 열린 뒤 슬롯을 다시 누르거나 설정에서 대기 시간을 늘려 주세요.",
+                            action_hint="무거운 앱(예: Premiere Pro)은 로딩이 길 수 있습니다. 완전히 열린 뒤 작업공간을 다시 누르거나 설정에서 대기 시간을 늘려 주세요.",
                             technical_detail=f"exe={rule.exe_name}, timeout={config.launch_timeout_sec}s",
                             toast_only=True,
                         )
@@ -680,11 +680,11 @@ class SwitchWorker(QThread):
         except Exception as exc:
             report = SwitchReport(
                 slot_id=self._slot.slot_id,
-                slot_name=self._slot.name or f"슬롯 {self._slot.slot_id}",
+                slot_name=self._slot.name or f"작업공간 {self._slot.slot_id}",
                 topology="",
                 issues=[
                     SwitchIssue(
-                        app_label=self._slot.name or f"슬롯 {self._slot.slot_id}",
+                        app_label=self._slot.name or f"작업공간 {self._slot.slot_id}",
                         reason_title="작업공간 전환 중 예상치 못한 오류가 발생했습니다",
                         cause="창 상태를 조회하거나 배치하는 도중 예기치 않은 예외가 발생했습니다.",
                         action_hint="잠시 후 다시 시도하거나 설정에서 문제가 있는 앱 항목을 확인해 주세요.",

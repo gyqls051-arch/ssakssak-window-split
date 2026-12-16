@@ -1,4 +1,4 @@
-"""메인 설정 및 작업공간 관리 창 (모니터 미리보기, 앱별 켜짐/꺼짐 실행 정책, 자석 스냅, 자동 배치, 단축키/정보)."""
+"""설정 창: 작업공간 아홉 개의 배치와 전환·자석 스냅·일반 설정."""
 
 from __future__ import annotations
 
@@ -6,39 +6,28 @@ import os
 import uuid
 from typing import Callable
 
-from PySide6.QtCore import QRect, Qt, QTimer, Signal
-from PySide6.QtGui import QGuiApplication, QIcon
+from PySide6.QtCore import QRect, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QActionGroup, QColor, QFontMetrics, QGuiApplication, QPainter
 from PySide6.QtWidgets import (
-    QCheckBox,
-    QComboBox,
     QDialog,
-    QDoubleSpinBox,
     QFileDialog,
-    QFrame,
     QGridLayout,
     QHBoxLayout,
-    QHeaderView,
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenu,
     QPushButton,
     QRadioButton,
     QScrollArea,
+    QSizePolicy,
     QStackedWidget,
-    QTableWidget,
-    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
 from app import APP_NAME, APP_VERSION, RELEASES_URL
-from app.models import (    SETTINGS_MAX_HEIGHT,
-    SETTINGS_MAX_WIDTH,
-    SETTINGS_MIN_HEIGHT,
-    SETTINGS_MIN_WIDTH,
-    SETTINGS_NAV_NARROW_WIDTH,
-    SETTINGS_NAV_TOP_WIDTH,
-
+from app.models import (
     LAUNCH_POLICY_AUTO_LAUNCH,
     LAUNCH_POLICY_INHERIT,
     LAUNCH_POLICY_RUNNING_ONLY,
@@ -48,6 +37,12 @@ from app.models import (    SETTINGS_MAX_HEIGHT,
     PAD_MODE_POPUP,
     PROMO_MODE_OFF,
     PROMO_MODE_ON_EXIT,
+    SETTINGS_MAX_HEIGHT,
+    SETTINGS_MAX_WIDTH,
+    SETTINGS_MIN_HEIGHT,
+    SETTINGS_MIN_WIDTH,
+    SETTINGS_NAV_NARROW_WIDTH,
+    SETTINGS_NAV_TOP_WIDTH,
     SLOT_ACCENTS,
     SLOT_ICON_KEYS,
     THEME_DARK,
@@ -58,31 +53,258 @@ from app.models import (    SETTINGS_MAX_HEIGHT,
     NormRect,
     SnapTemplate,
     SnapZone,
+    WindowRule,
+    WorkspaceSlot,
 )
 from app.monitor import topology_key
 from app.ui.capture_dialog import MonitorPreviewCanvas
-from app.ui.dialogs import ConfirmDialog, EmptyStateCard, ToastOverlay, open_safe_external_url
-from app.ui.icons import make_app_icon, make_icon
-from app.ui.theme import ThemeTokens, plain_label
+from app.ui.dialogs import ConfirmDialog, ToastOverlay, open_safe_external_url
+from app.ui.icons import character_pixmap, color_icon, draw_vector_icon, make_app_icon, make_icon
+from app.ui.theme import WINDOW_COLORS, WINDOW_INK, ThemeTokens, plain_label, ui_font
+from app.ui.widgets import (
+    EdgeGrips,
+    ElideLabel,
+    KeyboardFocusWindow,
+    QuietCombo,
+    SecondsSpin,
+    Switch,
+    TextPromptDialog,
+    app_mark,
+    describe_rect,
+    icon_button,
+    rule_line,
+    start_window_move,
+)
+from app.win32_api import round_window_corners
+
+PAGE_SLOT, PAGE_SWITCH, PAGE_SNAP, PAGE_GENERAL = range(4)
+PAGE_TABS = ((PAGE_SWITCH, "전환"), (PAGE_SNAP, "자석 스냅"), (PAGE_GENERAL, "일반"))
 
 
-# 400px 폭에서도 잘리지 않는 탭 이름 (전체 이름은 툴팁)
-NAV_SHORT_LABELS = ("슬롯", "실행", "스냅", "일반")
+def _clamp(low: float, value: float, high: float) -> int:
+    return round(max(low, min(high, value)))
 
 
-def _wrap_cell_widget(widget: QWidget, margin_h: int = 6, margin_v: int = 6) -> QWidget:
-    """m1: 테이블 셀 내부 위젯이 행 경계선에 붙지 않도록 6px 여백 컨테이너로 감싼다."""
-    container = QWidget()
-    container.setStyleSheet("background: transparent;")
-    layout = QHBoxLayout(container)
-    layout.setContentsMargins(margin_h, margin_v, margin_h, margin_v)
-    layout.setSpacing(0)
-    layout.addWidget(widget)
-    return container
+def preview_height(width: int, height: int) -> int:
+    """시안 6-split-window 의 미리보기 높이. 창이 낮아지면 목록보다 먼저 줄어든다."""
+    if width < SETTINGS_NAV_TOP_WIDTH:
+        if height < 770:
+            return _clamp(130, height - 470, 211)
+        return 130 if width < 530 else _clamp(131, width * 0.33, 230)
+    if height < 755:
+        return _clamp(158, height - 440, 230)
+    return _clamp(150, height * 0.32, 302)
 
 
-class SettingsWindow(QMainWindow):
-    """싹싹김치 창분할 메인 설정창."""
+def _clear_layout(layout) -> None:
+    while layout.count():
+        widget = layout.takeAt(0).widget()
+        if widget is not None:
+            widget.hide()
+            widget.deleteLater()
+
+
+class _NavButton(QPushButton):
+    """작업공간 목록의 한 칸: 번호표와 이름."""
+
+    focus_radius = 16.0
+
+    def __init__(self, slot_id: int, theme: ThemeTokens) -> None:
+        super().__init__()
+        self.slot_id = slot_id
+        self.theme = theme
+        self.name = ""
+        self.icon_key = ""
+        self.active = False
+        self.plain = False  # 위쪽 가로 줄: 번호표 바탕 없이 번호만
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(32, 32)
+
+    def paintEvent(self, _event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        t = self.theme
+        w, h = self.width(), self.height()
+        wide = w > 120
+        p.setPen(Qt.PenStyle.NoPen)
+        radius = 16.0 if h >= 44 else 12.0
+        if self.active or self.underMouse():
+            fill = QColor(t.nav_on if self.active else t.nav_badge)
+            if not self.active:
+                fill.setAlpha(130)
+            p.setBrush(fill)
+            p.drawRoundedRect(QRectF(0, 0, w, h), radius, radius)
+        side = min(32, h - 6, w - 6)
+        badge = QRectF(12 if wide else (w - side) / 2, (h - side) / 2, side, side)
+        if self.active or not self.plain:
+            p.setBrush(QColor((t.header if t.name == "light" else t.monitor) if self.active else t.nav_badge))
+            p.drawRoundedRect(badge, 10.0, 10.0)
+        p.setPen(QColor(t.nav_badge_ink))
+        p.setFont(ui_font(17, 760))
+        p.drawText(badge, Qt.AlignmentFlag.AlignCenter, str(self.slot_id))
+        if not wide:
+            return
+        ink = QColor(t.nav_on_ink if self.active else t.header_ink)
+        right = w - 12.0
+        if self.icon_key and w > 190:
+            draw_vector_icon(p, self.icon_key, QRectF(right - 18, (h - 18) / 2, 18, 18), ink, 1.7)
+            right -= 26
+        p.setPen(ink)
+        p.setFont(ui_font(17, 710 if self.icon_key else 560, 96.0))
+        box = QRectF(badge.right() + 12, 0, right - badge.right() - 12, h)
+        p.drawText(
+            box,
+            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+            p.fontMetrics().elidedText(self.name, Qt.TextElideMode.ElideRight, int(box.width())),
+        )
+
+
+class _NameEdit(QLineEdit):
+    """작업공간 이름. 고치지 않을 때 자리가 모자라면 끝을 … 로 줄여 보여 준다."""
+
+    def paintEvent(self, event) -> None:
+        metrics = self.fontMetrics()
+        room = self.contentsRect().width() - 4
+        if self.hasFocus() or metrics.horizontalAdvance(self.text()) <= room:
+            super().paintEvent(event)
+            return
+        p = QPainter(self)
+        p.setPen(self.palette().color(self.foregroundRole()))
+        p.drawText(
+            self.contentsRect().adjusted(2, 0, -2, 0),
+            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+            metrics.elidedText(self.text(), Qt.TextElideMode.ElideRight, room),
+        )
+
+
+class _NavPanel(QWidget):
+    """보라색 작업공간 목록. 아래에 자리가 남으면 캐릭터를 보여 준다."""
+
+    def __init__(self, theme: ThemeTokens) -> None:
+        super().__init__()
+        self.theme = theme
+        self.art_top = 0
+
+    def paintEvent(self, _event) -> None:
+        p = QPainter(self)
+        p.fillRect(self.rect(), QColor(self.theme.header))
+        room = self.height() - self.art_top - 28
+        if self.width() < 200 or room < 84:
+            return
+        size = min(room, self.width() * 0.5, 130.0)
+        pm = character_pixmap()
+        p.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform, True)
+        p.translate(self.width() / 2, self.art_top + 14 + room / 2)
+        p.rotate(-8)
+        p.drawPixmap(QRectF(-size / 2, -size / 2, size * pm.width() / pm.height(), size), pm, QRectF(pm.rect()))
+
+
+class _Header(QWidget):
+    """앱 이름, 패드·설정 단추, 최소화·크게·닫기. 빈 곳을 끌면 창이 움직인다."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setObjectName("Header")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setFixedHeight(52)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            start_window_move(self.window())
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.window().toggle_large()
+
+
+class _RuleRow(QWidget):
+    """앱별 배치 한 줄: 표시 · 이름 · 자리 · 실행 정책 · 더 보기."""
+
+    policy_changed = Signal(str)
+    title_requested = Signal()
+    remove_requested = Signal()
+
+    def __init__(self, rule: WindowRule, index: int, theme: ThemeTokens) -> None:
+        super().__init__()
+        self._compact: bool | None = None
+        label = rule.app_label + (f" #{rule.order_index + 1}" if rule.order_index > 0 else "")
+        color = WINDOW_COLORS[index % len(WINDOW_COLORS)]
+        self._mark_style = f"background: {color}; color: {WINDOW_INK}; font-size: 14px; font-weight: 760;"
+        self._is_folder = rule.exe_name.lower() == "explorer.exe"
+        self._mark = QLabel()
+        self._mark.setTextFormat(Qt.TextFormat.PlainText)
+        self._mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        if not self._is_folder:
+            self._mark.setText(app_mark(rule.app_label, rule.exe_name))
+        self._name = ElideLabel(label, role="name")
+        self._name.setToolTip("\n".join(x for x in (label, rule.exe_path or rule.aumid or rule.exe_name) if x))
+        self._pos = ElideLabel("", role="muted", mode=Qt.TextElideMode.ElideRight)
+        self.policy = QuietCombo(pill=True)
+        self.policy.setAccessibleName(f"{label} 실행 정책")
+        for text, value in (
+            ("기본값 따르기", LAUNCH_POLICY_INHERIT),
+            ("켜진 것만 배치", LAUNCH_POLICY_RUNNING_ONLY),
+            ("꺼진 것도 자동 실행", LAUNCH_POLICY_AUTO_LAUNCH),
+        ):
+            self.policy.addItem(text, value)
+        self.policy.currentIndexChanged.connect(lambda _i: self.policy_changed.emit(str(self.policy.currentData())))
+        self.more = icon_button("more", f"{label} 더 보기", theme.ink, 20, 32)
+        menu = QMenu(self.more)
+        menu.addAction("제목으로 창 구분하기").triggered.connect(lambda: self.title_requested.emit())
+        menu.addAction("목록에서 빼기").triggered.connect(lambda: self.remove_requested.emit())
+        self.more.setMenu(menu)
+        self._grid = QGridLayout(self)
+        self.sync(rule)
+
+    def sync(self, rule: WindowRule) -> None:
+        pos = f"모니터 {rule.monitor_index + 1} · {describe_rect(rule.rect, rule.show_state == 'maximized')}"
+        if rule.title_contains:
+            pos += f" · 제목 '{rule.title_contains}'"
+        self._pos.setText(pos)
+        self._pos.setToolTip(pos)
+        old = self.policy.blockSignals(True)
+        self.policy.setCurrentIndex(max(0, self.policy.findData(rule.launch_policy)))
+        self.policy.blockSignals(old)
+
+    def set_compact(self, compact: bool, narrow: bool) -> None:
+        g = self._grid
+        self.policy.setFixedWidth(168 if compact else (165 if narrow else 192))
+        if compact == self._compact:
+            return
+        self._compact = compact
+        size = 26 if compact else 34
+        self._mark.setFixedSize(size, size)
+        self._mark.setStyleSheet(self._mark_style + f" border-radius: {8 if compact else 11}px;")
+        if self._is_folder:
+            side = 18 if compact else 20
+            self._mark.setPixmap(make_icon("folder", WINDOW_INK, side).pixmap(side, side))
+        parts = (self._mark, self._name, self._pos, self.policy, self.more)
+        for w in parts:
+            g.removeWidget(w)
+        g.setHorizontalSpacing(6 if compact else 10)
+        self.more.setFixedWidth(28 if compact else 32)
+        g.setVerticalSpacing(0)
+        g.setColumnStretch(1, 1)
+        if compact:
+            g.setContentsMargins(0, 4, 0, 4)
+            g.setColumnStretch(2, 0)
+            g.addWidget(self._mark, 0, 0)
+            g.addWidget(self._name, 0, 1)
+            g.addWidget(self._pos, 1, 1)
+            g.addWidget(self.policy, 0, 3, 2, 1)
+            g.addWidget(self.more, 0, 4, 2, 1)
+        else:
+            g.setContentsMargins(0, 8, 0, 8)
+            g.setColumnStretch(2, 1)
+            for col, w in enumerate(parts):
+                g.addWidget(w, 0, col)
+
+
+class SettingsWindow(KeyboardFocusWindow, QMainWindow):
+    """작업공간을 보고 고치는 창. 배치는 시안 6-split-window 를 따른다."""
 
     config_changed = Signal()
     window_state_changed = Signal()  # 창 위치·크기·페이지만 바뀜 (화면을 다시 그리지 않음)
@@ -109,17 +331,29 @@ class SettingsWindow(QMainWindow):
         self._topo = topology_key(monitors)
         self._selected_slot_id: int = 1
         self._syncing = False
-        self._nav_mode = "full"  # resizeEvent가 생성자 도중에도 올 수 있어 미리 둔다
-        self._nav_full_labels: list[str] = []
+        self._nav_mode = ""  # resizeEvent가 생성자 도중에도 올 수 있어 미리 둔다
+        self._normal_geometry: QRect | None = None
+        self._rows: list[_RuleRow] = []
+        self._row_key: tuple = ()
+        self._tab_buttons: list[tuple[int, int, QPushButton]] = []
+        self._option_heads: list[QVBoxLayout] = []
+        self._option_bodies: list[QVBoxLayout] = []
+        self._switches: list[Switch] = []
         self._dirty_hotkey_values: dict[int, str] = {}
         self._geometry_save_timer = QTimer(self)
         self._geometry_save_timer.setSingleShot(True)
         self._geometry_save_timer.setInterval(450)
         self._geometry_save_timer.timeout.connect(self._commit_window_state)
 
-        self.setWindowTitle(f"{APP_NAME} — 설정 및 작업공간 관리")
-        self.setWindowIcon(make_app_icon(64))
-        self.resize(1040, 700)
+        self.setWindowTitle(APP_NAME)
+        self.setWindowIcon(make_app_icon())
+        self.setWindowFlags(
+            Qt.WindowType.Window
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowSystemMenuHint
+            | Qt.WindowType.WindowMinMaxButtonsHint
+        )
+        self.resize(900, 760)
         self.setMinimumSize(SETTINGS_MIN_WIDTH, SETTINGS_MIN_HEIGHT)
         self.setMaximumSize(SETTINGS_MAX_WIDTH, SETTINGS_MAX_HEIGHT)
         self._restore_window_geometry(config.settings_geometry)
@@ -127,602 +361,486 @@ class SettingsWindow(QMainWindow):
         root_widget = QWidget()
         root_widget.setObjectName("RootSurface")
         self.setCentralWidget(root_widget)
-        outer_layout = QVBoxLayout(root_widget)
-        outer_layout.setContentsMargins(0, 0, 0, 0)
-        outer_layout.setSpacing(0)
+        outer = QVBoxLayout(root_widget)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        outer.addWidget(self._build_header())
 
-        pane_widget = QWidget()
-        main_layout = QHBoxLayout(pane_widget)
-        main_layout.setContentsMargins(0, 0, 0, 0)
-        main_layout.setSpacing(0)
-
-        # ── 좁은 폭용 상단 가로 탐색 막대 (평소 숨김) ──
-        self._top_nav = QFrame()
-        self._top_nav.setObjectName("Sidebar")
-        self._top_nav.setStyleSheet(
-            f"QFrame#Sidebar {{ background-color: {theme.bg_elevated}; border-bottom: 1px solid {theme.border}; }}"
-        )
+        # 작업공간 목록은 넓으면 왼쪽, 670px 아래에서는 제목줄 밑으로 간다
+        self._nav_buttons = [_NavButton(sid, theme) for sid in range(1, 10)]
+        for btn in self._nav_buttons:
+            btn.clicked.connect(lambda _c=False, s=btn.slot_id: self._open_slot(s))
+        self._top_nav = _NavPanel(theme)
         self._top_nav_layout = QHBoxLayout(self._top_nav)
-        self._top_nav_layout.setContentsMargins(10, 6, 10, 6)
-        self._top_nav_layout.setSpacing(4)
-        outer_layout.addWidget(self._top_nav)
-        self._top_nav.hide()
-        outer_layout.addWidget(pane_widget, 1)
+        self._top_nav_layout.setContentsMargins(12, 4, 12, 10)
+        self._top_nav_layout.setSpacing(3)
+        outer.addWidget(self._top_nav)
 
-        # ── 좌측 사이드바 ──
-        sidebar = QFrame()
-        sidebar.setObjectName("Sidebar")
-        sidebar.setFixedWidth(240)
-        sidebar.setStyleSheet(
-            f"QFrame#Sidebar {{ background-color: {theme.bg_elevated}; border-right: 1px solid {theme.border}; }}"
-        )
-        self._sidebar = sidebar
-        sb = QVBoxLayout(sidebar)
-        sb.setContentsMargins(14, 18, 14, 16)
-        sb.setSpacing(6)
+        self._sidebar = _NavPanel(theme)
+        self._side_layout = QVBoxLayout(self._sidebar)
+        self._side_layout.setSpacing(0)
+        self._nav_title = plain_label("작업공간", role="section")
+        self._side_layout.addWidget(self._nav_title)
+        self._side_layout.addStretch(1)
 
-        brand_row = QHBoxLayout()
-        brand_row.setSpacing(10)
-        b_ico = QLabel()
-        b_ico.setPixmap(make_app_icon(32).pixmap(32, 32))
-        brand_row.addWidget(b_ico)
-        b_col = QVBoxLayout()
-        b_col.setSpacing(1)
-        b_name = plain_label(APP_NAME)
-        b_name.setStyleSheet("font-size: 14px; font-weight: 800;")
-        b_col.addWidget(b_name)
-        b_ver = plain_label(f"v{APP_VERSION} · 완전 무료", role="muted")
-        b_col.addWidget(b_ver)
-        brand_row.addLayout(b_col, 1)
-        sb.addLayout(brand_row)
-        self._brand_labels = (b_name, b_ver)
-
-        sb.addSpacing(12)
-
-        self._nav_buttons: list[QPushButton] = []
-        nav_items = [
-            ("작업공간 슬롯 (1~9)", "grid"),
-            ("실행 정책 · 전환 옵션", "bolt"),
-            ("자석 스냅 · 자동 배치", "snap"),
-            ("단축키 · 일반 · 정보", "settings"),
-        ]
-        for idx, (label, icon_name) in enumerate(nav_items):
-            btn = QPushButton(label)
-            btn.setProperty("variant", "nav")
-            btn.setProperty("active", "true" if idx == 0 else "false")
-            btn.setIcon(make_icon(icon_name, theme.accent if idx == 0 else theme.muted, 17))
-            btn.clicked.connect(lambda _c=False, i=idx: self.select_page(i))
-            self._nav_buttons.append(btn)
-            sb.addWidget(btn)
-
-        sb.addStretch(1)
-
-        # 모니터 요약 카드
-        self._mon_summary_card = QFrame()
-        self._mon_summary_card.setObjectName("InsetCard")
-        msl = QVBoxLayout(self._mon_summary_card)
-        msl.setContentsMargins(12, 10, 12, 10)
-        msl.setSpacing(4)
-        ms_head = plain_label("감지된 모니터")
-        ms_head.setStyleSheet("font-size: 11.5px; font-weight: 700;")
-        msl.addWidget(ms_head)
-        self._mon_summary_lbl = plain_label("", role="muted", word_wrap=True)
-        msl.addWidget(self._mon_summary_lbl)
-        sb.addWidget(self._mon_summary_card)
-
-        pad_btn = QPushButton("가상 패드 띄우기")
-        pad_btn.setProperty("variant", "primary")
-        pad_btn.setIcon(make_icon("grid", theme.accent_ink, 16))
-        pad_btn.clicked.connect(self.open_pad_requested.emit)
-        sb.addWidget(pad_btn)
-        self._pad_btn = pad_btn
-        self._nav_mode = "full"
-        self._nav_full_labels = [btn.text() for btn in self._nav_buttons]
-
-        main_layout.addWidget(sidebar)
-
-        # ── 우측 컨텐츠 스택 ──
-        right_col = QVBoxLayout()
-        right_col.setContentsMargins(24, 20, 24, 18)
-        right_col.setSpacing(12)
-
+        pane = QHBoxLayout()
+        pane.setContentsMargins(0, 0, 0, 0)
+        pane.setSpacing(0)
+        pane.addWidget(self._sidebar)
         self._pages = QStackedWidget()
         self._pages.addWidget(self._build_slots_page())
         self._pages.addWidget(self._build_policy_page())
         self._pages.addWidget(self._build_snap_page())
         self._pages.addWidget(self._build_general_page())
-        right_col.addWidget(self._pages, 1)
+        pane.addWidget(self._pages, 1)
+        outer.addLayout(pane, 1)
 
-        self._toast = ToastOverlay(theme)
-        right_col.addWidget(self._toast)
-
-        main_layout.addLayout(right_col, 1)
+        self._toast = ToastOverlay(theme, root_widget)
+        self._init_focus_ring(theme)
+        self._grips = EdgeGrips(self)
 
         self.refresh_all(config, monitors, theme)
         self._set_page_visual(config.settings_page)
+        self._apply_responsive()
         self._geometry_save_timer.stop()
 
-    # ── 페이지 1: 작업공간 슬롯 (1~9) ──
+    def _build_header(self) -> QWidget:
+        ink = self._theme.header_ink
+        header = _Header()
+        lay = QHBoxLayout(header)
+        lay.setContentsMargins(14, 0, 6, 0)
+        lay.setSpacing(0)
+        icon = QLabel()
+        icon.setPixmap(make_app_icon().pixmap(26, 26))
+        lay.addWidget(icon)
+        lay.addSpacing(8)
+        lay.addWidget(plain_label(APP_NAME))
+        lay.addStretch(1)
+        self._header_buttons: list[tuple[QPushButton, str]] = []
+        for attr, name, label, handler in (
+            ("_pad_btn", "grid", "패드 열기", self.open_pad_requested.emit),
+            ("_gear_btn", "settings", "설정", self._toggle_options),
+            ("_min_btn", "min", "최소화", self.showMinimized),
+            ("_max_btn", "max", "크게 보기", self.toggle_large),
+            ("_close_btn", "close", "닫기", self.close),
+        ):
+            btn = icon_button(name, label, ink, 17, 40)
+            btn.clicked.connect(lambda _c=False, fn=handler: fn())
+            setattr(self, attr, btn)
+            self._header_buttons.append((btn, name))
+            lay.addWidget(btn)
+            if attr == "_gear_btn":
+                lay.addSpacing(4)
+        return header
+
+    # ── 작업공간 한 곳 ──
     def _build_slots_page(self) -> QWidget:
         page = QWidget()
-        lay = QVBoxLayout(page)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(14)
+        col = QVBoxLayout(page)
+        col.setContentsMargins(0, 0, 0, 0)
+        col.setSpacing(0)
 
-        top = QHBoxLayout()
-        t_lbl = plain_label("작업공간 슬롯 관리", role="title")
-        top.addWidget(t_lbl)
-        top.addStretch(1)
-        self._slot_topo_badge = plain_label("", role="badge")
-        top.addWidget(self._slot_topo_badge)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._work_scroll = scroll
+        host = QWidget()
+        self._work = QVBoxLayout(host)
+        self._work.setSpacing(0)
 
-        capture_now = QPushButton("현재 화면 캡처해서 저장")
-        capture_now.setProperty("variant", "primary")
-        capture_now.setIcon(make_icon("capture", self._theme.accent_ink, 16))
-        capture_now.clicked.connect(lambda: self.capture_slot_requested.emit(self._selected_slot_id))
-        top.addWidget(capture_now)
-        lay.addLayout(top)
-
-        chip_row = QHBoxLayout()
-        chip_row.setSpacing(6)
-        self._slot_tab_btns: list[QPushButton] = []
-        for sid in range(1, 10):
-            b = QPushButton(f"{sid}")
-            b.setMinimumHeight(34)
-            b.clicked.connect(lambda _c=False, s=sid: self.select_slot(s))
-            self._slot_tab_btns.append(b)
-            chip_row.addWidget(b, 1)
-        lay.addLayout(chip_row)
-
-        self._monitor_canvas = MonitorPreviewCanvas(self._monitors, [], self._theme)
-        lay.addWidget(self._monitor_canvas)
-
-        meta_card = QFrame()
-        meta_card.setObjectName("Card")
-        ml = QHBoxLayout(meta_card)
-        ml.setContentsMargins(14, 12, 14, 12)
-        ml.setSpacing(10)
-
-        ml.addWidget(plain_label("슬롯 이름"))
-        self._slot_name_edit = QLineEdit()
-        self._slot_name_edit.setPlaceholderText("예: 편집 모드")
+        head = QHBoxLayout()
+        head.setSpacing(6)
+        self._slot_name_edit = _NameEdit()
+        self._slot_name_edit.setObjectName("SlotName")
+        self._slot_name_edit.setAccessibleName("작업공간 이름")
+        self._slot_name_edit.setToolTip("눌러서 이름 바꾸기")
+        self._slot_name_edit.setPlaceholderText("빈 공간")
         self._slot_name_edit.setMaxLength(28)
         self._slot_name_edit.editingFinished.connect(self._save_slot_meta)
-        ml.addWidget(self._slot_name_edit, 1)
+        head.addWidget(self._slot_name_edit, 1)
+        self._monitor_btn = QPushButton()
+        self._monitor_btn.setProperty("variant", "bare")
+        self._monitor_btn.setToolTip("연결된 모니터 보기")
+        self._monitor_btn.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
+        self._monitor_menu = QMenu(self._monitor_btn)
+        self._monitor_btn.setMenu(self._monitor_menu)
+        head.addWidget(self._monitor_btn)
+        self._slot_more_btn = icon_button("more", "아이콘, 색, 비우기", self._theme.ink, 20)
+        self._slot_menu = QMenu(self._slot_more_btn)
+        self._slot_menu.aboutToShow.connect(self._fill_slot_menu)
+        self._slot_more_btn.setMenu(self._slot_menu)
+        head.addWidget(self._slot_more_btn)
+        self._work.addLayout(head)
 
-        self._slot_icon_combo = QComboBox()
-        for key, label in SLOT_ICON_KEYS:
-            self._slot_icon_combo.addItem(make_icon(key, self._theme.ink, 15), label, key)
-        self._slot_icon_combo.currentIndexChanged.connect(self._save_slot_meta)
-        ml.addWidget(self._slot_icon_combo)
+        self._monitor_canvas = MonitorPreviewCanvas(self._monitors, [], self._theme)
+        self._preview_gap = QVBoxLayout()
+        self._preview_gap.addWidget(self._monitor_canvas)
+        self._work.addLayout(self._preview_gap)
 
-        self._slot_accent_combo = QComboBox()
-        for hx, label in SLOT_ACCENTS:
-            self._slot_accent_combo.addItem(make_icon("grid", hx, 14), label, hx)
-        self._slot_accent_combo.currentIndexChanged.connect(self._save_slot_meta)
-        ml.addWidget(self._slot_accent_combo)
+        list_head = QHBoxLayout()
+        list_head.addWidget(plain_label("앱별 배치", role="section"))
+        list_head.addStretch(1)
+        self._rule_count = plain_label("", role="muted")
+        list_head.addWidget(self._rule_count)
+        self._work.addLayout(list_head)
+        self._work.addSpacing(6)
 
-        self._test_switch_btn = QPushButton("지금 전환")
-        self._test_switch_btn.clicked.connect(lambda: self.switch_slot_requested.emit(self._selected_slot_id))
-        ml.addWidget(self._test_switch_btn)
-
-        self._clear_slot_btn = QPushButton("슬롯 비우기")
-        self._clear_slot_btn.setProperty("variant", "danger")
-        self._clear_slot_btn.clicked.connect(self._confirm_clear_slot)
-        ml.addWidget(self._clear_slot_btn)
-        lay.addWidget(meta_card)
-
-        self._rules_stack = QStackedWidget()
-
-        self._empty_slot_card = EmptyStateCard(
-            title="아직 저장된 창 배치가 없습니다",
-            description=(
-                "지금 모니터에 띄워둔 프로그램 배치를 원클릭으로 이 슬롯에 저장하세요. "
-                "저장 후에는 가상 패드 클릭이나 단축키 한 번으로 작업공간 전체를 즉시 전환할 수 있습니다."
-            ),
-            action_label="현재 화면 배치 캡처하기",
-            theme=self._theme,
-            icon_name="capture",
-        )
-        self._empty_slot_card.action_clicked.connect(
-            lambda: self.capture_slot_requested.emit(self._selected_slot_id)
-        )
-        self._rules_stack.addWidget(self._empty_slot_card)
-
-        table_wrap = QWidget()
-        twl = QVBoxLayout(table_wrap)
-        twl.setContentsMargins(0, 0, 0, 0)
-        twl.setSpacing(6)
-
-        t_hint = plain_label(
-            "각 앱별로 '켜진 것만 배치' 또는 '꺼진 것도 자동 실행'을 개별 지정할 수 있습니다.",
+        self._rows_layout = QVBoxLayout()
+        self._rows_layout.setSpacing(0)
+        self._work.addLayout(self._rows_layout)
+        self._empty_note = plain_label(
+            "저장한 앱이 없습니다. 쓰고 싶은 대로 창을 놓은 다음 아래의 '현재 화면 저장'을 누르세요.",
             role="muted",
+            word_wrap=True,
         )
-        twl.addWidget(t_hint)
+        self._work.addWidget(self._empty_note)
+        self._work.addStretch(1)
+        scroll.setWidget(host)
+        col.addWidget(scroll, 1)
 
-        self._rules_table = QTableWidget(0, 6)
-        self._rules_table.setHorizontalHeaderLabels(
-            ["앱 이름", "모니터 / 비율", "제목 구분(선택)", "실행 정책 (개별 토글)", "상태", "삭제"]
-        )
-        self._rules_table.verticalHeader().setVisible(False)
-        self._rules_table.setAlternatingRowColors(True)
-        self._rules_table.setSelectionMode(QTableWidget.SelectionMode.NoSelection)
-        hdr = self._rules_table.horizontalHeader()
-        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
-        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
-        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
-        self._rules_table.setColumnWidth(2, 132)
-        self._rules_table.setColumnWidth(3, 214)
-        self._rules_table.setColumnWidth(5, 74)
-        twl.addWidget(self._rules_table, 1)
-        self._rules_stack.addWidget(table_wrap)
-
-        lay.addWidget(self._rules_stack, 1)
+        self._controls = QHBoxLayout()
+        self._controls.setSpacing(10)
+        self._capture_btn = QPushButton(" 현재 화면 저장")
+        self._capture_btn.setProperty("scale", "bar")
+        self._capture_btn.setAccessibleName("현재 화면 저장")
+        self._capture_btn.setIconSize(QSize(20, 20))
+        self._capture_btn.clicked.connect(lambda: self.capture_slot_requested.emit(self._selected_slot_id))
+        self._controls.addWidget(self._capture_btn)
+        self._controls.addStretch(1)
+        self._test_switch_btn = QPushButton("지금 전환 ")
+        self._test_switch_btn.setProperty("scale", "bar")
+        self._test_switch_btn.setProperty("variant", "primary")
+        self._test_switch_btn.setAccessibleName("지금 전환")
+        self._test_switch_btn.setIconSize(QSize(20, 20))
+        self._test_switch_btn.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
+        self._test_switch_btn.clicked.connect(lambda: self.switch_slot_requested.emit(self._selected_slot_id))
+        self._controls.addWidget(self._test_switch_btn)
+        col.addLayout(self._controls)
         return page
 
-    # ── 페이지 2: 실행 정책 · 전환 옵션 ──
-    def _build_policy_page(self) -> QWidget:
+    def _fill_slot_menu(self) -> None:
+        """작업공간의 아이콘·색과 비우기."""
+        menu, slot = self._slot_menu, self._config.get_slot(self._selected_slot_id)
+        menu.clear()
+        for title, items, current, setter, icon_of in (
+            ("아이콘", SLOT_ICON_KEYS, slot.icon, self._set_slot_icon, lambda k: make_icon(k, self._theme.ink, 18)),
+            ("색", SLOT_ACCENTS, slot.accent, self._set_slot_accent, color_icon),
+        ):
+            sub = menu.addMenu(title)
+            group = QActionGroup(sub)
+            for value, label in items:
+                act = sub.addAction(icon_of(value), label + ("  (지금)" if value == current else ""))
+                act.setCheckable(True)
+                act.setChecked(value == current)
+                group.addAction(act)
+                act.triggered.connect(lambda _c=False, v=value, fn=setter: fn(v))
+        menu.addSeparator()
+        self._clear_action = menu.addAction("작업공간 비우기")
+        self._clear_action.setEnabled(slot.active_rule_count(self._topo) > 0)
+        self._clear_action.triggered.connect(lambda: self._confirm_clear_slot())
+
+    # ── 설정 화면 공통 틀 ──
+    def _option_page(self, page_index: int) -> tuple[QWidget, QVBoxLayout]:
+        page = QWidget()
+        col = QVBoxLayout(page)
+        col.setContentsMargins(0, 0, 0, 0)
+        col.setSpacing(0)
+        top = QVBoxLayout()
+        top.setSpacing(12)
+        top.addWidget(plain_label("설정", role="title"))
+        tabs = QHBoxLayout()
+        tabs.setSpacing(4)
+        for index, label in PAGE_TABS:
+            btn = QPushButton(label)
+            btn.setProperty("variant", "tab")
+            btn.setProperty("active", "true" if index == page_index else "false")
+            btn.clicked.connect(lambda _c=False, i=index: self._open_tab(i))
+            tabs.addWidget(btn)
+            self._tab_buttons.append((page_index, index, btn))
+        tabs.addStretch(1)
+        top.addLayout(tabs)
+        col.addLayout(top)
+        self._option_heads.append(top)
+
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         host = QWidget()
         lay = QVBoxLayout(host)
-        lay.setContentsMargins(0, 0, 8, 0)
-        lay.setSpacing(14)
+        lay.setSpacing(10)
+        self._option_bodies.append(lay)
+        scroll.setWidget(host)
+        col.addWidget(scroll, 1)
+        return page, lay
 
-        title = plain_label("켜짐 / 꺼짐 실행 정책 및 전환 동작", role="title")
-        lay.addWidget(title)
+    @staticmethod
+    def _section(lay: QVBoxLayout, title: str, first: bool = False) -> None:
+        if not first:
+            lay.addSpacing(10)
+            lay.addWidget(rule_line())
+            lay.addSpacing(10)
+        lay.addWidget(plain_label(title, role="section"))
 
-        pol_card = QFrame()
-        pol_card.setObjectName("Card")
-        pl = QVBoxLayout(pol_card)
-        pl.setContentsMargins(18, 16, 18, 16)
-        pl.setSpacing(10)
+    @staticmethod
+    def _note(lay: QVBoxLayout, text: str) -> None:
+        lay.addWidget(plain_label(text, role="muted", word_wrap=True))
 
-        p_sec = plain_label("꺼져 있는 앱 기본 처리 방식 (전역 기본값)", role="section")
-        pl.addWidget(p_sec)
+    def _switch(self, lay: QVBoxLayout, text: str, handler: Callable) -> Switch:
+        sw = Switch(text, self._theme)
+        sw.toggled.connect(handler)
+        self._switches.append(sw)
+        lay.addWidget(sw)
+        return sw
 
-        p_desc = plain_label(
-            "슬롯에 저장된 앱이 현재 꺼져 있을 때 어떻게 동작할지 선택합니다. "
-            "슬롯 관리 탭에서 앱마다 따로 덮어쓸 수 있습니다.",
-            role="muted",
-            word_wrap=True,
-        )
-        pl.addWidget(p_desc)
+    @staticmethod
+    def _field_row(lay: QVBoxLayout, text: str, field: QWidget) -> None:
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        row.addWidget(plain_label(text, word_wrap=True), 1)
+        field.setAccessibleName(text)
+        row.addWidget(field)
+        lay.addLayout(row)
 
-        self._rb_running_only = QRadioButton("켜진 것만 배치하기 (권장) — 이미 열려 있는 앱만 즉시 앞으로 복귀 및 재배치")
-        self._rb_auto_launch = QRadioButton("꺼진 것도 자동 실행하기 — 꺼진 앱을 자동으로 켜고 창이 뜰 때까지 기다려 배치")
+    @staticmethod
+    def _combo(items, handler: Callable, width: int = 210) -> QuietCombo:
+        combo = QuietCombo()
+        for text, value in items:
+            combo.addItem(text, value)
+        combo.currentIndexChanged.connect(handler)
+        combo.setFixedWidth(width)
+        return combo
+
+    # ── 설정: 전환 ──
+    def _build_policy_page(self) -> QWidget:
+        page, lay = self._option_page(PAGE_SWITCH)
+        self._section(lay, "꺼져 있는 앱", first=True)
+        self._rb_running_only = QRadioButton("켜진 것만 배치")
+        self._rb_auto_launch = QRadioButton("꺼진 것도 자동 실행")
         self._rb_running_only.toggled.connect(self._save_policy_settings)
-        pl.addWidget(self._rb_running_only)
-        pl.addWidget(self._rb_auto_launch)
-
-        to_row = QHBoxLayout()
-        to_row.addWidget(plain_label("자동 실행 후 새 창 대기 제한 시간"))
-        self._timeout_spin = QDoubleSpinBox()
+        for radio, note in (
+            (self._rb_running_only, "이미 열려 있는 앱만 앞으로 가져와 제자리에 놓습니다."),
+            (self._rb_auto_launch, "꺼진 앱을 켜고 창이 뜰 때까지 기다렸다가 놓습니다."),
+        ):
+            lay.addWidget(radio)
+            self._note(lay, note)
+        self._timeout_spin = SecondsSpin()
         self._timeout_spin.setRange(3.0, 60.0)
         self._timeout_spin.setSingleStep(1.0)
-        self._timeout_spin.setSuffix(" 초")
+        self._timeout_spin.setSuffix("초")
+        self._timeout_spin.setFixedWidth(110)
         self._timeout_spin.valueChanged.connect(self._save_policy_settings)
-        to_row.addWidget(self._timeout_spin)
-        to_row.addStretch(1)
-        pl.addLayout(to_row)
-        lay.addWidget(pol_card)
+        self._field_row(lay, "창이 뜨기를 기다리는 시간", self._timeout_spin)
+        self._note(lay, "앱마다 다르게 하려면 작업공간의 앱 목록에서 바꾸세요.")
 
-        opt_card = QFrame()
-        opt_card.setObjectName("Card")
-        ol = QVBoxLayout(opt_card)
-        ol.setContentsMargins(18, 16, 18, 16)
-        ol.setSpacing(12)
-
-        o_sec = plain_label("전환 시 창 정리 및 고급 인식", role="section")
-        ol.addWidget(o_sec)
-
-        self._chk_min_others = QCheckBox("전환 시 다른 앱 창 최소화하기")
-        self._chk_min_others.toggled.connect(self._save_policy_settings)
-        ol.addWidget(self._chk_min_others)
-
-        min_note = plain_label(
-            "선택한 슬롯에 포함되지 않은 일반 프로그램 창만 최소화합니다. "
-            "싹싹김치 창분할 자체, 작업표시줄, 바탕화면, 배치된 앱의 대화상자는 절대 최소화하지 않습니다.",
-            role="muted",
-            word_wrap=True,
+        self._section(lay, "나머지 창")
+        self._chk_min_others = self._switch(lay, "다른 앱 창 최소화", self._save_policy_settings)
+        self._note(
+            lay,
+            "작업공간에 없는 일반 앱 창만 내립니다. 이 앱, 작업 표시줄, 바탕 화면, 배치한 앱의 대화상자는 내리지 않습니다.",
         )
-        ol.addWidget(min_note)
-
-        self._chk_tool_exp = QCheckBox("실험적: 분리 패널(툴윈도우) 포함")
-        self._chk_tool_exp.toggled.connect(self._save_policy_settings)
-        ol.addWidget(self._chk_tool_exp)
-
-        tool_note = plain_label(
-            "Premiere Pro의 모니터 분리 패널처럼 WS_EX_TOOLWINDOW 속성을 가진 보조 창도 캡처·배치 대상에 포함합니다. "
-            "일부 크리에이티브 앱은 자체 레이아웃 복원과 겹칠 수 있습니다.",
-            role="muted",
-            word_wrap=True,
+        self._chk_tool_exp = self._switch(lay, "분리 패널 포함 (실험)", self._save_policy_settings)
+        self._note(
+            lay,
+            "Premiere Pro에서 떼어 낸 모니터 패널 같은 보조 창도 저장하고 배치합니다. 앱이 스스로 되돌리는 배치와 겹칠 수 있습니다.",
         )
-        ol.addWidget(tool_note)
-        lay.addWidget(opt_card)
-
         lay.addStretch(1)
-        scroll.setWidget(host)
-        return scroll
+        return page
 
-    # ── 페이지 3: 자석 스냅 · 자동 배치 ──
+    # ── 설정: 자석 스냅 ──
     def _build_snap_page(self) -> QWidget:
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        host = QWidget()
-        lay = QVBoxLayout(host)
-        lay.setContentsMargins(0, 0, 8, 0)
-        lay.setSpacing(14)
-
-        title = plain_label("자석 스냅 및 신규 앱 자동 배치", role="title")
-        lay.addWidget(title)
-
-        snap_card = QFrame()
-        snap_card.setObjectName("Card")
-        sl = QVBoxLayout(snap_card)
-        sl.setContentsMargins(18, 16, 18, 16)
-        sl.setSpacing(10)
-
-        s_head = QHBoxLayout()
-        s_sec = plain_label("마그네틱(자석) 스냅 — Shift + 창 드래그", role="section")
-        s_head.addWidget(s_sec)
-        s_head.addStretch(1)
-        self._chk_snap_enabled = QCheckBox("자석 스냅 사용")
-        self._chk_snap_enabled.toggled.connect(self._save_snap_settings)
-        s_head.addWidget(self._chk_snap_enabled)
-        sl.addLayout(s_head)
-
-        s_desc = plain_label(
-            "Shift 키를 누른 채 아무 일반 창이나 드래그하면 모니터에 반투명 분할 영역이 나타납니다. "
-            "원하는 영역 위에서 마우스를 놓으면 투명 테두리(DWM)까지 보정해 빈틈없이 착 붙습니다.",
-            role="muted",
-            word_wrap=True,
-        )
-        sl.addWidget(s_desc)
-
+        page, lay = self._option_page(PAGE_SNAP)
+        self._section(lay, "자석 스냅", first=True)
+        self._chk_snap_enabled = self._switch(lay, "Shift를 누르고 창을 끌 때 붙이기", self._save_snap_settings)
+        self._note(lay, "창을 끌면 화면에 나뉜 영역이 나타납니다. 원하는 영역에서 놓으면 빈틈없이 붙습니다.")
+        self._snap_tpl_combo = self._combo((), self._save_snap_settings)
+        self._field_row(lay, "화면 나누기", self._snap_tpl_combo)
         tpl_row = QHBoxLayout()
-        tpl_row.addWidget(plain_label("활성 분할 템플릿"))
-        self._snap_tpl_combo = QComboBox()
-        self._snap_tpl_combo.currentIndexChanged.connect(self._save_snap_settings)
-        tpl_row.addWidget(self._snap_tpl_combo, 1)
-
-        add_custom_btn = QPushButton("+ 60/40 사용자 분할 추가")
-        add_custom_btn.clicked.connect(self._add_custom_snap_template)
-        tpl_row.addWidget(add_custom_btn)
-
-        self._delete_custom_snap_btn = QPushButton("사용자 분할 삭제")
-        self._delete_custom_snap_btn.setProperty("variant", "ghost")
+        tpl_row.setSpacing(8)
+        tpl_row.addStretch(1)
+        self._delete_custom_snap_btn = QPushButton("고른 분할 삭제")
+        self._delete_custom_snap_btn.setProperty("variant", "bare")
         self._delete_custom_snap_btn.clicked.connect(self._delete_custom_snap_template)
         tpl_row.addWidget(self._delete_custom_snap_btn)
-        sl.addLayout(tpl_row)
-        lay.addWidget(snap_card)
+        add_custom_btn = QPushButton("60/40 분할 추가")
+        add_custom_btn.setProperty("variant", "line")
+        add_custom_btn.clicked.connect(self._add_custom_snap_template)
+        tpl_row.addWidget(add_custom_btn)
+        lay.addLayout(tpl_row)
 
-        auto_card = QFrame()
-        auto_card.setObjectName("Card")
-        al = QVBoxLayout(auto_card)
-        al.setContentsMargins(18, 16, 18, 16)
-        al.setSpacing(10)
-
-        a_head = QHBoxLayout()
-        a_sec = plain_label("특정 앱 실행 시 자동 배치 규칙 (1회 적용)", role="section")
-        a_head.addWidget(a_sec)
-        a_head.addStretch(1)
-        self._chk_auto_place = QCheckBox("자동 배치 감시 켜기")
-        self._chk_auto_place.toggled.connect(self._save_snap_settings)
-        a_head.addWidget(self._chk_auto_place)
-        al.addLayout(a_head)
-
-        a_desc = plain_label(
-            "지정한 프로그램이 새로 열릴 때 딱 한 번 지정된 모니터와 위치에 배치합니다. "
-            "이후 사용자가 직접 창을 옮겨도 강제로 되돌리지 않습니다.",
-            role="muted",
-            word_wrap=True,
-        )
-        al.addWidget(a_desc)
-
-        add_row = QHBoxLayout()
+        self._section(lay, "새로 켠 앱 자동 배치")
+        self._chk_auto_place = self._switch(lay, "정해 둔 앱이 열리면 자리 잡기", self._save_snap_settings)
+        self._note(lay, "앱이 새로 열릴 때 한 번만 놓습니다. 그 뒤에 직접 옮긴 창은 되돌리지 않습니다.")
         self._auto_exe_edit = QLineEdit()
-        self._auto_exe_edit.setPlaceholderText("실행 파일명 (예: Code.exe, chrome.exe)")
-        add_row.addWidget(self._auto_exe_edit, 1)
-
-        self._auto_mon_combo = QComboBox()
-        add_row.addWidget(self._auto_mon_combo)
-
-        self._auto_zone_combo = QComboBox()
-        self._auto_zone_combo.addItem("왼쪽 절반 (50%)", (0.0, 0.0, 0.5, 1.0))
-        self._auto_zone_combo.addItem("오른쪽 절반 (50%)", (0.5, 0.0, 0.5, 1.0))
-        self._auto_zone_combo.addItem("왼쪽 70%", (0.0, 0.0, 0.7, 1.0))
-        self._auto_zone_combo.addItem("오른쪽 30%", (0.7, 0.0, 0.3, 1.0))
-        self._auto_zone_combo.addItem("전체 화면", (0.0, 0.0, 1.0, 1.0))
-        add_row.addWidget(self._auto_zone_combo)
-
-        add_auto_btn = QPushButton("규칙 추가")
+        self._auto_exe_edit.setPlaceholderText("실행 파일 이름 (예: chrome.exe)")
+        self._auto_exe_edit.setAccessibleName("자동 배치할 실행 파일 이름")
+        self._auto_exe_edit.returnPressed.connect(self._add_auto_place_rule)
+        lay.addWidget(self._auto_exe_edit)
+        add_row = QHBoxLayout()
+        add_row.setSpacing(8)
+        self._auto_mon_combo = QuietCombo()
+        self._auto_mon_combo.setAccessibleName("놓을 모니터")
+        add_row.addWidget(self._auto_mon_combo, 1)
+        self._auto_zone_combo = QuietCombo()
+        self._auto_zone_combo.setAccessibleName("놓을 자리")
+        for label, coords in (
+            ("왼쪽 절반", (0.0, 0.0, 0.5, 1.0)),
+            ("오른쪽 절반", (0.5, 0.0, 0.5, 1.0)),
+            ("왼쪽 70%", (0.0, 0.0, 0.7, 1.0)),
+            ("오른쪽 30%", (0.7, 0.0, 0.3, 1.0)),
+            ("전체 화면", (0.0, 0.0, 1.0, 1.0)),
+        ):
+            self._auto_zone_combo.addItem(label, coords)
+        add_row.addWidget(self._auto_zone_combo, 1)
+        add_auto_btn = QPushButton("추가")
         add_auto_btn.setProperty("variant", "primary")
+        add_auto_btn.setProperty("scale", "mid")
         add_auto_btn.clicked.connect(self._add_auto_place_rule)
         add_row.addWidget(add_auto_btn)
-        al.addLayout(add_row)
-
-        self._auto_table = QTableWidget(0, 4)
-        self._auto_table.setHorizontalHeaderLabels(["프로그램", "대상 모니터", "배치 영역", "삭제"])
-        self._auto_table.verticalHeader().setVisible(False)
-        self._auto_table.setMinimumHeight(140)
-        ah = self._auto_table.horizontalHeader()
-        ah.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        ah.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        ah.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        ah.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
-        self._auto_table.setColumnWidth(3, 76)
-        al.addWidget(self._auto_table)
-        lay.addWidget(auto_card)
-
+        lay.addLayout(add_row)
+        self._auto_list = QVBoxLayout()
+        self._auto_list.setSpacing(0)
+        lay.addLayout(self._auto_list)
         lay.addStretch(1)
-        scroll.setWidget(host)
-        return scroll
+        return page
 
-    # ── 페이지 4: 단축키 · 일반 · 정보 ──
+    # ── 설정: 일반 ──
     def _build_general_page(self) -> QWidget:
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        host = QWidget()
-        lay = QVBoxLayout(host)
-        lay.setContentsMargins(0, 0, 8, 0)
-        lay.setSpacing(14)
+        page, lay = self._option_page(PAGE_GENERAL)
+        self._section(lay, "업데이트", first=True)
+        row = QHBoxLayout()
+        row.addWidget(plain_label(f"지금 버전 {APP_VERSION}"), 1)
+        rel_btn = QPushButton("배포 페이지")
+        rel_btn.setProperty("variant", "bare")
+        rel_btn.setToolTip("GitHub 배포 페이지를 브라우저로 엽니다")
+        rel_btn.clicked.connect(lambda: open_safe_external_url(RELEASES_URL))
+        row.addWidget(rel_btn)
+        self._update_btn = QPushButton("지금 확인")
+        self._update_btn.setProperty("variant", "line")
+        self._update_btn.clicked.connect(lambda: self.check_update_requested.emit())
+        row.addWidget(self._update_btn)
+        lay.addLayout(row)
+        self._chk_update_auto = self._switch(lay, "시작할 때 확인", self._on_update_auto_toggled)
+        self.set_update_auto_check_enabled(True)
+        self._note(
+            lay,
+            "꺼도 사용 중지 안내가 있는지는 시작할 때 한 번 확인합니다. 새 버전 알림과 배너 정보는 받지 않습니다.",
+        )
 
-        title = plain_label("단축키 · 일반 · 업데이트 정보", role="title")
-        lay.addWidget(title)
+        self._section(lay, "패드")
+        self._pad_mode_combo = self._combo(
+            (("항상 위에 고정", PAD_MODE_PINNED), ("쓰고 나면 숨기기", PAD_MODE_POPUP)), self._save_pad_appearance
+        )
+        self._field_row(lay, "보이는 방식", self._pad_mode_combo)
+        self._pad_layout_combo = self._combo(
+            (("3×3 칸", PAD_LAYOUT_GRID), ("한 줄", PAD_LAYOUT_STRIP)), self._save_pad_appearance
+        )
+        self._field_row(lay, "모양", self._pad_layout_combo)
 
-        hk_card = QFrame()
-        hk_card.setObjectName("Card")
-        hl = QVBoxLayout(hk_card)
-        hl.setContentsMargins(18, 16, 18, 16)
-        hl.setSpacing(10)
-
-        h_sec = plain_label("가상 패드 표시 방식 및 전역 단축키", role="section")
-        hl.addWidget(h_sec)
-
-        mode_row = QHBoxLayout()
-        mode_row.addWidget(plain_label("가상 패드 모드"))
-        self._pad_mode_combo = QComboBox()
-        self._pad_mode_combo.addItem("항상 위 미니 패드 고정", PAD_MODE_PINNED)
-        self._pad_mode_combo.addItem("팝업 핫키로 호출 (클릭·Esc 후 자동 숨김)", PAD_MODE_POPUP)
-        # m15: 패드 모드 변경 시 즉시 저장
-        self._pad_mode_combo.currentIndexChanged.connect(self._save_pad_appearance)
-        mode_row.addWidget(self._pad_mode_combo, 1)
-
-        mode_row.addWidget(plain_label("패드 형태"))
-        self._pad_layout_combo = QComboBox()
-        self._pad_layout_combo.addItem("3×3 가상 덱", PAD_LAYOUT_GRID)
-        self._pad_layout_combo.addItem("1×9 컴팩트 가로 바", PAD_LAYOUT_STRIP)
-        # m15: 패드 형태 변경 시 즉시 저장
-        self._pad_layout_combo.currentIndexChanged.connect(self._save_pad_appearance)
-        mode_row.addWidget(self._pad_layout_combo)
-        hl.addLayout(mode_row)
-
-        pop_row = QHBoxLayout()
-        pop_row.addWidget(plain_label("가상 패드 팝업 단축키"))
+        self._section(lay, "단축키")
+        self._note(lay, "어느 앱을 쓰고 있어도 듣는 단축키입니다. 비워 두면 쓰지 않습니다.")
         self._popup_hk_edit = QLineEdit()
-        self._popup_hk_edit.setPlaceholderText("비우면 사용 안 함 (기본: Ctrl+Alt+Space)")
+        self._popup_hk_edit.setPlaceholderText("사용 안 함")
         self._popup_hk_edit.textChanged.connect(lambda text: self._mark_hotkey_dirty(0, text))
-        pop_row.addWidget(self._popup_hk_edit)
-        apply_hk_btn = QPushButton("단축키 적용")
-        apply_hk_btn.setProperty("variant", "primary")
-        apply_hk_btn.clicked.connect(self._save_hotkeys_and_general)
-        pop_row.addWidget(apply_hk_btn)
-        hl.addLayout(pop_row)
-
-        hk_grid = QGridLayout()
-        hk_grid.setSpacing(8)
+        self._popup_hk_edit.setFixedWidth(210)
+        self._field_row(lay, "패드 열기", self._popup_hk_edit)
+        self._hk_grid = QGridLayout()
+        self._hk_grid.setHorizontalSpacing(10)
+        self._hk_grid.setVerticalSpacing(8)
+        self._hk_cells: list[tuple[QLabel, QLineEdit]] = []
         self._slot_hk_edits: list[QLineEdit] = []
         for idx in range(9):
-            lbl = plain_label(f"슬롯 {idx + 1}", role="muted")
             edit = QLineEdit()
-            edit.setPlaceholderText(f"비우면 사용 안 함 (예: Ctrl+Alt+{idx + 1})")
+            edit.setPlaceholderText("사용 안 함")
+            edit.setAccessibleName(f"{idx + 1}번 작업공간 단축키")
             edit.textChanged.connect(lambda text, i=idx + 1: self._mark_hotkey_dirty(i, text))
             self._slot_hk_edits.append(edit)
-            r, c = idx // 3, (idx % 3) * 2
-            hk_grid.addWidget(lbl, r, c)
-            hk_grid.addWidget(edit, r, c + 1)
-        hl.addLayout(hk_grid)
-        lay.addWidget(hk_card)
+            label = plain_label(f"{idx + 1}번", role="name")
+            label.setFixedWidth(30)
+            self._hk_cells.append((label, edit))
+        lay.addLayout(self._hk_grid)
+        apply_hk_btn = QPushButton("단축키 적용")
+        apply_hk_btn.setProperty("variant", "primary")
+        apply_hk_btn.setProperty("scale", "mid")
+        apply_hk_btn.clicked.connect(self._save_hotkeys_and_general)
+        lay.addWidget(apply_hk_btn, 0, Qt.AlignmentFlag.AlignRight)
 
-        gen_card = QFrame()
-        gen_card.setObjectName("Card")
-        gl = QVBoxLayout(gen_card)
-        gl.setContentsMargins(18, 16, 18, 16)
-        gl.setSpacing(10)
-
-        g_sec = plain_label("화면 테마 · 시스템 연동", role="section")
-        gl.addWidget(g_sec)
-
-        row_t = QHBoxLayout()
-        row_t.addWidget(plain_label("테마"))
-        self._theme_combo = QComboBox()
-        self._theme_combo.addItem("싹싹김치 다크 (기본)", THEME_DARK)
-        self._theme_combo.addItem("싹싹김치 라이트", THEME_LIGHT)
-        self._theme_combo.currentIndexChanged.connect(self._on_theme_combo_changed)
-        row_t.addWidget(self._theme_combo)
-
-        row_t.addSpacing(16)
-        row_t.addWidget(plain_label("추천 도구 안내 팝업"))
-        self._promo_combo = QComboBox()
-        self._promo_combo.addItem("완전 종료 시 1회 (기본)", PROMO_MODE_ON_EXIT)
-        self._promo_combo.addItem("표시 안 함", PROMO_MODE_OFF)
-        self._promo_combo.currentIndexChanged.connect(self._save_promo_mode)
-        row_t.addWidget(self._promo_combo, 1)
-        gl.addLayout(row_t)
-
-        self._chk_autostart = QCheckBox("Windows 로그인 시 트레이로 자동 실행")
-        self._chk_autostart.toggled.connect(self._on_autostart_toggled)
-        gl.addWidget(self._chk_autostart)
-
-        self._chk_update_auto = QCheckBox("시작 시 업데이트 자동 확인 (기본 켜짐)")
-        self._chk_update_auto.setChecked(True)
-        self._chk_update_auto.toggled.connect(self._on_update_auto_toggled)
-        gl.addWidget(self._chk_update_auto)
-        update_auto_note = plain_label(
-            "꺼도 안전 확인을 위해 한 번 접속합니다. 이 확인은 사용 중지 안내에만 쓰이고, 일반 새 버전 알림과 배너 정보는 인터넷에서 받지 않습니다.",
-            role="muted",
-            word_wrap=True,
+        self._section(lay, "화면과 시작")
+        self._theme_combo = self._combo((("밝게", THEME_LIGHT), ("어둡게", THEME_DARK)), self._on_theme_combo_changed)
+        self._field_row(lay, "설정 창 색", self._theme_combo)
+        self._chk_autostart = self._switch(lay, "Windows에 로그인하면 트레이에서 시작", self._on_autostart_toggled)
+        self._promo_combo = self._combo(
+            (("완전히 끝낼 때 한 번", PROMO_MODE_ON_EXIT), ("표시 안 함", PROMO_MODE_OFF)), self._save_promo_mode
         )
-        gl.addWidget(update_auto_note)
-        lay.addWidget(gen_card)
+        self._field_row(lay, "추천 도구 안내", self._promo_combo)
 
-        about_card = QFrame()
-        about_card.setObjectName("Card")
-        ab = QVBoxLayout(about_card)
-        ab.setContentsMargins(18, 16, 18, 16)
-        ab.setSpacing(8)
-
-        ab_row = QHBoxLayout()
-        ab_t = plain_label(f"{APP_NAME} v{APP_VERSION}", role="section")
-        ab_row.addWidget(ab_t)
-        ab_row.addStretch(1)
-
-        upd_btn = QPushButton("업데이트 확인")
-        upd_btn.clicked.connect(self.check_update_requested.emit)
-        ab_row.addWidget(upd_btn)
-
-        rel_btn = QPushButton("GitHub 릴리스 열기")
-        rel_btn.setProperty("variant", "ghost")
-        rel_btn.clicked.connect(lambda: open_safe_external_url(RELEASES_URL))
-        ab_row.addWidget(rel_btn)
-        ab.addLayout(ab_row)
-
-        ab_desc = plain_label(
-            "100% 무료·로컬 우선 Windows 유틸리티입니다. 로그인·결제·원격 수집이 없으며, "
-            "모든 설정은 내 PC(%APPDATA%\\SsakKimchi\\WindowSplit\\config.json)에만 저장됩니다.",
-            role="muted",
-            word_wrap=True,
+        self._section(lay, "정보")
+        self._note(
+            lay,
+            "무료로 쓰는 Windows 앱입니다. 로그인, 결제, 사용 기록 수집이 없고 설정은 이 PC의 "
+            "%APPDATA%\\SsakKimchi\\WindowSplit 폴더에만 저장합니다. "
+            "사용한 글꼴과 라이브러리의 라이선스는 설치 폴더의 LICENSES 폴더에 있습니다.",
         )
-        ab.addWidget(ab_desc)
-        lay.addWidget(about_card)
-
         lay.addStretch(1)
-        scroll.setWidget(host)
-        return scroll
+        return page
 
-    # ── 네비게이션 및 새로고침 ──
+    # ── 화면 이동 ──
     def _set_page_visual(self, index: int) -> None:
         index = max(0, min(3, int(index)))
         self._pages.setCurrentIndex(index)
-        icons = ["grid", "bolt", "snap", "settings"]
-        for i, btn in enumerate(self._nav_buttons):
-            active = i == index
-            btn.setProperty("active", "true" if active else "false")
-            if self._nav_mode != "top":
-                btn.setIcon(make_icon(icons[i], self._theme.accent if active else self._theme.muted, 17))
-            btn.style().unpolish(btn)
-            btn.style().polish(btn)
+        gear = self._gear_btn
+        gear.setProperty("active", "true" if index else "false")
+        gear.setToolTip("작업공간으로 돌아가기" if index else "설정")
+        gear.setAccessibleName(gear.toolTip())
+        gear.style().unpolish(gear)
+        gear.style().polish(gear)
+        self._sync_nav()
+        self._place_toast()
 
     def select_page(self, index: int) -> None:
         index = max(0, min(3, int(index)))
+        self.commit_pending_edits()
         self._set_page_visual(index)
         if not self._syncing and self._config.settings_page != index:
             self._config.settings_page = index
-            self.config_changed.emit()
+            self.window_state_changed.emit()
+
+    def _toggle_options(self) -> None:
+        self.select_page(PAGE_SLOT if self._pages.currentIndex() else PAGE_GENERAL)
+
+    def _open_tab(self, index: int) -> None:
+        self.select_page(index)
+        for page, target, btn in self._tab_buttons:
+            if page == index and target == index:
+                btn.setFocus()
+
+    def _open_slot(self, slot_id: int) -> None:
+        self.select_page(PAGE_SLOT)
+        self.select_slot(slot_id)
+
+    def toggle_large(self) -> None:
+        """허용된 가장 큰 크기와 원래 크기를 오간다 (최대 1280x900)."""
+        self._update_size_constraints()
+        size = self.maximumSize()
+        if self._normal_geometry is not None and self.size() == size:
+            self.setGeometry(self._normal_geometry)
+            self._normal_geometry = None
+            return
+        self._normal_geometry = QRect(self.geometry())
+        area = self.screen().availableGeometry()
+        center = self.geometry().center()
+        x = max(area.left(), min(center.x() - size.width() // 2, area.right() - size.width() + 1))
+        y = max(area.top(), min(center.y() - size.height() // 2, area.bottom() - size.height() + 1))
+        self.setGeometry(x, y, size.width(), size.height())
+
+    def keyPressEvent(self, event) -> None:
+        """대화상자가 아닌 창에서도 Enter 로 초점 있는 단추를 누를 수 있게 한다."""
+        btn = self.focusWidget()
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and isinstance(btn, QPushButton):
+            btn.showMenu() if btn.menu() is not None else btn.click()
+            return
+        super().keyPressEvent(event)
 
     def commit_pending_edits(self) -> None:
         """Enter나 초점 이동 전에 적어 둔 슬롯 이름을 지금 슬롯에 저장한다."""
@@ -742,6 +860,19 @@ class SettingsWindow(QMainWindow):
         undo_callback: Callable[[], None] | None = None,
     ) -> None:
         self._toast.show_message(message, is_warning=is_warning, undo_callback=undo_callback)
+        self._place_toast()
+
+    def _place_toast(self) -> None:
+        """알림은 아래 단추 줄 바로 위에 떠서 화면 배치를 밀지 않는다."""
+        if self._toast.isHidden():
+            return
+        area = self._pages.geometry()
+        self._toast.fit_width(min(520, area.width() - 32))
+        bottom = 84 if self._pages.currentIndex() == PAGE_SLOT else 20
+        self._toast.move(
+            area.x() + (area.width() - self._toast.width()) // 2, area.bottom() - bottom - self._toast.height()
+        )
+        self._toast.raise_()
 
     def refresh_all(
         self,
@@ -756,14 +887,11 @@ class SettingsWindow(QMainWindow):
             self._theme = theme
             self._topo = topology_key(monitors)
 
-            self._sidebar.setStyleSheet(
-                f"QFrame#Sidebar {{ background-color: {theme.bg_elevated}; border-right: 1px solid {theme.border}; }}"
-            )
-            self._toast.apply_theme(theme)
-
-            mon_lines = [m.display_label for m in monitors]
-            self._mon_summary_lbl.setText("\n".join(mon_lines) if mon_lines else "모니터 정보 없음")
-            self._slot_topo_badge.setText(f"현재 구성: {self._topo}")
+            self._apply_theme_to_parts(theme)
+            self._monitor_btn.setText(f"모니터 {len(monitors)}대")
+            self._monitor_menu.clear()
+            for line in [m.display_label for m in monitors] or ["모니터 정보를 불러오지 못했습니다"]:
+                self._monitor_menu.addAction(line)
 
             self._rb_running_only.setChecked(config.global_launch_policy == LAUNCH_POLICY_RUNNING_ONLY)
             self._rb_auto_launch.setChecked(config.global_launch_policy == LAUNCH_POLICY_AUTO_LAUNCH)
@@ -807,6 +935,23 @@ class SettingsWindow(QMainWindow):
             self._refresh_slot_view()
         finally:
             self._syncing = False
+
+    def _apply_theme_to_parts(self, theme: ThemeTokens) -> None:
+        for btn, name in self._header_buttons:
+            btn.setIcon(make_icon(name, theme.header_ink, 17))
+        for panel in (self._sidebar, self._top_nav):
+            panel.theme = theme
+            panel.update()
+        self._nav_title.setStyleSheet(f"color: {theme.header_ink};")
+        for btn in self._nav_buttons:
+            btn.theme = theme
+            btn.update()
+        for sw in self._switches:
+            sw.apply_theme(theme)
+        self._monitor_btn.setIcon(make_icon("down", theme.ink, 16))
+        self._slot_more_btn.setIcon(make_icon("more", theme.ink, 20))
+        self._ring.color = theme.focus
+        self._toast.apply_theme(theme)
 
     def _mark_hotkey_dirty(self, key: int, text: str) -> None:
         """적용 전에 입력 중인 단축키가 전체 설정 새로고침에 지워지지 않게 기억한다."""
@@ -875,12 +1020,13 @@ class SettingsWindow(QMainWindow):
     def resizeEvent(self, event) -> None:  # noqa: N802 - Qt override
         super().resizeEvent(event)
         self._geometry_save_timer.start()
-        self._update_nav_mode()
+        self._apply_responsive()
 
     def showEvent(self, event) -> None:  # noqa: N802 - Qt override
         super().showEvent(event)
         self._update_size_constraints()
-        self._update_nav_mode()
+        self._apply_responsive()
+        round_window_corners(int(self.winId()))
 
     def _update_size_constraints(self) -> None:
         """최대 크기는 중앙 상수와 현재 모니터 작업 영역 중 작은 쪽."""
@@ -895,12 +1041,56 @@ class SettingsWindow(QMainWindow):
             pass
         self.setMaximumSize(max_w, max_h)
 
-    # ── 적응형 탐색 (디자인 시안 6-split-window) ────────────────
-    def _update_nav_mode(self) -> None:
-        # 생성자 초기(resize 호출 시점)에는 탐색 위젯이 아직 없을 수 있다.
-        if not getattr(self, "_nav_buttons", None) or not hasattr(self, "_sidebar"):
+    # ── 창 크기에 맞춘 배치 (시안 6-split-window) ────────────────
+    def _apply_responsive(self) -> None:
+        # 생성자 초기(resize 호출 시점)에는 부품이 아직 없을 수 있다.
+        if not hasattr(self, "_grips"):
             return
-        w = self.width()
+        w, h = self.width(), self.height()
+        self._update_nav_mode()
+        self._grips.place()
+
+        top_nav = w < SETTINGS_NAV_TOP_WIDTH
+        low = h < (770 if top_nav else 755)
+        side = 15 if top_nav else _clamp(16, w * 0.024, 32)
+        top = 8 if top_nav else (14 if low else side)
+        self._work.setContentsMargins(side, top, side, 4)
+        self._preview_gap.setContentsMargins(0, 6 if low else 16, 0, 10 if low else 20)
+        self._monitor_canvas.setFixedHeight(preview_height(w, h))
+        font = ui_font(_clamp(28, w * 0.035, 44), 840, 94.5)
+        self._slot_name_edit.setFont(font)
+        self._slot_name_edit.setStyleSheet(f"font-size: {font.pixelSize()}px;")
+        self._slot_name_edit.setFixedHeight(QFontMetrics(font).height() + 4)  # 받침이 잘리지 않게
+        pad_y = 10 if low else 17
+        self._controls.setContentsMargins(side, pad_y, side, pad_y)
+        grow = QSizePolicy.Policy.Expanding if w < 530 else QSizePolicy.Policy.Preferred
+        for btn in (self._capture_btn, self._test_switch_btn):
+            btn.setSizePolicy(grow, QSizePolicy.Policy.Fixed)
+            scale = "mid" if top_nav else "bar"
+            if btn.property("scale") != scale:
+                btn.setProperty("scale", scale)
+                btn.style().unpolish(btn)
+                btn.style().polish(btn)
+        for index, stretch in enumerate((1, 0, 1) if w < 530 else (0, 1, 0)):
+            self._controls.setStretch(index, stretch)
+        for row in self._rows:
+            row.set_compact(top_nav, w < SETTINGS_NAV_NARROW_WIDTH)
+
+        for head in self._option_heads:
+            head.setContentsMargins(side, max(top, 12), side, 8)
+        for body in self._option_bodies:
+            body.setContentsMargins(side, 12, side, 20)
+        room = w if top_nav else w - self._sidebar.width()
+        cols = 1 if room < 480 else (2 if room < 780 else 3)
+        if self._hk_grid.property("cols") != cols:
+            self._hk_grid.setProperty("cols", cols)
+            for idx, (label, edit) in enumerate(self._hk_cells):
+                self._hk_grid.addWidget(label, idx // cols, (idx % cols) * 2)
+                self._hk_grid.addWidget(edit, idx // cols, (idx % cols) * 2 + 1)
+        self._place_toast()
+
+    def _update_nav_mode(self) -> None:
+        w, h = self.width(), self.height()
         if w < SETTINGS_NAV_TOP_WIDTH:
             mode = "top"
         elif w < SETTINGS_NAV_NARROW_WIDTH:
@@ -909,130 +1099,125 @@ class SettingsWindow(QMainWindow):
             mode = "full"
         if mode != self._nav_mode:
             self._set_nav_mode(mode)
+        button_h = 38 if mode == "top" or h < 670 else _clamp(40, h * 0.0685, 64)
+        if mode != "top":
+            self._sidebar.setFixedWidth(80 if mode == "narrow" else _clamp(200, w * 0.21, 264))
+            self._nav_title.setContentsMargins(14, 0, 14, 12)
+            self._side_layout.setContentsMargins(*((8, 14, 8, 8) if mode == "narrow" else (14, 18, 14, 12)))
+            title_h = 0 if mode == "narrow" else self._nav_title.sizeHint().height()
+            self._sidebar.art_top = 18 + title_h + button_h * 9
+            self._sidebar.update()
+        for btn in self._nav_buttons:
+            btn.setFixedHeight(button_h)
 
     def _set_nav_mode(self, mode: str) -> None:
-        """full: 240px 옆 메뉴 / narrow: 번호만 옆 메뉴 / top: 위쪽 가로 메뉴."""
+        """full: 번호와 이름 / narrow: 번호만 / top: 제목줄 아래 가로 번호."""
         self._nav_mode = mode
-        sb_layout = self._sidebar.layout()
+        focused = next((b for b in self._nav_buttons if b.hasFocus()), None)
+        for idx, btn in enumerate(self._nav_buttons):
+            self._side_layout.removeWidget(btn)
+            self._top_nav_layout.removeWidget(btn)
+            btn.plain = mode == "top"
+            if mode == "top":
+                self._top_nav_layout.addWidget(btn, 1)
+            else:
+                self._side_layout.insertWidget(1 + idx, btn)
+        self._nav_title.setVisible(mode == "full")
+        self._sidebar.setVisible(mode != "top")
+        self._top_nav.setVisible(mode == "top")
+        self._sync_nav()
+        if focused is not None:
+            focused.setFocus()
 
-        if mode == "top":
-            # 탐색 단추를 상단 가로 막대로 옮긴다
-            for idx, btn in enumerate(self._nav_buttons):
-                sb_layout.removeWidget(btn)
-                btn.setText(NAV_SHORT_LABELS[idx])
-                btn.setIcon(QIcon())
-                btn.setToolTip(self._nav_full_labels[idx])
-                self._top_nav_layout.addWidget(btn)
-            sb_layout.removeWidget(self._pad_btn)
-            self._pad_btn.setText("패드")
-            self._top_nav_layout.addWidget(self._pad_btn)
-            self._sidebar.hide()
-            self._top_nav.show()
-        else:
-            # 옆 메뉴 복귀
-            narrow = mode == "narrow"
-            for idx, btn in enumerate(self._nav_buttons):
-                if btn.parentWidget() is not self._sidebar:
-                    self._top_nav_layout.removeWidget(btn)
-                    sb_layout.insertWidget(2 + idx, btn)
-                btn.setText(f"{idx + 1}" if narrow else self._nav_full_labels[idx])
-                btn.setToolTip(self._nav_full_labels[idx] if narrow else "")
-            if self._pad_btn.parentWidget() is not self._sidebar:
-                self._top_nav_layout.removeWidget(self._pad_btn)
-                sb_layout.addWidget(self._pad_btn)
-            self._pad_btn.setText("패드" if narrow else "가상 패드 띄우기")
-            for lbl in self._brand_labels:
-                lbl.setVisible(not narrow)
-            self._mon_summary_card.setVisible(not narrow)
-            self._sidebar.setFixedWidth(64 if narrow else 240)
-            self._sidebar.show()
-            self._top_nav.hide()
-            self._set_page_visual(self._pages.currentIndex())
+    def _sync_nav(self) -> None:
+        on_slots = self._pages.currentIndex() == PAGE_SLOT
+        for btn in self._nav_buttons:
+            slot = self._config.get_slot(btn.slot_id)
+            filled = slot.active_rule_count(self._topo) > 0
+            btn.name = slot.name or (f"작업공간 {btn.slot_id}" if filled else "빈 공간")
+            btn.icon_key = slot.icon if filled else ""
+            btn.active = on_slots and btn.slot_id == self._selected_slot_id
+            full = self._nav_mode == "full"
+            btn.setText(btn.name if full else str(btn.slot_id))
+            btn.setToolTip("" if full else btn.name)
+            btn.setAccessibleName(f"{btn.slot_id}번 {btn.name}" + (", 지금 보는 작업공간" if btn.active else ""))
+            btn.update()
 
     def _refresh_slot_view(self) -> None:
-        self._syncing = True
+        was_syncing, self._syncing = self._syncing, True
         try:
-            for idx, btn in enumerate(self._slot_tab_btns, start=1):
-                slot = self._config.get_slot(idx)
-                cnt = slot.active_rule_count(self._topo)
-                short = (slot.name[:5] + "…") if len(slot.name) > 6 else (slot.name or f"슬롯{idx}")
-                btn.setText(f"{idx}. {short}" if cnt else f"{idx}")
-                is_sel = idx == self._selected_slot_id
-                btn.setProperty("variant", "primary" if is_sel else "")
-                btn.style().unpolish(btn)
-                btn.style().polish(btn)
-
+            self._sync_nav()
             slot = self._config.get_slot(self._selected_slot_id)
             rules = slot.rules_for_topology(self._topo)
+            self._monitor_canvas.set_message("" if rules else "현재 화면을 저장해 배치를 추가하세요")
             self._monitor_canvas.update_preview(self._monitors, rules, self._theme)
-
             if not self._slot_name_edit.isModified():  # 적는 중인 이름은 새로고침이 지우지 않는다
-                self._slot_name_edit.setText(slot.name)
-            ic_i = self._slot_icon_combo.findData(slot.icon)
-            if ic_i >= 0:
-                self._slot_icon_combo.setCurrentIndex(ic_i)
-            ac_i = self._slot_accent_combo.findData(slot.accent)
-            if ac_i >= 0:
-                self._slot_accent_combo.setCurrentIndex(ac_i)
+                if self._slot_name_edit.text() != slot.name:
+                    self._slot_name_edit.setText(slot.name)
+                    self._slot_name_edit.setCursorPosition(0)
+                self._slot_name_edit.setToolTip(f"{slot.name}\n눌러서 이름 바꾸기" if slot.name else "눌러서 이름 짓기")
 
-            has_rules = len(rules) > 0
-            self._test_switch_btn.setEnabled(has_rules)
-            self._clear_slot_btn.setEnabled(has_rules)
-            self._rules_stack.setCurrentIndex(1 if has_rules else 0)
-
-            self._rules_table.clearContents()
-            self._rules_table.setRowCount(0)
-            self._rules_table.setRowCount(len(rules))
-            for row_idx, rule in enumerate(rules):
-                app_text = rule.app_label
-                if rule.order_index > 0:
-                    app_text += f" (#{rule.order_index + 1})"
-                item_app = QTableWidgetItem(app_text)
-                item_app.setFlags(item_app.flags() & ~Qt.ItemFlag.ItemIsEditable)
-                item_app.setToolTip(rule.exe_path or rule.aumid or rule.exe_name)
-                self._rules_table.setItem(row_idx, 0, item_app)
-
-                pos_str = (
-                    f"모니터 {rule.monitor_index + 1} · "
-                    f"{round(rule.rect.x * 100)}%,{round(rule.rect.y * 100)}% "
-                    f"({round(rule.rect.w * 100)}×{round(rule.rect.h * 100)}%)"
-                )
-                item_pos = QTableWidgetItem(pos_str)
-                item_pos.setFlags(item_pos.flags() & ~Qt.ItemFlag.ItemIsEditable)
-                self._rules_table.setItem(row_idx, 1, item_pos)
-
-                title_edit = QLineEdit(rule.title_contains)
-                title_edit.setPlaceholderText("예: 타임라인")
-                title_edit.editingFinished.connect(
-                    lambda r_idx=row_idx, ed=title_edit: self._update_rule_title(r_idx, ed.text())
-                )
-                self._rules_table.setCellWidget(row_idx, 2, _wrap_cell_widget(title_edit, 6, 6))
-
-                pol_combo = QComboBox()
-                pol_combo.addItem("전역 기본값 따름", LAUNCH_POLICY_INHERIT)
-                pol_combo.addItem("켜진 것만 배치", LAUNCH_POLICY_RUNNING_ONLY)
-                pol_combo.addItem("꺼진 것도 자동 실행", LAUNCH_POLICY_AUTO_LAUNCH)
-                p_idx = pol_combo.findData(rule.launch_policy)
-                if p_idx >= 0:
-                    pol_combo.setCurrentIndex(p_idx)
-                pol_combo.currentIndexChanged.connect(
-                    lambda _i, r_idx=row_idx, cb=pol_combo: self._update_rule_policy(
-                        r_idx, str(cb.currentData())
-                    )
-                )
-                self._rules_table.setCellWidget(row_idx, 3, _wrap_cell_widget(pol_combo, 6, 6))
-
-                state_item = QTableWidgetItem("최대화" if rule.show_state == "maximized" else "일반")
-                state_item.setFlags(state_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-                self._rules_table.setItem(row_idx, 4, state_item)
-
-                del_btn = QPushButton("제거")
-                del_btn.setProperty("variant", "ghost")
-                del_btn.clicked.connect(lambda _c=False, r_idx=row_idx: self._delete_rule(r_idx))
-                self._rules_table.setCellWidget(row_idx, 5, _wrap_cell_widget(del_btn, 6, 6))
-                self._rules_table.setRowHeight(row_idx, 52)
+            has_rules = bool(rules)
+            self._rule_count.setText(f"{len(rules)}개" if has_rules else "")
+            self._empty_note.setVisible(not has_rules)
+            self._test_switch_btn.setVisible(has_rules)
+            # 빈 작업공간에서는 저장이 할 일이므로 주 단추로 바꾼다
+            t = self._theme
+            self._capture_btn.setProperty("variant", "line" if has_rules else "primary")
+            self._capture_btn.style().unpolish(self._capture_btn)
+            self._capture_btn.style().polish(self._capture_btn)
+            self._capture_btn.setIcon(make_icon("save", t.ink if has_rules else t.accent_ink, 20))
+            self._test_switch_btn.setIcon(make_icon("arrow", t.accent_ink, 20))
+            self._sync_rule_rows(slot, rules)
         finally:
-            self._syncing = False
+            self._syncing = was_syncing
+
+    def _sync_rule_rows(self, slot: WorkspaceSlot, rules: list[WindowRule]) -> None:
+        """같은 앱 목록이면 줄을 그대로 두고 값만 맞춘다 (키보드 초점이 사라지지 않게)."""
+        key = (slot.slot_id, self._theme.name, tuple(id(r) for r in rules))
+        if key == self._row_key and len(self._rows) == len(rules):
+            for row, rule in zip(self._rows, rules):
+                row.sync(rule)
+            return
+        self._row_key = key
+        _clear_layout(self._rows_layout)
+        self._rows = []
+        for idx, rule in enumerate(rules):
+            row = _RuleRow(rule, idx, self._theme)
+            row.policy_changed.connect(lambda value, i=idx: self._update_rule_policy(i, value))
+            row.title_requested.connect(lambda i=idx: self._ask_rule_title(i))
+            row.remove_requested.connect(lambda i=idx: self._delete_rule(i))
+            row.set_compact(self.width() < SETTINGS_NAV_TOP_WIDTH, self.width() < SETTINGS_NAV_NARROW_WIDTH)
+            self._rows_layout.addWidget(row)
+            self._rows_layout.addWidget(rule_line())
+            self._rows.append(row)
+
+    def _ask_rule_title(self, row_idx: int) -> None:
+        rules = self._config.get_slot(self._selected_slot_id).rules_for_topology(self._topo)
+        if not 0 <= row_idx < len(rules):
+            return
+        dlg = TextPromptDialog(
+            "제목으로 창 구분하기",
+            "같은 앱의 창이 여러 개일 때, 창 제목에 이 글이 들어간 창만 고릅니다. 비우면 제목을 따지지 않습니다.",
+            rules[row_idx].title_contains,
+            "예: 타임라인",
+            self._theme,
+            self,
+        )
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self._update_rule_title(row_idx, dlg.text())
+
+    def _set_slot_icon(self, key: str) -> None:
+        self._config.get_slot(self._selected_slot_id).icon = key
+        self._after_slot_edit()
+
+    def _set_slot_accent(self, color: str) -> None:
+        self._config.get_slot(self._selected_slot_id).accent = color
+        self._after_slot_edit()
+
+    def _after_slot_edit(self) -> None:
+        self.config_changed.emit()
+        self._refresh_slot_view()
 
     def _save_slot_meta(self) -> None:
         if self._syncing:
@@ -1040,10 +1225,7 @@ class SettingsWindow(QMainWindow):
         slot = self._config.get_slot(self._selected_slot_id)
         slot.name = self._slot_name_edit.text().strip()
         self._slot_name_edit.setModified(False)
-        slot.icon = str(self._slot_icon_combo.currentData() or "grid")
-        slot.accent = str(self._slot_accent_combo.currentData() or SLOT_ACCENTS[0][0])
-        self.config_changed.emit()
-        self._refresh_slot_view()
+        self._after_slot_edit()
 
     def _update_rule_title(self, row_idx: int, text: str) -> None:
         if self._syncing:
@@ -1052,7 +1234,7 @@ class SettingsWindow(QMainWindow):
         rules = slot.rules_for_topology(self._topo)
         if 0 <= row_idx < len(rules):
             rules[row_idx].title_contains = text.strip()
-            self.config_changed.emit()
+            self._after_slot_edit()
 
     def _update_rule_policy(self, row_idx: int, policy: str) -> None:
         if self._syncing:
@@ -1094,18 +1276,18 @@ class SettingsWindow(QMainWindow):
                 self.show_toast(f"'{removed.app_label}' 항목을 복원했습니다.")
 
             self.show_toast(
-                f"'{removed.app_label}' 항목을 슬롯에서 제거했습니다.",
+                f"'{removed.app_label}' 항목을 작업공간에서 제거했습니다.",
                 undo_callback=_undo,
             )
 
     def _confirm_clear_slot(self) -> None:
         slot = self._config.get_slot(self._selected_slot_id)
         topo = self._topo
-        slot_label = slot.name or f"슬롯 {slot.slot_id}"
+        slot_label = slot.name or f"작업공간 {slot.slot_id}"
         dlg = ConfirmDialog(
-            title=f"슬롯 {slot.slot_id} 비우기",
+            title=f"{slot.slot_id}번 작업공간 비우기",
             message=(
-                f"슬롯 {slot.slot_id}('{slot_label}')에서 어떤 배치를 삭제할까요?\n\n"
+                f"{slot.slot_id}번 작업공간('{slot_label}')에서 어떤 배치를 삭제할까요?\n\n"
                 f"기본은 현재 화면 구성({topo})의 배치만 삭제합니다. "
                 "다른 모니터 구성용으로 저장한 배치는 그대로 남습니다."
             ),
@@ -1121,9 +1303,9 @@ class SettingsWindow(QMainWindow):
 
         if dlg.alternative_chosen:
             confirm_all = ConfirmDialog(
-                title=f"슬롯 {slot.slot_id} 전체 삭제 확인",
+                title=f"{slot.slot_id}번 작업공간 전체 삭제 확인",
                 message=(
-                    f"정말 슬롯 {slot.slot_id}의 모든 모니터 구성 배치를 삭제할까요?\n"
+                    f"정말 {slot.slot_id}번 작업공간의 모든 모니터 구성 배치를 삭제할까요?\n"
                     "이 동작은 다른 화면 구성용 배치까지 모두 지우며 되돌릴 수 없습니다."
                 ),
                 confirm_label="모든 구성 삭제",
@@ -1139,7 +1321,7 @@ class SettingsWindow(QMainWindow):
             slot.name = ""
             self.config_changed.emit()
             self._refresh_slot_view()
-            self.show_toast(f"슬롯 {slot.slot_id}의 모든 화면 구성 배치({removed_count}개)를 비웠습니다.")
+            self.show_toast(f"{slot.slot_id}번 작업공간의 모든 화면 구성 배치({removed_count}개)를 비웠습니다.")
             return
 
         had_current = topo in slot.layouts_by_topology
@@ -1149,9 +1331,9 @@ class SettingsWindow(QMainWindow):
         self.config_changed.emit()
         self._refresh_slot_view()
         if had_current:
-            self.show_toast(f"슬롯 {slot.slot_id}의 현재 화면 구성 배치만 비웠습니다.")
+            self.show_toast(f"{slot.slot_id}번 작업공간의 현재 화면 구성 배치만 비웠습니다.")
         else:
-            self.show_toast(f"슬롯 {slot.slot_id}에는 현재 화면 구성 배치가 없습니다.")
+            self.show_toast(f"{slot.slot_id}번 작업공간에는 현재 화면 구성 배치가 없습니다.")
 
     def _save_policy_settings(self) -> None:
         if self._syncing:
@@ -1260,24 +1442,23 @@ class SettingsWindow(QMainWindow):
         self.show_toast("사용자 분할 템플릿을 삭제하고 기본 템플릿으로 바꿨습니다.", undo_callback=_undo)
 
     def _refresh_auto_place_table(self) -> None:
-        rules = self._config.auto_place_rules
-        self._auto_table.setRowCount(len(rules))
-        for idx, r in enumerate(rules):
-            item0 = QTableWidgetItem(f"{r.app_label} ({r.exe_name})")
-            item0.setFlags(item0.flags() & ~Qt.ItemFlag.ItemIsEditable)
-            self._auto_table.setItem(idx, 0, item0)
-            item1 = QTableWidgetItem(f"모니터 {r.monitor_index + 1}")
-            item1.setFlags(item1.flags() & ~Qt.ItemFlag.ItemIsEditable)
-            self._auto_table.setItem(idx, 1, item1)
-            area_str = f"{round(r.rect.x * 100)}%,{round(r.rect.y * 100)}% ({round(r.rect.w * 100)}×{round(r.rect.h * 100)}%)"
-            item2 = QTableWidgetItem(area_str)
-            item2.setFlags(item2.flags() & ~Qt.ItemFlag.ItemIsEditable)
-            self._auto_table.setItem(idx, 2, item2)
-            btn = QPushButton("삭제")
-            btn.setProperty("variant", "ghost")
+        _clear_layout(self._auto_list)
+        if not self._config.auto_place_rules:
+            self._auto_list.addWidget(plain_label("정해 둔 앱이 없습니다.", role="muted"))
+        for idx, r in enumerate(self._config.auto_place_rules):
+            row = QWidget()
+            lay = QHBoxLayout(row)
+            lay.setContentsMargins(0, 8, 0, 8)
+            lay.setSpacing(10)
+            name = ElideLabel(r.app_label, role="name")
+            name.setToolTip(r.exe_name)
+            lay.addWidget(name, 1)
+            lay.addWidget(plain_label(f"모니터 {r.monitor_index + 1} · {describe_rect(r.rect)}", role="muted"))
+            btn = icon_button("bin", f"{r.exe_name} 규칙 삭제", self._theme.ink)
             btn.clicked.connect(lambda _c=False, i=idx: self._remove_auto_place_rule(i))
-            self._auto_table.setCellWidget(idx, 3, _wrap_cell_widget(btn, 6, 4))
-            self._auto_table.setRowHeight(idx, 46)
+            lay.addWidget(btn)
+            self._auto_list.addWidget(row)
+            self._auto_list.addWidget(rule_line())
 
     def _add_auto_place_rule(self) -> None:
         exe = self._auto_exe_edit.text().strip()
