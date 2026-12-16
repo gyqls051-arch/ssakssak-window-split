@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
 
 from app.models import NormRect
 from app.ui.icons import make_icon
-from app.ui.theme import LIGHT_THEME, ThemeTokens, plain_label, ui_font
+from app.ui.theme import LIGHT_THEME, SCRIM, ThemeTokens, color, plain_label, ui_font
 
 
 def describe_rect(rect: NormRect, maximized: bool = False) -> str:
@@ -142,9 +142,9 @@ class Switch(QCheckBox):
         )
         on = self.isChecked()
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(t.accent if on else "#68666d"))
+        p.setBrush(QColor(t.point if on else t.switch_off))
         p.drawRoundedRect(box, 12.5, 12.5)
-        p.setBrush(QColor(t.accent_ink if on else "#ffffff"))
+        p.setBrush(QColor(t.point_ink if on else t.switch_knob))
         p.drawEllipse(QRectF(box.right() - 21 if on else box.left() + 4, box.top() + 4, 17, 17))
 
 
@@ -385,7 +385,7 @@ class SoftDialog(KeyboardFocusWindow, QDialog):
         card = self.card_rect()
         p.setPen(Qt.PenStyle.NoPen)
         for i in range(self.SHADOW - 4, 0, -2):
-            p.setBrush(QColor(0, 0, 0, 5))
+            p.setBrush(color(SCRIM, 5))
             p.drawRoundedRect(card.adjusted(-i, -i + 4, i, i + 3), self.RADIUS + i, self.RADIUS + i)
         p.setBrush(QColor(self.theme.bg))
         p.setPen(QPen(QColor(self.theme.line), 1.0))

@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import sys
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QFont, QFontDatabase
+from PySide6.QtGui import QColor, QFont, QFontDatabase
 from PySide6.QtWidgets import QLabel, QWidget
 
 from app.models import THEME_LIGHT
@@ -69,105 +70,167 @@ def ui_font(pixel_size: int = 15, weight: int = 560, spacing: float = 97.0) -> Q
 
 @dataclass(frozen=True)
 class ThemeTokens:
+    """화면에 쓰는 모든 색. 색을 바꿀 때는 아래 LIGHT_THEME 과 DARK_THEME 의 값만 고친다."""
+
     name: str
-    bg: str
+    # 바탕: 색 차이로만 나눈다
+    bg: str  # 본문
+    header: str  # 제목줄, 작업공간 목록, 알림 창 윗면
+    preview: str  # 모니터 그림의 바탕
     field: str  # 입력 칸
-    pill: str  # 보조 단추·드롭다운 면
+    pill: str  # 보조 단추, 드롭다운
     pill_hover: str
     line: str
     border_strong: str
+    # 글자
     ink: str
     muted: str
     faint: str  # 쓸 수 없는 단추의 글자
-    accent: str  # 주요 동작 단추
+    danger: str
+    # 주요 단추
+    accent: str
     accent_hover: str
     accent_ink: str
+    # 포인트 보라: 고른 것, 켜진 것, 초점선, 작은 표시에만 쓴다
+    point: str
+    point_ink: str
+    point_soft: str  # 화면만큼 큰 면을 골랐을 때의 옅은 바탕
     focus: str
-    header: str  # 제목줄과 작업공간 목록의 대표 면
-    header_ink: str
-    nav_on: str
-    nav_on_ink: str
+    # 작업공간 목록
+    nav_hover: str
     nav_badge: str
-    nav_badge_ink: str
-    preview: str
-    preview_ink: str
+    # 모니터 그림. 앱 목록의 표시도 window_colors 를 같이 쓴다
     monitor: str
+    monitor_ink: str
+    window_colors: tuple[str, ...]
+    window_ink: str
+    switch_off: str
+    switch_knob: str
     toast: str
     toast_ink: str
-    danger: str
+    # 패드
+    pad_bg: str
+    pad_edge: str  # 바탕화면과 패드를 가르는 1px 테두리
+    pad_key: str
+    pad_key_hover: str
+    pad_ink: str
 
 
 LIGHT_THEME = ThemeTokens(
     name="light",
-    bg="#faf9f4",
+    bg="#ffffff",
+    header="#f5f3ee",
+    preview="#f5f3ee",
     field="#ffffff",
-    pill="#ebeae5",
-    pill_hover="#dddcd6",
-    line="#dddcd8",
-    border_strong="#939095",
-    ink="#19181e",
-    muted="#615f66",
-    faint="#8d8b90",
-    accent="#19181e",
-    accent_hover="#34323c",
-    accent_ink="#ffffff",
-    focus="#4934c7",
-    header="#bba4ff",
-    header_ink="#19181e",
-    nav_on="#211933",
-    nav_on_ink="#ffffff",
-    nav_badge="#d5c8ff",
-    nav_badge_ink="#231646",
-    preview="#e6deff",
-    preview_ink="#403662",
-    monitor="#302947",
-    toast="#19181e",
-    toast_ink="#ffffff",
+    pill="#f0eee8",
+    pill_hover="#e5e2da",
+    line="#eceae4",
+    border_strong="#908d86",
+    ink="#1d1c1e",
+    muted="#64615b",
+    faint="#94918a",
     danger="#ad2524",
+    accent="#1d1c1e",
+    accent_hover="#3a383b",
+    accent_ink="#ffffff",
+    point="#7b68c4",
+    point_ink="#ffffff",
+    point_soft="#eeebf7",
+    focus="#7b68c4",
+    nav_hover="#eae7df",
+    nav_badge="#ffffff",
+    monitor="#38363a",
+    monitor_ink="#ffffff",
+    window_colors=("#c3d5e6", "#efdda8", "#bfdccd", "#eec9b0", "#ecc9ce", "#b9d8d9", "#d9d3c5"),
+    window_ink="#1d1c1e",
+    switch_off="#8d8a83",
+    switch_knob="#ffffff",
+    toast="#1d1c1e",
+    toast_ink="#ffffff",
+    pad_bg="#ffffff",
+    pad_edge="#bdbab2",
+    pad_key="#f3f1ec",
+    pad_key_hover="#e5e2da",
+    pad_ink="#1d1c1e",
 )
 
-# 시안은 밝은 화면만 있다. 어두운 화면은 패드의 색(#211f2b·#3b384a·#bba4ff)에서 가져왔다.
 DARK_THEME = ThemeTokens(
     name="dark",
-    bg="#18161f",
-    field="#211f2b",
-    pill="#302d3c",
-    pill_hover="#3f3b4e",
-    line="#353241",
-    border_strong="#7d788f",
-    ink="#faf8ff",
-    muted="#b9b5c6",
-    faint="#7d788f",
-    accent="#bba4ff",
-    accent_hover="#cdbcff",
-    accent_ink="#191329",
-    focus="#f1cdff",
-    header="#2b2540",
-    header_ink="#faf8ff",
-    nav_on="#bba4ff",
-    nav_on_ink="#191329",
-    nav_badge="#443c5f",
-    nav_badge_ink="#faf8ff",
-    preview="#2b2540",
-    preview_ink="#d5cfe6",
-    monitor="#0f0d16",
-    toast="#faf8ff",
-    toast_ink="#191329",
+    bg="#1b1b1d",
+    header="#242426",
+    preview="#242426",
+    field="#242426",
+    pill="#303033",
+    pill_hover="#3d3d41",
+    line="#2d2d30",
+    border_strong="#7c7b80",
+    ink="#f4f3f1",
+    muted="#b4b2ae",
+    faint="#7c7b80",
     danger="#ffb0a8",
+    accent="#f4f3f1",
+    accent_hover="#dcdad6",
+    accent_ink="#1b1b1d",
+    point="#a797e0",
+    point_ink="#1b1b1d",
+    point_soft="#35323f",
+    focus="#b9abea",
+    nav_hover="#303033",
+    nav_badge="#38383c",
+    monitor="#0f0f10",
+    monitor_ink="#f4f3f1",
+    window_colors=("#93a9be", "#c7b47c", "#8fb3a0", "#c69d83", "#c49da3", "#8aafb1", "#aea898"),
+    window_ink="#1b1b1d",
+    switch_off="#7c7b80",
+    switch_knob="#f4f3f1",
+    toast="#f4f3f1",
+    toast_ink="#1b1b1d",
+    pad_bg="#1f1f21",
+    pad_edge="#5c5c61",
+    pad_key="#333336",
+    pad_key_hover="#47474b",
+    pad_ink="#f4f3f1",
 )
 
-# 패드는 화면 테마와 상관없이 늘 어두운 면을 쓴다 (시안 7-split-pad)
-PAD_BG = "#211f2b"
-PAD_KEY = "#3b384a"
-PAD_INK = "#faf8ff"
-PAD_KEY_HOVER = "#e4dcff"
-PAD_HOVER_INK = "#20192d"
-PAD_ACTIVE = "#bba4ff"
-PAD_ACTIVE_INK = "#191329"
+# 화면 위에 겹치는 검은 막 (투명도는 쓰는 곳에서 정한다)
+SCRIM = "#000000"
 
-# 미리보기의 창과 앱 목록의 표시가 같은 색을 쓴다
-WINDOW_COLORS = ("#b7a3ff", "#ffce5c", "#8ce0c3", "#ff9d6a", "#aadaff", "#f8a5b1", "#f2bbff")
-WINDOW_INK = "#19181e"
+
+def color(value: str, alpha: int = 255) -> QColor:
+    made = QColor(value)
+    made.setAlpha(alpha)
+    return made
+
+
+def contrast(a: str, b: str) -> float:
+    """두 색의 밝기 대비 (WCAG). 글자는 4.5, 그림과 표시는 3 이상이어야 한다."""
+
+    def light(value: str) -> float:
+        rgb = QColor(value)
+        parts = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+                 for c in (rgb.redF(), rgb.greenF(), rgb.blueF())]
+        return 0.2126 * parts[0] + 0.7152 * parts[1] + 0.0722 * parts[2]
+
+    hi, lo = sorted((light(a), light(b)), reverse=True)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+@lru_cache(maxsize=256)
+def mark_color(value: str, ground: str) -> str:
+    """사용자가 고른 작업공간 색을 바탕 위에서 보일 만큼만(대비 3) 어둡게 하거나 밝게 한다."""
+    made = QColor(value)
+    if not made.isValid() or contrast(value, ground) >= 3.0:
+        return value
+    darker = QColor(ground).lightnessF() > 0.5
+    if darker:  # 옅은 색을 그대로 어둡게 하면 형광색이 되므로 채도도 같이 낮춘다
+        h, s, l, _a = made.getHslF()
+        made = QColor.fromHslF(max(0.0, h), s * 0.6, l)
+    for _ in range(40):
+        if contrast(made.name(), ground) >= 3.0:
+            break
+        h, s, l, _a = made.getHslF()
+        made = QColor.fromHslF(max(0.0, h), s, max(0.0, l - 0.02) if darker else min(1.0, l + 0.02))
+    return made.name()
 
 
 def get_theme(theme_name: str) -> ThemeTokens:
@@ -176,15 +239,14 @@ def get_theme(theme_name: str) -> ThemeTokens:
 
 def build_stylesheet(t: ThemeTokens) -> str:
     """싹싹김치 공통 규칙(글자·단추·입력·목록·대화상자)을 담은 전역 QSS."""
-    light = t.name == "light"
-    check_svg = asset_path("check_white.svg" if light else "check_dark.svg")
-    chevron_svg = asset_path("chevron_down_light.svg" if light else "chevron_down_dark.svg")
+    check_svg = asset_path("check_white.svg" if t.point_ink == "#ffffff" else "check_dark.svg")
+    chevron_svg = asset_path("chevron_down_light.svg" if t.name == "light" else "chevron_down_dark.svg")
     return f"""
     * {{
         font-family: "{_RESOLVED_FONT_FAMILY}", "Malgun Gothic";
         color: {t.ink};
-        selection-background-color: {PAD_ACTIVE};
-        selection-color: {PAD_ACTIVE_INK};
+        selection-background-color: {t.point};
+        selection-color: {t.point_ink};
         outline: none;
     }}
     QWidget#RootSurface {{ background-color: {t.bg}; }}
@@ -236,10 +298,10 @@ def build_stylesheet(t: ThemeTokens) -> str:
     }}
 
     QWidget#Header {{ background-color: {t.header}; }}
-    QWidget#Header QLabel {{ color: {t.header_ink}; font-size: 15px; font-weight: 780; }}
+    QWidget#Header QLabel {{ font-size: 15px; font-weight: 780; }}
     QWidget#Header QPushButton {{ background-color: transparent; border-radius: 12px; padding: 0; min-height: 36px; }}
-    QWidget#Header QPushButton:hover {{ background-color: {t.nav_badge}; }}
-    QWidget#Header QPushButton[active="true"] {{ background-color: {t.nav_badge}; }}
+    QWidget#Header QPushButton:hover {{ background-color: {t.pill_hover}; }}
+    QWidget#Header QPushButton[active="true"] {{ background-color: {t.pill_hover}; }}
 
     QLineEdit, QComboBox, QDoubleSpinBox, QPlainTextEdit {{
         background-color: {t.field}; border: 1px solid {t.border_strong}; border-radius: 15px;
@@ -276,16 +338,16 @@ def build_stylesheet(t: ThemeTokens) -> str:
         width: 18px; height: 18px; border-radius: 6px; border: 1px solid {t.border_strong}; background-color: {t.field};
     }}
     QCheckBox::indicator:checked {{
-        background-color: {t.accent}; border-color: {t.accent}; image: url("{check_svg}");
+        background-color: {t.point}; border-color: {t.point}; image: url("{check_svg}");
     }}
     QRadioButton::indicator {{
         width: 18px; height: 18px; border-radius: 10px; border: 1px solid {t.border_strong}; background-color: {t.field};
     }}
     QRadioButton::indicator:checked {{
-        width: 8px; height: 8px; border: 6px solid {t.accent}; border-radius: 10px; background-color: {t.accent_ink};
+        width: 8px; height: 8px; border: 6px solid {t.point}; border-radius: 10px; background-color: {t.point_ink};
     }}
     QProgressBar {{ background-color: {t.pill_hover}; border: none; border-radius: 4px; min-height: 8px; max-height: 8px; }}
-    QProgressBar::chunk {{ background-color: {t.accent}; border-radius: 4px; }}
+    QProgressBar::chunk {{ background-color: {t.point}; border-radius: 4px; }}
 
     QScrollArea, QScrollArea > QWidget > QWidget {{ border: none; background: transparent; }}
     QScrollBar:vertical {{ background: transparent; width: 10px; margin: 2px; }}
@@ -303,7 +365,7 @@ def build_stylesheet(t: ThemeTokens) -> str:
     QMenu::icon {{ padding-left: 10px; }}
     QMenu::separator {{ height: 1px; background: {t.line}; margin: 6px 8px; }}
     QToolTip {{
-        background-color: #ffffff; color: #18141f; border: 1px solid #d4d2ca; padding: 5px 9px;
+        background-color: {t.field}; color: {t.ink}; border: 1px solid {t.border_strong}; padding: 5px 9px;
         font-size: 13px; font-weight: 700;
     }}
     """

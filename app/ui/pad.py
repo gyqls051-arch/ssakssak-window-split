@@ -24,17 +24,7 @@ from app.ui.pad_layout import (
 )
 from app.ui.dialogs import ToastOverlay
 from app.ui.icons import draw_vector_icon, make_app_icon, make_icon
-from app.ui.theme import (
-    PAD_ACTIVE,
-    PAD_ACTIVE_INK,
-    PAD_BG,
-    PAD_HOVER_INK,
-    PAD_INK,
-    PAD_KEY,
-    PAD_KEY_HOVER,
-    ThemeTokens,
-    ui_font,
-)
+from app.ui.theme import LIGHT_THEME, SCRIM, ThemeTokens, color, mark_color, ui_font
 
 
 class PadKey(QPushButton):
@@ -68,12 +58,12 @@ class PadKey(QPushButton):
         super().focusInEvent(event)
 
     def paint_key(self, p: QPainter, fill: str) -> None:
-        """둥근 칸 하나. 키보드 초점이 있으면 흰 선을 두르고 칸을 그만큼 줄인다."""
+        """둥근 칸 하나. 키보드 초점이 있으면 초점선을 두르고 칸을 그만큼 줄인다."""
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         radius = max(9.0, min(min(self.window().width(), self.window().height()) * 0.06, 22.0))
         rect = QRectF(self.rect())
         if self.hasFocus() and self._keyboard_focus:
-            p.setPen(QPen(QColor("#ffffff"), 2.0))
+            p.setPen(QPen(QColor(self.theme_now().focus), 2.0))
             p.drawRoundedRect(rect.adjusted(1, 1, -1, -1), radius, radius)
             rect.adjust(4, 4, -4, -4)
             radius = max(5.0, radius - 4)
@@ -82,6 +72,10 @@ class PadKey(QPushButton):
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QColor(fill))
         p.drawRoundedRect(rect, radius, radius)
+
+    def theme_now(self) -> ThemeTokens:
+        pad = self._pad()
+        return pad._theme if pad is not None else LIGHT_THEME
 
     def _pad(self) -> "VirtualPadWindow | None":
         win = self.window()
@@ -140,11 +134,11 @@ class _MoreKey(PadKey):
 
     def paintEvent(self, _event) -> None:
         p = QPainter(self)
-        self.paint_key(p, PAD_KEY_HOVER if self._hovered else PAD_KEY)
-        ink = PAD_HOVER_INK if self._hovered else PAD_INK
+        t = self.theme_now()
+        self.paint_key(p, t.pad_key_hover if self._hovered else t.pad_key)
         box = QRect(0, 0, 20, 20)
         box.moveCenter(self.rect().center())
-        make_icon("more", ink, 20).paint(p, box)
+        make_icon("more", t.pad_ink, 20).paint(p, box)
 
 
 class _FoldKey(PadKey):
@@ -153,14 +147,14 @@ class _FoldKey(PadKey):
     def paintEvent(self, _event) -> None:
         p = QPainter(self)
         # 아이콘 둘레의 투명한 곳도 잡고 끌 수 있게 눈에 안 보이는 바탕을 깐다
-        p.fillRect(self.rect(), QColor(0, 0, 0, 1))
+        p.fillRect(self.rect(), color(SCRIM, 1))
         side = min(self.width(), self.height())
         box = QRect(0, 0, side, side)
         box.moveCenter(self.rect().center())
         make_app_icon().paint(p, box)
         if self.hasFocus() and self._keyboard_focus:
             p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-            p.setPen(QPen(QColor("#ffffff"), 2.0))
+            p.setPen(QPen(QColor(self.theme_now().focus), 2.0))
             p.drawRoundedRect(QRectF(box).adjusted(1, 1, -1, -1), side * 0.24, side * 0.24)
 
 
@@ -270,12 +264,11 @@ class PadSlotButton(PadKey):
     def paintEvent(self, _event) -> None:
         p = QPainter(self)
         empty = self._slot.active_rule_count(self._topology_key) == 0
+        t = self._theme
         if self._is_active:
-            fill, ink = PAD_ACTIVE, PAD_ACTIVE_INK
-        elif self._hovered:
-            fill, ink = PAD_KEY_HOVER, PAD_HOVER_INK
+            fill, ink = t.point, t.point_ink
         else:
-            fill, ink = PAD_KEY, PAD_INK
+            fill, ink = (t.pad_key_hover if self._hovered else t.pad_key), t.pad_ink
         self.paint_key(p, fill)
 
         w, h = float(self.width()), float(self.height())
@@ -293,7 +286,7 @@ class PadSlotButton(PadKey):
         p.drawText(
             QRectF(0, top - num * 0.25, w, num * 1.5), Qt.AlignmentFlag.AlignCenter, str(self._slot.slot_id)
         )
-        accent = QColor(self._slot.accent or PAD_ACTIVE)
+        mark = QColor(ink if self._is_active else mark_color(self._slot.accent or t.point, fill))
         if label:
             p.setFont(ui_font(size, 710, 96.0))
             room = w - 12
@@ -301,18 +294,17 @@ class PadSlotButton(PadKey):
             p.drawText(QRectF(6, top + num + 2, room, size * 1.5), Qt.AlignmentFlag.AlignCenter, text)
             if not empty and min(w, h) >= 112:
                 side = min(24.0, w * 0.15)
-                on_dark = not self._is_active and not self._hovered
                 box = QRectF(w - side - 12, 12, side, side)
-                draw_vector_icon(p, self._slot.icon, box, accent if on_dark else QColor(ink), 1.8)
+                draw_vector_icon(p, self._slot.icon, box, mark, 1.8)
         elif not empty:
             bar = QRectF(w * 0.385, h * 0.94 - 4, w * 0.23, 4)
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(ink) if self._is_active else accent)
+            p.setBrush(mark)
             p.drawRoundedRect(bar, 2, 2)
 
 
 class VirtualPadWindow(QWidget):
-    """패드 창. 모양은 설정 창 색과 상관없이 늘 어둡다."""
+    """패드 창. 밝은 색 설정에서는 희고 어두운 색 설정에서는 검다."""
 
     slot_switch_requested = Signal(int)
     slot_capture_requested = Signal(int)
@@ -660,9 +652,9 @@ class VirtualPadWindow(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         radius = max(14.0, min(min(self.width(), self.height()) * 0.08, 32.0))
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(PAD_BG))
-        p.drawRoundedRect(QRectF(self.rect()), radius, radius)
+        p.setPen(QPen(QColor(self._theme.pad_edge), 1.0))
+        p.setBrush(QColor(self._theme.pad_bg))
+        p.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), radius, radius)
 
     def _relayout(self) -> None:
         """현재 창 크기에 맞춰 접힘 여부를 정하고 칸을 다시 놓는다."""

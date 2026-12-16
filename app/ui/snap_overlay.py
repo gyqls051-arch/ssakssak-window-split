@@ -8,7 +8,7 @@ from PySide6.QtWidgets import QWidget
 
 from app.models import MonitorInfo, PixelRect, SnapTemplate
 from app.monitor import rects_differ_significantly
-from app.ui.theme import PAD_BG, PAD_INK, ThemeTokens, ui_font
+from app.ui.theme import SCRIM, ThemeTokens, color, ui_font
 from app.win32_api import IS_WINDOWS, get_window_physical_rect, set_window_physical_rect
 
 
@@ -162,7 +162,7 @@ class SnapOverlayWindow(QWidget):
         h = float(self.height())
         outer_gap = 10.0
 
-        painter.fillRect(self.rect(), QColor(21, 18, 31, 85))
+        painter.fillRect(self.rect(), color(SCRIM, 85))
 
         t = self._theme
         accent = QColor(t.accent)
@@ -182,9 +182,8 @@ class SnapOverlayWindow(QWidget):
 
             is_active = idx == self._active_zone_idx
             if is_active:
-                fill = QColor(t.header)
-                fill.setAlpha(225)
-                pen = QPen(QColor(t.bg), 3.0)
+                fill = color(t.point_soft, 240)
+                pen = QPen(QColor(t.point), 5.0)
             else:
                 fill = card_fill
                 pen = QPen(border_idle, 1.8, Qt.PenStyle.DashLine)
@@ -198,12 +197,12 @@ class SnapOverlayWindow(QWidget):
             by = rect.center().y() - 38.0
             badge_rect = QRectF(bx, by, badge_w, badge_h)
             painter.setPen(Qt.PenStyle.NoPen)
-            ink = QColor(t.header_ink if is_active else t.ink)
-            painter.setBrush(QColor(t.header_ink) if is_active else accent)
+            ink = QColor(t.ink)
+            painter.setBrush(QColor(t.point) if is_active else accent)
             painter.drawRoundedRect(badge_rect, 11.0, 11.0)
 
             painter.setFont(ui_font(18, 760))
-            painter.setPen(QColor(t.header) if is_active else QColor(t.accent_ink))
+            painter.setPen(QColor(t.point_ink if is_active else t.accent_ink))
             painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, str(idx + 1))
 
             painter.setFont(ui_font(20, 760))
@@ -221,10 +220,10 @@ class SnapOverlayWindow(QWidget):
         pill_w = min(600.0, w - 40.0)
         pill_rect = QRectF((w - pill_w) / 2.0, 18.0, pill_w, 44.0)
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(PAD_BG))
+        painter.setBrush(QColor(t.toast))
         painter.drawRoundedRect(pill_rect, 18.0, 18.0)
         painter.setFont(ui_font(15, 710))
-        painter.setPen(QColor(PAD_INK))
+        painter.setPen(QColor(t.toast_ink))
         hint = f"{self._template.name} · 마우스를 놓으면 붙고 Esc를 누르면 취소됩니다"
         painter.drawText(pill_rect, Qt.AlignmentFlag.AlignCenter, hint)
         painter.end()

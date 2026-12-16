@@ -60,7 +60,7 @@ from app.monitor import topology_key
 from app.ui.capture_dialog import MonitorPreviewCanvas
 from app.ui.dialogs import ConfirmDialog, ToastOverlay, open_safe_external_url
 from app.ui.icons import character_pixmap, color_icon, draw_vector_icon, make_app_icon, make_icon
-from app.ui.theme import WINDOW_COLORS, WINDOW_INK, ThemeTokens, plain_label, ui_font
+from app.ui.theme import ThemeTokens, plain_label, ui_font
 from app.ui.widgets import (
     EdgeGrips,
     ElideLabel,
@@ -132,22 +132,19 @@ class _NavButton(QPushButton):
         p.setPen(Qt.PenStyle.NoPen)
         radius = 16.0 if h >= 44 else 12.0
         if self.active or self.underMouse():
-            fill = QColor(t.nav_on if self.active else t.nav_badge)
-            if not self.active:
-                fill.setAlpha(130)
-            p.setBrush(fill)
+            p.setBrush(QColor(t.point if self.active else t.nav_hover))
             p.drawRoundedRect(QRectF(0, 0, w, h), radius, radius)
         side = min(32, h - 6, w - 6)
         badge = QRectF(12 if wide else (w - side) / 2, (h - side) / 2, side, side)
-        if self.active or not self.plain:
-            p.setBrush(QColor((t.header if t.name == "light" else t.monitor) if self.active else t.nav_badge))
+        if not self.plain:
+            p.setBrush(QColor(t.point_ink if self.active else t.nav_badge))
             p.drawRoundedRect(badge, 10.0, 10.0)
-        p.setPen(QColor(t.nav_badge_ink))
+        p.setPen(QColor(t.ink if not self.active else t.point_ink if self.plain else t.point))
         p.setFont(ui_font(17, 760))
         p.drawText(badge, Qt.AlignmentFlag.AlignCenter, str(self.slot_id))
         if not wide:
             return
-        ink = QColor(t.nav_on_ink if self.active else t.header_ink)
+        ink = QColor(t.point_ink if self.active else t.ink)
         right = w - 12.0
         if self.icon_key and w > 190:
             draw_vector_icon(p, self.icon_key, QRectF(right - 18, (h - 18) / 2, 18, 18), ink, 1.7)
@@ -181,7 +178,7 @@ class _NameEdit(QLineEdit):
 
 
 class _NavPanel(QWidget):
-    """보라색 작업공간 목록. 아래에 자리가 남으면 캐릭터를 보여 준다."""
+    """작업공간 목록. 아래에 자리가 남으면 캐릭터를 보여 준다."""
 
     def __init__(self, theme: ThemeTokens) -> None:
         super().__init__()
@@ -225,14 +222,16 @@ class _RuleRow(QWidget):
 
     policy_changed = Signal(str)
     title_requested = Signal()
+    picked = Signal()
     remove_requested = Signal()
 
     def __init__(self, rule: WindowRule, index: int, theme: ThemeTokens) -> None:
         super().__init__()
         self._compact: bool | None = None
         label = rule.app_label + (f" #{rule.order_index + 1}" if rule.order_index > 0 else "")
-        color = WINDOW_COLORS[index % len(WINDOW_COLORS)]
-        self._mark_style = f"background: {color}; color: {WINDOW_INK}; font-size: 14px; font-weight: 760;"
+        self._theme = theme
+        self._color = theme.window_colors[index % len(theme.window_colors)]
+        self._picked = False
         self._is_folder = rule.exe_name.lower() == "explorer.exe"
         self._mark = QLabel()
         self._mark.setTextFormat(Qt.TextFormat.PlainText)
@@ -269,6 +268,28 @@ class _RuleRow(QWidget):
         self.policy.setCurrentIndex(max(0, self.policy.findData(rule.launch_policy)))
         self.policy.blockSignals(old)
 
+    def set_picked(self, on: bool) -> None:
+        """모니터 그림에서 고른 창과 같은 색으로 표시한다."""
+        if on != self._picked:
+            self._picked = on
+            self._paint_mark()
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.picked.emit()
+        super().mousePressEvent(event)
+
+    def _paint_mark(self) -> None:
+        t, on = self._theme, self._picked
+        ink = t.point_ink if on else t.window_ink
+        self._mark.setStyleSheet(
+            f"background: {t.point if on else self._color}; color: {ink}; font-size: 14px; font-weight: 760;"
+            f" border-radius: {8 if self._compact else 11}px;"
+        )
+        if self._is_folder:
+            side = 18 if self._compact else 20
+            self._mark.setPixmap(make_icon("folder", ink, side).pixmap(side, side))
+
     def set_compact(self, compact: bool, narrow: bool) -> None:
         g = self._grid
         self.policy.setFixedWidth(168 if compact else (165 if narrow else 192))
@@ -277,10 +298,7 @@ class _RuleRow(QWidget):
         self._compact = compact
         size = 26 if compact else 34
         self._mark.setFixedSize(size, size)
-        self._mark.setStyleSheet(self._mark_style + f" border-radius: {8 if compact else 11}px;")
-        if self._is_folder:
-            side = 18 if compact else 20
-            self._mark.setPixmap(make_icon("folder", WINDOW_INK, side).pixmap(side, side))
+        self._paint_mark()
         parts = (self._mark, self._name, self._pos, self.policy, self.more)
         for w in parts:
             g.removeWidget(w)
@@ -405,7 +423,7 @@ class SettingsWindow(KeyboardFocusWindow, QMainWindow):
         self._geometry_save_timer.stop()
 
     def _build_header(self) -> QWidget:
-        ink = self._theme.header_ink
+        ink = self._theme.ink
         header = _Header()
         lay = QHBoxLayout(header)
         lay.setContentsMargins(14, 0, 6, 0)
@@ -474,6 +492,7 @@ class SettingsWindow(KeyboardFocusWindow, QMainWindow):
         self._work.addLayout(head)
 
         self._monitor_canvas = MonitorPreviewCanvas(self._monitors, [], self._theme)
+        self._monitor_canvas.window_clicked.connect(self._pick_window)
         self._preview_gap = QVBoxLayout()
         self._preview_gap.addWidget(self._monitor_canvas)
         self._work.addLayout(self._preview_gap)
@@ -938,11 +957,11 @@ class SettingsWindow(KeyboardFocusWindow, QMainWindow):
 
     def _apply_theme_to_parts(self, theme: ThemeTokens) -> None:
         for btn, name in self._header_buttons:
-            btn.setIcon(make_icon(name, theme.header_ink, 17))
+            btn.setIcon(make_icon(name, theme.ink, 17))
         for panel in (self._sidebar, self._top_nav):
             panel.theme = theme
             panel.update()
-        self._nav_title.setStyleSheet(f"color: {theme.header_ink};")
+        self._nav_title.setStyleSheet(f"color: {theme.ink};")
         for btn in self._nav_buttons:
             btn.theme = theme
             btn.update()
@@ -1190,7 +1209,21 @@ class SettingsWindow(KeyboardFocusWindow, QMainWindow):
             row.set_compact(self.width() < SETTINGS_NAV_TOP_WIDTH, self.width() < SETTINGS_NAV_NARROW_WIDTH)
             self._rows_layout.addWidget(row)
             self._rows_layout.addWidget(rule_line())
+            row.picked.connect(lambda i=idx: self._pick_window(i))
             self._rows.append(row)
+        self._pick_window(0)
+
+    def _pick_window(self, index: int) -> None:
+        """목록이나 모니터 그림에서 누른 창 하나를 양쪽에서 같이 표시한다."""
+        for i, row in enumerate(self._rows):
+            row.set_picked(i == index)
+        self._monitor_canvas.set_picked(index)
+
+    def _on_focus_changed(self, old, new) -> None:
+        super()._on_focus_changed(old, new)
+        for i, row in enumerate(self._rows):
+            if new is not None and row.isAncestorOf(new):
+                self._pick_window(i)
 
     def _ask_rule_title(self, row_idx: int) -> None:
         rules = self._config.get_slot(self._selected_slot_id).rules_for_topology(self._topo)
