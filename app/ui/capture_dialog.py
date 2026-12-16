@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from typing import Callable
 
-from PySide6.QtCore import QRectF, Qt
+from PySide6.QtCore import QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -31,12 +31,14 @@ from app.monitor import find_monitor_for_rect, pixel_to_norm, resolve_target_mon
 from app.switcher import capture_windows_to_rules
 from app.ui.dialogs import ConfirmDialog
 from app.ui.icons import color_icon, make_icon
-from app.ui.theme import WINDOW_COLORS, WINDOW_INK, ThemeTokens, plain_label, ui_font
+from app.ui.theme import ThemeTokens, plain_label, ui_font
 from app.ui.widgets import ElideLabel, QuietCombo, SoftDialog, describe_rect, icon_button, rule_line
 
 
 class MonitorPreviewCanvas(QWidget):
-    """모니터와 창 배치를 실제 비율로 보여 주는 미리보기."""
+    """모니터와 창 배치를 실제 비율로 보여 주는 미리보기. 고른 창만 포인트 색으로 칠한다."""
+
+    window_clicked = Signal(int)
 
     def __init__(
         self,
@@ -50,8 +52,22 @@ class MonitorPreviewCanvas(QWidget):
         self._rules = rules
         self._theme = theme
         self._message = ""
+        self._picked = -1
+        self._boxes: list[tuple[int, QRectF]] = []
         self.setMinimumHeight(110)
         self.setAccessibleName("모니터 배치 미리보기")
+
+    def set_picked(self, index: int) -> None:
+        self._picked = index
+        self.update()
+
+    def mousePressEvent(self, event) -> None:
+        for idx, box in reversed(self._boxes):  # 겹치면 위에 그린 창
+            if event.button() == Qt.MouseButton.LeftButton and box.contains(event.position()):
+                self.window_clicked.emit(idx)
+                event.accept()
+                return
+        super().mousePressEvent(event)
 
     def set_message(self, message: str) -> None:
         """저장된 창이 없을 때 모니터 위에 보일 글."""
@@ -76,13 +92,14 @@ class MonitorPreviewCanvas(QWidget):
         t = self._theme
         w, h = float(self.width()), float(self.height())
         small = h < 170
+        self._boxes = []
 
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QColor(t.preview))
         p.drawRoundedRect(QRectF(0, 0, w, h), 16.0 if small else 24.0, 16.0 if small else 24.0)
 
         if not self._monitors:
-            p.setPen(QColor(t.preview_ink))
+            p.setPen(QColor(t.muted))
             p.setFont(ui_font(14))
             p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "연결된 모니터 정보를 불러올 수 없습니다.")
             p.end()
@@ -129,10 +146,12 @@ class MonitorPreviewCanvas(QWidget):
                 max(12.0, nr.w * inner.width() - 1.5),
                 max(10.0, nr.h * inner.height() - 1.5),
             )
+            self._boxes.append((idx, box))
+            picked = idx == self._picked
             p.setPen(QPen(QColor(t.monitor), 1.5))
-            p.setBrush(QColor(WINDOW_COLORS[idx % len(WINDOW_COLORS)]))
+            p.setBrush(QColor(t.point if picked else t.window_colors[idx % len(t.window_colors)]))
             p.drawRoundedRect(box, 6.0, 6.0)
-            p.setPen(QColor(WINDOW_INK))
+            p.setPen(QColor(t.point_ink if picked else t.window_ink))
             p.setFont(ui_font(max(13, min(18, round(w * 0.0175))), 780))
             fm = p.fontMetrics()
             if box.height() >= fm.height() and box.width() >= 22:
@@ -154,9 +173,9 @@ class MonitorPreviewCanvas(QWidget):
                 p.setPen(Qt.PenStyle.NoPen)
                 p.setBrush(QColor(t.monitor))
                 p.drawRoundedRect(chip, 8, 8)
-                p.setPen(QColor("#ffffff"))
+                p.setPen(QColor(t.monitor_ink))
             else:
-                p.setPen(QColor(t.preview_ink))
+                p.setPen(QColor(t.muted))
             p.drawText(label, Qt.AlignmentFlag.AlignCenter, shown)
 
         if self._message and not self._rules:

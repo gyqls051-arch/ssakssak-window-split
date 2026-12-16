@@ -1,6 +1,6 @@
 """모든 화면을 가짜 데이터로 그려 PNG 로 저장한다. 창을 화면에 띄우지 않고, 실제 설정과 실제 창은 건드리지 않는다.
 
-    python scripts/capture_shots.py --out <폴더> [--theme light|dark] [--scale 1.25] [--long] [--only 이름]
+    python scripts/capture_shots.py --out <폴더> [--theme light|dark] [--scale 1.25] [--long] [--only 이름] [--desk "#20242c"]
 """
 
 from __future__ import annotations
@@ -99,6 +99,7 @@ def main() -> int:
     ap.add_argument("--scale", default="1")
     ap.add_argument("--long", action="store_true", help="긴 이름과 많은 앱으로 그린다")
     ap.add_argument("--only", default="", help="이 글자가 들어간 화면만")
+    ap.add_argument("--desk", default="#d4d2ca", help="패드와 대화상자 뒤에 깔 바탕화면 색")
     args = ap.parse_args()
     os.environ["QT_SCALE_FACTOR"] = args.scale
 
@@ -187,18 +188,18 @@ def main() -> int:
         pad.refresh(cfg, theme, TOPO, 1)
         for w, h in ((64, 64), (64, 200), (200, 64), (130, 130), (200, 200), (640, 98), (100, 640), (406, 441),
                      (504, 504), (640, 640)):
-            shot(f"pad-{w}x{h}", pad, (w, h), "#d4d2ca")
+            shot(f"pad-{w}x{h}", pad, (w, h), args.desk)
         pad.resize(406, 441)
         pad._buttons[4]._hovered = True
         pad._buttons[1]._keyboard_focus = True
         pad._buttons[1].hasFocus = lambda: True
-        shot("pad-hover-focus", pad, (406, 441), "#d4d2ca")
+        shot("pad-hover-focus", pad, (406, 441), args.desk)
         pad.hide()
 
     if wanted("capture"):
         dlg = CaptureDialog(cfg, monitors, lambda _tools: windows, theme, initial_slot_id=9, own_pid=99)
         for w, h in ((484, 572), (760, 720)):
-            shot(f"capture-{w}x{h}", dlg, (w, h), "#d4d2ca")
+            shot(f"capture-{w}x{h}", dlg, (w, h), args.desk)
         dlg.hide()
 
     issue = SwitchIssue(
@@ -246,7 +247,7 @@ def main() -> int:
             dlg = make()
             if name == "dialog-progress":
                 dlg.update_progress(45, "Premiere Pro 창이 뜨기를 기다리는 중")
-            shot(name, dlg, backdrop="#d4d2ca")
+            shot(name, dlg, backdrop=args.desk)
             dlg.hide()
 
     if wanted("snap-overlay"):

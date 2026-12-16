@@ -448,7 +448,7 @@ class ExitPromoDialog(SoftDialog):
 
 
 class _Hero(QWidget):
-    """대화상자 위쪽의 보라색 면과 캐릭터."""
+    """대화상자 위쪽의 큰 제목과 캐릭터."""
 
     def __init__(self, theme: ThemeTokens, small: str, title: str) -> None:
         super().__init__()
@@ -459,7 +459,7 @@ class _Hero(QWidget):
         lay.setSpacing(6)
         for text, role in ((small, "name"), (title, "title")):
             lbl = plain_label(text, role=role, word_wrap=role == "title")
-            lbl.setStyleSheet(f"color: {theme.header_ink};")
+            lbl.setStyleSheet(f"color: {theme.ink};")
             lay.addWidget(lbl)
         lay.addStretch(1)
 
@@ -516,7 +516,7 @@ class UpdateDialog(SoftDialog):
         self.root.addWidget(self._hero)
         close = self.close_button()
         close.setParent(self)
-        close.setIcon(make_icon("close", theme.header_ink, 18))
+        close.setIcon(make_icon("close", theme.ink, 18))
         close.move(s + 460 - 48, s + 12)
 
         body = QVBoxLayout()
