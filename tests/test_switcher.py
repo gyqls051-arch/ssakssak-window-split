@@ -301,20 +301,52 @@ def test_m7_auto_launch_launches_same_exe_once_and_skips_already_running(tmp_pat
     assert len(launched) == 1
     assert report.moved_count == 2
 
-    # 케이스 2: 이미 1창이 실행 중이고 2번째 창만 없을 때 -> 재실행 금지 + 안내 이슈
+    # 케이스 2 (버그 2-3 수정): 이미 1창이 실행 중이고 2번째 창만 없을 때
+    # -> 같은 exe를 다시 실행해 추가 창을 열고, 새 창이 뜨면 둘 다 배치 (실패 창 대신 토스트 전용 이슈)
     launched.clear()
     backend2 = _MockBackend([_live(50, "Premiere.exe", "Timeline")])
+    clock2 = [0.0]
+
+    def _sleep_open_second(_s: float) -> None:
+        clock2[0] += 0.3
+        if len(backend2.windows) == 1:
+            backend2.windows.append(_live(51, "Premiere.exe", "Monitor"))
+
     sw2 = WorkspaceSwitcher(
         backend2,
         popen_factory=_fake_popen,
-        sleep_fn=lambda _: None,
+        sleep_fn=_sleep_open_second,
+        monotonic_fn=lambda: clock2[0],
         is_elevated_fn=lambda: False,
+        launch_stability_sec=0.2,
     )
     report2 = sw2.switch_slot(slot, AppConfig(launch_timeout_sec=2.0))
-    assert launched == []
-    assert report2.moved_count == 1
-    assert len(report2.issues) == 1
-    assert "이미 실행 중" in report2.issues[0].reason_title
+    assert len(launched) == 1  # 추가 창을 열기 위해 같은 exe를 1회 다시 실행
+    assert report2.moved_count == 2
+    assert report2.issues == []
+
+    # 케이스 3 (버그 2-3): 재실행해도 두 번째 창이 끝내 안 뜨면 모달 실패 창이 아니라 토스트 전용 이슈만 남긴다
+    launched.clear()
+    backend3 = _MockBackend([_live(50, "Premiere.exe", "Timeline")])
+    clock3 = [0.0]
+
+    def _sleep_no_window(_s: float) -> None:
+        clock3[0] += 0.3
+
+    sw3 = WorkspaceSwitcher(
+        backend3,
+        popen_factory=_fake_popen,
+        sleep_fn=_sleep_no_window,
+        monotonic_fn=lambda: clock3[0],
+        is_elevated_fn=lambda: False,
+        launch_stability_sec=0.2,
+    )
+    report3 = sw3.switch_slot(slot, AppConfig(launch_timeout_sec=2.0))
+    assert len(launched) == 1
+    assert report3.moved_count == 1
+    assert len(report3.issues) == 1
+    assert report3.issues[0].toast_only is True
+    assert "제한 시간" in report3.issues[0].reason_title
 
 
 def test_m8_splash_screen_ignored_until_main_class_appears(tmp_path: Path) -> None:

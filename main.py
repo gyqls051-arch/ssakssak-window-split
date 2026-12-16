@@ -10,13 +10,17 @@ from PySide6.QtGui import QGuiApplication
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
 
-from app import APP_NAME, APP_VERSION, IPC_SERVER_NAME, MUTEX_NAME
+from app import APP_NAME, APP_VERSION, IPC_SERVER_NAME, MUTEX_NAME, VERSION_INFO_URL
 from app.autostart import set_autostart_enabled
 from app.hotkeys import GlobalHotkeyManager
 from app.matcher import is_protected_window
 from app.models import (
+    PAD_DEFAULT_WIDTH,
     PAD_LAYOUT_GRID,
     PAD_LAYOUT_STRIP,
+    PAD_STRIP_WIDTH,
+    PAD_STRIP_HEIGHT,
+    PAD_DEFAULT_HEIGHT,
     PAD_MODE_PINNED,
     PAD_MODE_POPUP,
     PROMO_MODE_ON_EXIT,
@@ -24,9 +28,16 @@ from app.models import (
     AppConfig,
 )
 from app.monitor import topology_key
-from app.promo import PromoInfo, fetch_promo_async, load_cached_promo, should_show_promo, today_iso
+from app.promo import (
+    PromoInfo,
+    default_promo,
+    fetch_promo_async,
+    load_cached_promo,
+    should_show_promo,
+    today_iso,
+)
 from app.snap import AutoPlaceWatcher, MagneticSnapController
-from app.storage import load_config, save_config
+from app.storage import default_config_dir, load_config, save_config
 from app.switcher import SwitchIssue, SwitchReport, SwitchWorker, WorkspaceSwitcher
 from app.ui.capture_dialog import CaptureDialog
 from app.ui.dialogs import (
@@ -42,14 +53,21 @@ from app.ui.settings import SettingsWindow
 from app.ui.snap_overlay import SnapOverlayWindow
 from app.ui.theme import asset_path, build_stylesheet, get_theme, init_app_font
 from app.ui.tray import TrayController
-from app.updater import UpdateDecision, check_for_update_async
 from app.win32_api import NamedMutex, Win32Backend, set_dpi_awareness_v2
+from ssak_update import (
+    check_for_update,
+    load_alert_prefs,
+    set_auto_check_enabled,
+    should_show_update_alert,
+    skip_update_version as skip_update_version_file,
+    snooze_update_alerts as snooze_update_alerts_file,
+)
 
 
 class _AsyncBridge(QObject):
     """백그라운드 스레드 결과를 Qt 메인 스레드로 안전하게 마샬링."""
 
-    update_ready = Signal(object, bool)  # (UpdateDecision, manual)
+    update_ready = Signal(object, bool, bool)  # (result dict, manual, safety_only)
     promo_ready = Signal(object)  # (PromoInfo)
 
 
@@ -79,7 +97,7 @@ def _is_rect_visible_on_screens(rect: QRect, screens) -> bool:
 
 def _run_self_check() -> int:
     """CI/패키징 검증용 헤드리스 자가 점검 (창 이동·전역 단축키 등록 없음)."""
-    for fname in ("check_white.svg", "chevron_down_dark.svg", "chevron_down_light.svg", "app_icon.ico"):
+    for fname in ("check_white.svg", "chevron_down_dark.svg", "chevron_down_light.svg", "app_icon.ico", "popup_start.png", "popup_exit.png"):
         p = asset_path(fname)
         if not os.path.isfile(p):
             sys.stderr.write(f"Missing asset: {p}\n")
@@ -116,6 +134,8 @@ class SsakWindowSplitController(QObject):
         self._save_locked = load_res.save_locked
         self._read_locked_detail = load_res.error_detail if load_res.read_locked else ""
         self._recovered_notice = load_res.backup_path if load_res.recovered_from_corrupt else ""
+        self._update_prefs_path = default_config_dir() / "update_prefs.json"
+        self._update_prefs = load_alert_prefs(self._update_prefs_path)
 
         self._theme = get_theme(self._config.theme)
         init_app_font(self._app)
@@ -124,7 +144,10 @@ class SsakWindowSplitController(QObject):
         self._monitors = self._backend.enumerate_monitors()
         self._topo = topology_key(self._monitors)
         self._active_slot_id = 0
-        self._promo_info: PromoInfo = load_cached_promo()
+        self._promo_info: PromoInfo = (
+            load_cached_promo() if self._update_prefs.auto_check_enabled else default_promo()
+        )
+        self._promo_fetch_started = False
         self._active_worker: SwitchWorker | None = None
         self._progress_dialog: SwitchProgressDialog | None = None
         self._capture_dialog: CaptureDialog | None = None
@@ -138,6 +161,7 @@ class SsakWindowSplitController(QObject):
         self._ensure_pad_on_screen()
 
         self._settings = SettingsWindow(self._config, self._monitors, self._theme)
+        self._settings.set_update_auto_check_enabled(self._update_prefs.auto_check_enabled)
         self._snap_overlay = SnapOverlayWindow(self._theme)
         self._tray = TrayController(self)
 
@@ -145,7 +169,12 @@ class SsakWindowSplitController(QObject):
         self._hotkeys = GlobalHotkeyManager(self)
         self._hotkeys.install_filter(self._app)
         self._snap = MagneticSnapController(self._backend, lambda: self._config, self)
-        self._auto_place = AutoPlaceWatcher(self._backend, lambda: self._config, self)
+        self._auto_place = AutoPlaceWatcher(
+            self._backend,
+            lambda: self._config,
+            self,
+            stability_sec=0.8,
+        )
 
         # 단일 인스턴스 IPC 서버
         QLocalServer.removeServer(IPC_SERVER_NAME)
@@ -166,6 +195,7 @@ class SsakWindowSplitController(QObject):
         self._pad.toggle_mode_requested.connect(self._toggle_pad_mode)
         self._pad.hide_requested.connect(self._hide_pad_to_tray)
         self._pad.position_changed.connect(self._save_pad_position)
+        self._pad.size_changed.connect(self._save_pad_size)
 
         # 설정창
         self._settings.config_changed.connect(self._persist_and_refresh)
@@ -175,6 +205,7 @@ class SsakWindowSplitController(QObject):
         self._settings.theme_changed.connect(self._apply_theme)
         self._settings.autostart_toggled.connect(self._handle_autostart_toggle)
         self._settings.check_update_requested.connect(lambda: self._check_update(manual=True))
+        self._settings.update_auto_check_toggled.connect(self._handle_update_auto_toggle)
         self._settings.open_pad_requested.connect(self.show_pad)
 
         # 트레이
@@ -206,8 +237,12 @@ class SsakWindowSplitController(QObject):
         self._snap.start()
         self._auto_place.start()
 
-        fetch_promo_async(on_loaded=lambda info: self._bridge.promo_ready.emit(info))
-        self._check_update(manual=False)
+        if self._update_prefs.auto_check_enabled:
+            self._start_promo_fetch_if_needed()
+            self._check_update(manual=False)
+        else:
+            self._promo_info = default_promo()
+            self._check_update(manual=False, safety_only=True)
 
         if not self._start_minimized:
             self.show_pad()
@@ -249,7 +284,6 @@ class SsakWindowSplitController(QObject):
         screens = QGuiApplication.screens()
         if not screens:
             return False
-        self._pad.adjustSize()
         pad_rect = self._pad.frameGeometry()
         if not force_center and _is_rect_visible_on_screens(pad_rect, screens):
             return False
@@ -274,12 +308,14 @@ class SsakWindowSplitController(QObject):
         self._refresh_monitors()
         if self._ensure_pad_on_screen():
             self._safe_save_config()
+        if self._pad.isMinimized():
+            self._pad.showNormal()
         self._pad.show()
         self._pad.raise_()
         self._pad.activateWindow()
 
     def toggle_pad(self) -> None:
-        if self._pad.isVisible():
+        if self._pad.isVisible() and not self._pad.isMinimized():
             self._pad.hide()
         else:
             self.show_pad()
@@ -324,6 +360,7 @@ class SsakWindowSplitController(QObject):
                 if not is_protected_window(w, own_pid)
             ]
 
+        modal_parent = self._settings if self._settings.isVisible() else self._pad
         dlg = CaptureDialog(
             config=self._config,
             monitors=self._monitors,
@@ -331,9 +368,12 @@ class SsakWindowSplitController(QObject):
             theme=self._theme,
             initial_slot_id=slot_id,
             own_pid=own_pid,
-            parent=self._settings if self._settings.isVisible() else self._pad,
+            parent=modal_parent,
         )
         self._capture_dialog = dlg
+        pad_modal_guard = modal_parent is self._pad
+        if pad_modal_guard:
+            self._pad.set_modal_child_open(True)
         try:
             if dlg.exec() == QDialog.DialogCode.Accepted:
                 slot = self._config.get_slot(dlg.result_slot_id)
@@ -346,6 +386,8 @@ class SsakWindowSplitController(QObject):
                     f"슬롯 {slot.slot_id}('{slot.name}')에 창 {len(dlg.result_rules)}개 배치를 저장했습니다."
                 )
         finally:
+            if pad_modal_guard:
+                self._pad.set_modal_child_open(False)
             self._capture_dialog = None
 
     def switch_slot(self, slot_id: int) -> None:
@@ -394,9 +436,16 @@ class SsakWindowSplitController(QObject):
             self._active_slot_id = report.slot_id
             self._pad.refresh(self._config, self._theme, self._topo, self._active_slot_id)
 
-        self._notify_toast(report.summary_text(), is_warning=report.has_issues or report.cancelled)
+        toast_only_issues = bool(report.issues) and all(issue.toast_only for issue in report.issues)
+        summary = report.summary_text()
+        if toast_only_issues:
+            first = report.issues[0]
+            summary += f" — {first.reason_title}"
+            if len(report.issues) > 1:
+                summary += f" 외 {len(report.issues) - 1}건"
+        self._notify_toast(summary, is_warning=report.has_issues or report.cancelled)
 
-        if report.has_issues and not report.cancelled:
+        if report.has_issues and not report.cancelled and not toast_only_issues:
             err_dlg = ErrorReportDialog(
                 title=f"'{report.slot_name}' 전환 중 확인이 필요한 항목",
                 summary=report.summary_text(),
@@ -410,24 +459,67 @@ class SsakWindowSplitController(QObject):
 
     def _confirm_clear_slot(self, slot_id: int) -> None:
         slot = self._config.get_slot(slot_id)
+        topo = self._topo
+        slot_label = slot.name or f"슬롯 {slot_id}"
         dlg = ConfirmDialog(
             title=f"슬롯 {slot_id} 비우기",
-            message=f"슬롯 {slot_id}('{slot.name or f'슬롯 {slot_id}'}')의 저장된 배치를 모두 삭제할까요?",
-            confirm_label="슬롯 비우기",
+            message=(
+                f"슬롯 {slot_id}('{slot_label}')에서 어떤 배치를 삭제할까요?\n\n"
+                f"기본은 현재 화면 구성({topo})의 배치만 삭제합니다. "
+                "다른 모니터 구성용으로 저장한 배치는 그대로 남습니다."
+            ),
+            confirm_label="현재 구성만 비우기",
             destructive=True,
             theme=self._theme,
             parent=self._pad,
+            alternative_label="모든 화면 구성 비우기",
         )
-        if dlg.exec() == QDialog.DialogCode.Accepted:
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+
+        if dlg.alternative_chosen:
+            confirm_all = ConfirmDialog(
+                title=f"슬롯 {slot_id} 전체 삭제 확인",
+                message=(
+                    f"정말 슬롯 {slot_id}의 모든 모니터 구성 배치를 삭제할까요?\n"
+                    "이 동작은 다른 화면 구성용 배치까지 모두 지우며 되돌릴 수 없습니다."
+                ),
+                confirm_label="모든 구성 삭제",
+                cancel_label="취소",
+                destructive=True,
+                theme=self._theme,
+                parent=self._pad,
+            )
+            if confirm_all.exec() != QDialog.DialogCode.Accepted:
+                return
+            removed_count = len(slot.layouts_by_topology)
             slot.layouts_by_topology.clear()
             slot.name = ""
             self._persist_and_refresh()
-            self._notify_toast(f"슬롯 {slot_id}을 비웠습니다.")
+            self._notify_toast(f"슬롯 {slot_id}의 모든 화면 구성 배치({removed_count}개)를 비웠습니다.")
+            return
+
+        had_current = topo in slot.layouts_by_topology
+        slot.layouts_by_topology.pop(topo, None)
+        if not slot.layouts_by_topology:
+            slot.name = ""
+        self._persist_and_refresh()
+        if had_current:
+            self._notify_toast(f"슬롯 {slot_id}의 현재 화면 구성 배치만 비웠습니다.")
+        else:
+            self._notify_toast(f"슬롯 {slot_id}에는 현재 화면 구성 배치가 없습니다.")
 
     def _toggle_pad_layout(self) -> None:
         self._config.pad_layout = (
             PAD_LAYOUT_STRIP if self._config.pad_layout == PAD_LAYOUT_GRID else PAD_LAYOUT_GRID
         )
+        # 레이아웃은 창 크기에 따라 자동으로 결정되므로, 토글은 패드 크기를
+        # 해당 형태에 맞는 표준 크기로 바꿔 자연스럽게 전환되게 한다.
+        if self._config.pad_layout == PAD_LAYOUT_STRIP:
+            self._pad.resize(PAD_STRIP_WIDTH, PAD_STRIP_HEIGHT)
+        else:
+            self._pad.resize(PAD_DEFAULT_WIDTH, PAD_DEFAULT_HEIGHT)
+        self._save_pad_size(self._pad.width(), self._pad.height())
         self._persist_and_refresh()
 
     def _toggle_pad_mode(self) -> None:
@@ -443,6 +535,12 @@ class SsakWindowSplitController(QObject):
 
     def _save_pad_position(self, x: int, y: int) -> None:
         self._config.pad_position = [x, y]
+        self._safe_save_config()
+
+    def _save_pad_size(self, w: int, h: int) -> None:
+        if self._pad.isMinimized():
+            return
+        self._config.pad_size = [int(w), int(h)]
         self._safe_save_config()
 
     def _refresh_monitors(self) -> None:
@@ -553,40 +651,118 @@ class SsakWindowSplitController(QObject):
                 parent=self._settings,
             ).exec()
 
-    def _check_update(self, manual: bool) -> None:
-        check_for_update_async(
-            current=APP_VERSION,
-            on_result=lambda dec: self._bridge.update_ready.emit(dec, manual),
-        )
+    def _show_update_pref_error(self, action: str, detail: str) -> None:
+        ErrorReportDialog(
+            title="업데이트 알림 설정 저장 실패",
+            summary=f"{action} 설정을 저장하지 못했습니다.",
+            issues=[
+                SwitchIssue(
+                    app_label="업데이트 알림 설정",
+                    reason_title="설정 파일 쓰기에 실패했습니다",
+                    cause=detail or "설정 파일을 기록할 수 없습니다.",
+                    action_hint="%APPDATA%\\SsakKimchi\\WindowSplit 폴더의 쓰기 권한을 확인한 뒤 다시 시도해 주세요.",
+                )
+            ],
+            theme=self._theme,
+            can_retry=False,
+            parent=self._active_modal if self._active_modal is not None else self._settings,
+        ).exec()
 
-    def _on_update_result(self, decision: UpdateDecision, manual: bool) -> None:
+    def _snooze_update_alerts(self) -> bool:
+        try:
+            prefs = snooze_update_alerts_file(self._update_prefs_path)
+        except (OSError, ValueError) as exc:
+            self._show_update_pref_error("7일 동안 보지 않기", str(exc))
+            return False
+        self._update_prefs = prefs
+        self._notify_toast("업데이트 알림을 7일 동안 보지 않습니다.")
+        return True
+
+    def _skip_update_version(self, version: str) -> bool:
+        try:
+            prefs = skip_update_version_file(self._update_prefs_path, version)
+        except (OSError, ValueError) as exc:
+            self._show_update_pref_error("이 버전 건너뛰기", str(exc))
+            return False
+        self._update_prefs = prefs
+        self._notify_toast(f"v{version} 업데이트 알림을 건너뜁니다.")
+        return True
+
+    def _handle_update_auto_toggle(self, enabled: bool) -> None:
+        try:
+            prefs = set_auto_check_enabled(self._update_prefs_path, enabled)
+        except (OSError, ValueError) as exc:
+            self._show_update_pref_error("시작 시 자동 확인", str(exc))
+            self._settings.set_update_auto_check_enabled(self._update_prefs.auto_check_enabled)
+            return
+        self._update_prefs = prefs
+        if enabled:
+            self._promo_info = load_cached_promo()
+            self._start_promo_fetch_if_needed()
+            self._notify_toast("시작 시 업데이트 자동 확인을 켰습니다.")
+        else:
+            self._promo_info = default_promo()
+            self._notify_toast("시작 시 업데이트 자동 확인을 껐습니다. 사용 중지 안내 확인만 유지됩니다.")
+
+    def _start_promo_fetch_if_needed(self) -> None:
+        if getattr(self, "_promo_fetch_started", False):
+            return
+        self._promo_fetch_started = True
+        fetch_promo_async(on_loaded=lambda info: self._bridge.promo_ready.emit(info))
+
+    def _check_update(self, manual: bool, safety_only: bool = False) -> None:
+        def _deliver(result: dict) -> None:
+            self._bridge.update_ready.emit(result, manual, safety_only)
+
+        if safety_only:
+            check_for_update(APP_VERSION, VERSION_INFO_URL, _deliver, manual=False)
+        else:
+            check_for_update(
+                APP_VERSION,
+                VERSION_INFO_URL,
+                _deliver,
+                prefs=self._update_prefs,
+                manual=manual,
+            )
+
+    def _on_update_result(self, result: dict, manual: bool, safety_only: bool) -> None:
         if self._quitting:
             return
-        # m20: 로그인 최소화 시작 시 새 버전 알림은 모달 대신 트레이 알림으로 조용히 안내
+        kind = str(result.get("kind") or "error")
+        latest = str(result.get("latest") or "")
+        if safety_only and kind != "killswitch":
+            return
+
+        if kind == "killswitch":
+            QTimer.singleShot(0, lambda r=dict(result): self._show_killswitch_and_quit(r))
+            return
+
+        # 7일 보류/버전 건너뛰기 억제는 여기서 강제한다 (killswitch·force_update·수동 확인은 항상 통과)
+        if not should_show_update_alert(result, self._update_prefs, manual=manual):
+            return
+
         if (
             self._start_minimized
             and not manual
-            and decision.kind == "new_version"
+            and kind == "new_version"
             and not self._settings.isVisible()
             and not self._pad.isVisible()
         ):
             self._tray.show_balloon(
                 f"{APP_NAME} 업데이트 안내",
-                f"새 버전 v{decision.latest}이 출시되었습니다. 설정 → 업데이트 확인에서 내려받을 수 있습니다.",
+                f"새 버전 v{latest}이 출시되었습니다. 설정 → 업데이트 확인에서 내려받을 수 있습니다.",
             )
             return
 
-        if decision.kind == "killswitch":
-            # n7/m20: app.exec() 이벤트 루프 안에서 안내 후 안전하게 종료
-            QTimer.singleShot(0, lambda d=decision: self._show_killswitch_and_quit(d))
-            return
-
-        if decision.kind in ("force_update", "new_version") or manual:
+        if kind in ("force_update", "new_version", "manual_update") or manual:
             dlg = UpdateDialog(
-                decision,
+                result,
                 APP_VERSION,
                 self._theme,
                 parent=self._settings if self._settings.isVisible() else None,
+                on_snooze=self._snooze_update_alerts,
+                on_skip=self._skip_update_version,
+                prefs=self._update_prefs,
             )
             self._active_modal = dlg
             try:
@@ -595,14 +771,16 @@ class SsakWindowSplitController(QObject):
                 if self._active_modal is dlg:
                     self._active_modal = None
 
-    def _show_killswitch_and_quit(self, decision: UpdateDecision) -> None:
+    def _show_killswitch_and_quit(self, result: dict) -> None:
         if self._quitting:
             return
+        self._close_active_modal()
         dlg = UpdateDialog(
-            decision,
+            result,
             APP_VERSION,
             self._theme,
             parent=self._settings if self._settings.isVisible() else None,
+            prefs=self._update_prefs,
         )
         self._active_modal = dlg
         try:
@@ -613,7 +791,8 @@ class SsakWindowSplitController(QObject):
         self._quit_immediately()
 
     def _on_promo_loaded(self, info: PromoInfo) -> None:
-        self._promo_info = info
+        if self._update_prefs.auto_check_enabled:
+            self._promo_info = info
 
     def _show_promo_dialog(self, trigger: str = PROMO_MODE_ON_EXIT) -> None:
         def _snooze() -> None:

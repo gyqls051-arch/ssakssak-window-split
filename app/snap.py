@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
@@ -280,11 +281,16 @@ class AutoPlaceWatcher(QObject):
         backend: WindowBackend,
         config_getter,
         parent: QObject | None = None,
+        stability_sec: float = 0.0,
+        monotonic_fn=None,
     ) -> None:
         super().__init__(parent)
         self._backend = backend
         self._get_config = config_getter
+        self._stability_sec = max(0.0, float(stability_sec))
+        self._monotonic = monotonic_fn or time.monotonic
         self._seen_hwnds: set[int] = set()
+        self._pending_stable: dict[int, dict[str, object]] = {}
         self._initialized = False
         self._paused = False
         self._lock = threading.Lock()
@@ -302,7 +308,10 @@ class AutoPlaceWatcher(QObject):
 
     def mark_seen(self, hwnds: set[int] | list[int]) -> None:
         with self._lock:
-            self._seen_hwnds.update(int(h) for h in hwnds if h)
+            ints = {int(h) for h in hwnds if h}
+            self._seen_hwnds.update(ints)
+            for hwnd in ints:
+                self._pending_stable.pop(hwnd, None)
 
     def start(self) -> None:
         self._stop_event.clear()
@@ -358,6 +367,8 @@ class AutoPlaceWatcher(QObject):
             return 0
 
         windows = self._backend.enumerate_windows(include_tool_windows=False)
+        cfg: AppConfig = self._get_config()
+        own_pid = self._backend.get_own_pid()
 
         with self._lock:
             # 창이 실제로 파괴된 경우(IsWindow == False)에만 seen에서 제거 (트레이 숨김/가상 데스크톱 보호)
@@ -365,27 +376,65 @@ class AutoPlaceWatcher(QObject):
             if callable(is_alive_fn):
                 dead = {h for h in self._seen_hwnds if not is_alive_fn(h)}
                 self._seen_hwnds.difference_update(dead)
+                for hwnd in dead:
+                    self._pending_stable.pop(hwnd, None)
 
             new_windows = [w for w in windows if w.hwnd not in self._seen_hwnds]
             for w in windows:
                 self._seen_hwnds.add(w.hwnd)
 
-        cfg: AppConfig = self._get_config()
         if not cfg.auto_place_enabled or not cfg.auto_place_rules:
             return 0
 
-        own_pid = self._backend.get_own_pid()
+        candidate_windows = list(new_windows)
+        if self._stability_sec > 0:
+            candidate_windows = []
+            now = float(self._monotonic())
+            by_hwnd = {w.hwnd: w for w in windows}
+            with self._lock:
+                for win in new_windows:
+                    if match_auto_place_rule(win, cfg.auto_place_rules, own_pid) is None:
+                        continue
+                    self._pending_stable[win.hwnd] = {
+                        "title": win.title.strip(),
+                        "rect": (win.rect.left, win.rect.top, win.rect.right, win.rect.bottom),
+                        "ready_since": now if win.title.strip() else None,
+                    }
+
+                for hwnd, state in list(self._pending_stable.items()):
+                    win = by_hwnd.get(hwnd)
+                    if win is None:
+                        if callable(is_alive_fn) and not is_alive_fn(hwnd):
+                            self._pending_stable.pop(hwnd, None)
+                        continue
+                    title = win.title.strip()
+                    rect_key = (win.rect.left, win.rect.top, win.rect.right, win.rect.bottom)
+                    if not title:
+                        state.update({"title": title, "rect": rect_key, "ready_since": None})
+                        continue
+                    if state.get("title") != title or state.get("rect") != rect_key:
+                        state.update({"title": title, "rect": rect_key, "ready_since": now})
+                    elif state.get("ready_since") is None:
+                        state["ready_since"] = now
+                    ready_since = state.get("ready_since")
+                    if ready_since is not None and now - float(ready_since) >= self._stability_sec:
+                        candidate_windows.append(win)
+
         monitors: list[MonitorInfo] | None = None
         placed = 0
 
-        for win in new_windows:
+        for win in candidate_windows:
             if self._stop_event.is_set():
                 break
             rule = match_auto_place_rule(win, cfg.auto_place_rules, own_pid)
             if rule is None:
+                with self._lock:
+                    self._pending_stable.pop(win.hwnd, None)
                 continue
             if hasattr(self._backend, "is_window_hung") and self._backend.is_window_hung(win.hwnd):
                 continue
+            with self._lock:
+                self._pending_stable.pop(win.hwnd, None)
             if monitors is None:
                 monitors = self._backend.enumerate_monitors()
             mon, _ = resolve_target_monitor(monitors, rule.monitor_index)

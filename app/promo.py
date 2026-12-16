@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 import urllib.request
 from dataclasses import dataclass
@@ -23,6 +24,14 @@ FIXED_PROMO_BADGE = "추천 도구 · AD"
 
 ALLOWED_PROMO_FEED_HOSTS = frozenset({"ssakkimchi.com", "www.ssakkimchi.com"})
 ALLOWED_PROMO_TARGET_HOSTS = frozenset({"offcut.dev", "www.offcut.dev"})
+PROMO_START_IMAGE = "popup_start.png"
+PROMO_EXIT_IMAGE = "popup_exit.png"
+
+_OWNERSHIP = re.compile(
+    r"자매|형제|계열|패밀리|자회사|모회사|본사|운영사|같은\s*(?:회사|팀|개발|제작)|만든\s*(?:곳|팀|회사)"
+    r"|sister|sibling|family|parent\s+company|subsidiary|affiliate",
+    re.IGNORECASE,
+)
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -77,11 +86,21 @@ def should_show_promo(config: AppConfig, trigger: str, today: str | None = None)
     return True
 
 
+def _remote_text(value: object, default: str, limit: int) -> str:
+    if not isinstance(value, str) or not value.strip():
+        return default
+    text = value.strip()[:limit]
+    if _OWNERSHIP.search(text):
+        return default
+    return text
+
+
 def parse_promo_json(data: object) -> PromoInfo:
     """원격 promo.json 딕셔너리를 검증하여 안전한 PromoInfo로 변환한다.
 
     원격 `subtitle`은 무시하고 항상 `추천 도구 · AD`로 고정하며,
-    `url`은 허용된 `offcut.dev` HTTPS 호스트만 채택한다.
+    소유·자매 관계를 드러내는 원격 문구는 내장 기본값으로 되돌린다.
+    클릭 대상 URL은 원격 값과 무관하게 https://www.offcut.dev/ 하나로 고정한다.
     """
     if not isinstance(data, dict):
         return default_promo()
@@ -91,23 +110,21 @@ def parse_promo_json(data: object) -> PromoInfo:
     if banner.get("enabled") is False:
         return PromoInfo(enabled=False)
 
-    raw_url = banner.get("url")
-    safe_url = raw_url.strip() if is_allowed_promo_target_url(raw_url) else DEFAULT_OFFCUT_URL
-
     accent = str(banner.get("accent") or "#e85d2c").strip()
     if not (accent.startswith("#") and len(accent) in (4, 7)):
         accent = "#e85d2c"
 
     return PromoInfo(
         enabled=True,
-        title=str(banner.get("title") or "OFFCUT STUDIO")[:60],
+        title=_remote_text(banner.get("title"), "OFFCUT STUDIO", 60),
         subtitle=FIXED_PROMO_BADGE,
-        desc=str(
-            banner.get("desc")
-            or "프리미어 프로 컷편집 가속기 — 긴 영상, 컷만 쏙쏙 뽑아드립니다."
-        )[:220],
-        button=str(banner.get("button") or "보러가기")[:32],
-        url=safe_url,
+        desc=_remote_text(
+            banner.get("desc"),
+            "프리미어 프로 컷편집 가속기 — 긴 영상, 컷만 쏙쏙 뽑아드립니다.",
+            220,
+        ),
+        button=_remote_text(banner.get("button"), "보러가기", 32),
+        url=DEFAULT_OFFCUT_URL,
         accent=accent,
     )
 

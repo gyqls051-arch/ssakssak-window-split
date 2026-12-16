@@ -54,6 +54,7 @@ class SwitchIssue:
     action_hint: str
     technical_detail: str = ""
     recoverable: bool = True
+    toast_only: bool = False
 
 
 @dataclass
@@ -415,23 +416,6 @@ class WorkspaceSwitcher:
                     report.cancelled = True
                     return report
 
-                already_running = (
-                    (rule.exe_name and rule.exe_name.lower() in running_exes)
-                    or (rule.aumid and rule.aumid.lower() in running_aumids)
-                )
-                if already_running:
-                    report.issues.append(
-                        SwitchIssue(
-                            app_label=rule.app_label,
-                            reason_title=f"{rule.app_label}이(가) 이미 실행 중이지만 추가 창을 찾지 못했습니다",
-                            cause="중복 실행을 방지하기 위해 이미 켜져 있는 프로그램은 자동으로 다시 실행하지 않습니다.",
-                            action_hint="프로그램 안에서 필요한 두 번째 창을 직접 연 뒤 슬롯을 다시 눌러 주세요.",
-                            technical_detail=f"exe={rule.exe_name}, already_running=True",
-                        )
-                    )
-                    completed += 1
-                    continue
-
                 launch_key = (
                     rule.aumid.strip().lower()
                     or rule.exe_path.strip().lower()
@@ -442,9 +426,17 @@ class WorkspaceSwitcher:
                     launched_rules.append(rule)
                     continue
 
+                already_running = (
+                    (rule.exe_name and rule.exe_name.lower() in running_exes)
+                    or (rule.aumid and rule.aumid.lower() in running_aumids)
+                )
                 _emit(
                     int(10 + 70 * (completed / total_steps)),
-                    f"{rule.app_label} 프로그램을 자동 실행하는 중…",
+                    (
+                        f"{rule.app_label} 추가 창을 여는 중…"
+                        if already_running
+                        else f"{rule.app_label} 프로그램을 자동 실행하는 중…"
+                    ),
                 )
                 ok, err = safe_launch_executable(
                     rule.exe_path,
@@ -459,10 +451,19 @@ class WorkspaceSwitcher:
                     report.issues.append(
                         SwitchIssue(
                             app_label=rule.app_label,
-                            reason_title=f"{rule.app_label} 자동 실행을 시작하지 못했습니다",
+                            reason_title=(
+                                f"{rule.app_label} 추가 창을 열지 못했습니다"
+                                if already_running
+                                else f"{rule.app_label} 자동 실행을 시작하지 못했습니다"
+                            ),
                             cause=err,
-                            action_hint="설정창에서 이 앱의 실행 파일(.exe) 경로를 다시 지정하거나 '켜진 것만 배치하기'로 변경해 주세요.",
-                            technical_detail=f"exe_path={rule.exe_path!r}, aumid={rule.aumid!r}",
+                            action_hint=(
+                                "프로그램 안에서 필요한 창을 직접 연 뒤 슬롯을 다시 눌러 주세요."
+                                if already_running
+                                else "설정창에서 이 앱의 실행 파일(.exe) 경로를 다시 지정하거나 '켜진 것만 배치하기'로 변경해 주세요."
+                            ),
+                            technical_detail=f"exe_path={rule.exe_path!r}, aumid={rule.aumid!r}, already_running={already_running}",
+                            toast_only=True,
                         )
                     )
                     completed += 1
@@ -552,6 +553,7 @@ class WorkspaceSwitcher:
                             cause=f"{int(config.launch_timeout_sec)}초 동안 새 창을 기다렸지만 아직 표시되지 않았습니다.",
                             action_hint="무거운 앱(예: Premiere Pro)은 로딩이 길 수 있습니다. 완전히 열린 뒤 슬롯을 다시 누르거나 설정에서 대기 시간을 늘려 주세요.",
                             technical_detail=f"exe={rule.exe_name}, timeout={config.launch_timeout_sec}s",
+                            toast_only=True,
                         )
                     )
 

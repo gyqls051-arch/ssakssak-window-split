@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QEvent, QPoint, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QKeyEvent, QMouseEvent, QPainter, QPen
 from PySide6.QtWidgets import (
     QFrame,
@@ -11,17 +11,30 @@ from PySide6.QtWidgets import (
     QLabel,
     QMenu,
     QPushButton,
+    QSizePolicy,
     QVBoxLayout,
+    QApplication,
     QWidget,
 )
 
 from app.models import (
     PAD_LAYOUT_GRID,
     PAD_LAYOUT_STRIP,
+    PAD_MAX_HEIGHT,
+    PAD_MAX_WIDTH,
+    PAD_MIN_HEIGHT,
+    PAD_MIN_WIDTH,
     PAD_MODE_PINNED,
     PAD_MODE_POPUP,
     AppConfig,
     WorkspaceSlot,
+)
+from app.ui.pad_layout import (
+    PAD_MODE_FOLD,
+    PAD_MODE_GRID,
+    PAD_MODE_PAGED,
+    PadLayoutInfo,
+    compute_pad_layout,
 )
 from app.ui.dialogs import ToastOverlay
 from app.ui.icons import draw_vector_icon, make_app_icon, make_icon
@@ -80,10 +93,9 @@ class PadSlotButton(QPushButton):
         self.update()
 
     def _sync_size(self) -> None:
-        if self._compact:
-            self.setFixedSize(QSize(78, 76))
-        else:
-            self.setFixedSize(QSize(116, 108))
+        # 적응형 그리드 셀에 맞춰 늘어나도록 고정 크기를 쓰지 않는다.
+        self.setMinimumSize(QSize(24, 24))
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
     def _sync_tooltip(self) -> None:
         count = self._slot.active_rule_count(self._topology_key)
@@ -157,6 +169,29 @@ class PadSlotButton(QPushButton):
         rect = QRectF(1.5, 1.5, self.width() - 3.0, self.height() - 3.0)
         if self._pressed:
             rect.translate(0, 1.0)
+
+        if self.width() < 56 or self.height() < 52:
+            # 초소형 셀: 겹침·잘림을 피하려고 번호만 크게 그린다.
+            if is_empty:
+                bg = QColor(t.card_hover if self._hovered else t.surface_inset)
+                border_color = QColor(t.accent if self._hovered else t.border_strong)
+                pen = QPen(border_color, 1.4, Qt.PenStyle.DashLine)
+            else:
+                bg = QColor(t.card_hover if (self._hovered or self._is_active) else t.card)
+                pen = QPen(accent if (self._hovered or self._is_active) else QColor(t.border_strong), 1.4)
+            p.setPen(pen)
+            p.setBrush(bg)
+            p.drawRoundedRect(rect, 9.0, 9.0)
+            side = min(rect.width(), rect.height())
+            p.setFont(ui_font(max(9, int(side * 0.34)), QFont.Weight.Bold))
+            if is_empty:
+                p.setPen(QColor(t.accent if self._hovered else t.muted))
+                p.drawText(rect, Qt.AlignmentFlag.AlignCenter, "+")
+            else:
+                p.setPen(QColor(accent if self._is_active else t.ink))
+                p.drawText(rect, Qt.AlignmentFlag.AlignCenter, str(self._slot.slot_id))
+            p.end()
+            return
 
         if is_empty:
             bg = QColor(t.card_hover if self._hovered else t.surface_inset)
@@ -264,6 +299,7 @@ class VirtualPadWindow(QWidget):
     toggle_mode_requested = Signal()
     hide_requested = Signal()
     position_changed = Signal(int, int)
+    size_changed = Signal(int, int)
 
     def __init__(
         self,
@@ -277,11 +313,21 @@ class VirtualPadWindow(QWidget):
         self._theme = theme
         self._topology_key = topology_key
         self._active_slot_id: int = 0
+        self._modal_child_open = False
         self._drag_offset: QPoint | None = None
+        self._resize_edges: int = 0
+        self._resize_start_global: QPoint | None = None
+        self._resize_start_geom: QRect | None = None
+        self._page_offset = 0
+        self._layout_info: PadLayoutInfo | None = None
+        self._last_unfolded_size: QSize | None = None
 
         self.setWindowTitle("싹싹김치 창분할 — 가상 패드")
         self.setWindowIcon(make_app_icon(64))
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setMouseTracking(True)
+        self.setMinimumSize(PAD_MIN_WIDTH, PAD_MIN_HEIGHT)
+        self.setMaximumSize(PAD_MAX_WIDTH, PAD_MAX_HEIGHT)
         self._apply_window_flags()
 
         outer = QVBoxLayout(self)
@@ -299,6 +345,8 @@ class VirtualPadWindow(QWidget):
         brand_ico = QLabel()
         brand_ico.setPixmap(make_app_icon(22).pixmap(22, 22))
         header.addWidget(brand_ico)
+        self._brand_ico = brand_ico
+        self._shell_layout = shell_layout
 
         self._title_lbl = plain_label("싹싹김치 창분할")
         self._title_lbl.setStyleSheet("font-size: 13px; font-weight: 800;")
@@ -328,6 +376,13 @@ class VirtualPadWindow(QWidget):
         self._settings_btn.clicked.connect(self.open_settings_requested.emit)
         header.addWidget(self._settings_btn)
 
+        self._minimize_btn = QPushButton()
+        self._minimize_btn.setProperty("variant", "ghost")
+        self._minimize_btn.setFixedSize(30, 28)
+        self._minimize_btn.setToolTip("최소화 (트레이·단축키로 다시 열기)")
+        self._minimize_btn.clicked.connect(self.minimize_to_tray)
+        header.addWidget(self._minimize_btn)
+
         self._hide_btn = QPushButton()
         self._hide_btn.setProperty("variant", "ghost")
         self._hide_btn.setFixedSize(30, 28)
@@ -341,7 +396,16 @@ class VirtualPadWindow(QWidget):
         self._grid = QGridLayout(self._grid_host)
         self._grid.setContentsMargins(0, 0, 0, 0)
         self._grid.setSpacing(8)
-        shell_layout.addWidget(self._grid_host)
+        shell_layout.addWidget(self._grid_host, 1)
+
+        # 페이지 스트립 모드의 '더 보기' 단추 (미리 만들어 두고 필요할 때만 배치)
+        self._more_btn = QPushButton("…")
+        self._more_btn.setProperty("variant", "ghost")
+        self._more_btn.setToolTip("다음 작업공간")
+        self._more_btn.setMinimumSize(QSize(24, 24))
+        self._more_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self._more_btn.clicked.connect(self._advance_page)
+        self._more_btn.hide()
 
         self._buttons: list[PadSlotButton] = []
         for slot in config.slots:
@@ -366,7 +430,25 @@ class VirtualPadWindow(QWidget):
         shell_layout.addWidget(self._toast)
 
         outer.addWidget(self._shell)
+
+        # 접힘(64x64급) 모드에서 크롬 대신 보이는 펼치기 단추
+        self._fold_btn = QPushButton()
+        self._fold_btn.setIcon(make_app_icon(40))
+        self._fold_btn.setIconSize(QSize(36, 36))
+        self._fold_btn.setToolTip("패드 펼치기")
+        self._fold_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._fold_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self._fold_btn.clicked.connect(self.unfold)
+        outer.addWidget(self._fold_btn)
+        self._fold_btn.hide()
+
+        initial_size = config.pad_size or [406, 441]
+        self.resize(
+            max(PAD_MIN_WIDTH, min(PAD_MAX_WIDTH, initial_size[0])),
+            max(PAD_MIN_HEIGHT, min(PAD_MAX_HEIGHT, initial_size[1])),
+        )
         self.refresh(config, theme, topology_key, self._active_slot_id)
+        self._enable_tracking_recursive()
 
     def _apply_window_flags(self) -> None:
         flags = (
@@ -427,29 +509,19 @@ class VirtualPadWindow(QWidget):
         snap_label = "자석 스냅 켜짐 (Shift+드래그)" if config.snap_enabled else "자석 스냅 꺼짐"
         self._footer_hint.setText(f"{mode_label}  ·  {snap_label}")
 
-        while self._grid.count():
-            item = self._grid.takeAt(0)
-            if item.widget():
-                item.widget().setParent(self._grid_host)
-
-        for idx, (slot, btn) in enumerate(zip(config.slots, self._buttons)):
+        for slot, btn in zip(config.slots, self._buttons):
             btn.update_slot(
                 slot=slot,
                 theme=theme,
                 topology_key=topology_key,
-                compact=is_strip,
+                compact=btn._compact,
                 is_active=(slot.slot_id == self._active_slot_id),
             )
-            if is_strip:
-                self._grid.addWidget(btn, 0, idx)
-            else:
-                self._grid.addWidget(btn, idx // 3, idx % 3)
 
-        self.adjustSize()
+        self._relayout()
 
     def show_toast(self, message: str, is_warning: bool = False) -> None:
         self._toast.show_message(message, is_warning=is_warning)
-        self.adjustSize()
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
         key = event.key()
@@ -466,29 +538,270 @@ class VirtualPadWindow(QWidget):
             return
         super().keyPressEvent(event)
 
+    def set_modal_child_open(self, open: bool) -> None:
+        self._modal_child_open = bool(open)
+
+    def _has_owned_popup_or_modal(self) -> bool:
+        for widget in (QApplication.activeModalWidget(), QApplication.activePopupWidget()):
+            cur = widget
+            while cur is not None:
+                if cur is self:
+                    return True
+                cur = cur.parentWidget()
+        return False
+
+    def closeEvent(self, event) -> None:
+        self._modal_child_open = True
+        try:
+            super().closeEvent(event)
+        finally:
+            QTimer.singleShot(0, self._clear_modal_child_flag)
+
+    def _clear_modal_child_flag(self) -> None:
+        self._modal_child_open = False
+
     def changeEvent(self, event: QEvent) -> None:
         if (
             event.type() == QEvent.Type.ActivationChange
             and not self.isActiveWindow()
             and self._config.pad_mode == PAD_MODE_POPUP
             and self.isVisible()
+            and not self._modal_child_open
+            and not self._has_owned_popup_or_modal()
         ):
             self.hide()
         super().changeEvent(event)
 
+    # ── 크기 조절/이동 ─────────────────────────────────────────
+    _RESIZE_MARGIN = 10  # 가장자리 감지 폭 (논리 px)
+
+    def _hit_edges(self, pos: QPoint) -> int:
+        """창 안쪽 가장자리/모서리 감지. Qt.Edge 비트 조합을 돌려준다."""
+        edges = 0
+        m = self._RESIZE_MARGIN
+        x, y = pos.x(), pos.y()
+        w, h = self.width(), self.height()
+        if x < m:
+            edges |= Qt.Edge.LeftEdge.value
+        elif x >= w - m:
+            edges |= Qt.Edge.RightEdge.value
+        if y < m:
+            edges |= Qt.Edge.TopEdge.value
+        elif y >= h - m:
+            edges |= Qt.Edge.BottomEdge.value
+        return edges
+
+    @staticmethod
+    def _cursor_for_edges(edges: int) -> Qt.CursorShape:
+        le, re_ = Qt.Edge.LeftEdge.value, Qt.Edge.RightEdge.value
+        te, be = Qt.Edge.TopEdge.value, Qt.Edge.BottomEdge.value
+        horiz = edges & (le | re_)
+        vert = edges & (te | be)
+        if horiz and vert:
+            # TL·BR 모서리는 "\" 대각, TR·BL 모서리는 "/" 대각
+            nwse = (edges & le and edges & te) or (edges & re_ and edges & be)
+            return Qt.CursorShape.SizeBDiagCursor if nwse else Qt.CursorShape.SizeFDiagCursor
+        if horiz:
+            return Qt.CursorShape.SizeHorCursor
+        if vert:
+            return Qt.CursorShape.SizeVerCursor
+        return Qt.CursorShape.ArrowCursor
+
+    def _current_max_size(self) -> tuple[int, int]:
+        """중앙 상수와 현재 모니터 작업 영역 중 더 작은 쪽을 최대 크기로 쓴다."""
+        max_w, max_h = PAD_MAX_WIDTH, PAD_MAX_HEIGHT
+        try:
+            screen = self.screen() or QApplication.primaryScreen()
+            if screen is not None:
+                avail = screen.availableGeometry()
+                max_w = min(max_w, avail.width())
+                max_h = min(max_h, avail.height())
+        except Exception:
+            pass
+        return max_w, max_h
+
+    def _apply_resize(self, global_pos: QPoint) -> None:
+        if self._resize_start_global is None or self._resize_start_geom is None:
+            return
+        dx = global_pos.x() - self._resize_start_global.x()
+        dy = global_pos.y() - self._resize_start_global.y()
+        start = self._resize_start_geom
+        x, y, w, h = start.x(), start.y(), start.width(), start.height()
+        edges = self._resize_edges
+        if edges & Qt.Edge.RightEdge.value:
+            w = start.width() + dx
+        elif edges & Qt.Edge.LeftEdge.value:
+            w = start.width() - dx
+        if edges & Qt.Edge.BottomEdge.value:
+            h = start.height() + dy
+        elif edges & Qt.Edge.TopEdge.value:
+            h = start.height() - dy
+        max_w, max_h = self._current_max_size()
+        w = max(PAD_MIN_WIDTH, min(max_w, w))
+        h = max(PAD_MIN_HEIGHT, min(max_h, h))
+        if edges & Qt.Edge.LeftEdge.value:
+            x = start.x() + (start.width() - w)
+        if edges & Qt.Edge.TopEdge.value:
+            y = start.y() + (start.height() - h)
+        self.setGeometry(x, y, w, h)
+
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
+            edges = self._hit_edges(event.position().toPoint())
+            if edges:
+                self._resize_edges = edges
+                self._resize_start_global = event.globalPosition().toPoint()
+                self._resize_start_geom = QRect(self.geometry())
+                self._drag_offset = None
+                event.accept()
+                return
             self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if self._resize_edges and event.buttons() & Qt.MouseButton.LeftButton:
+            self._apply_resize(event.globalPosition().toPoint())
+            return
+        if self._resize_edges and not (event.buttons() & Qt.MouseButton.LeftButton):
+            self._resize_edges = 0
         if self._drag_offset is not None and event.buttons() & Qt.MouseButton.LeftButton:
             self.move(event.globalPosition().toPoint() - self._drag_offset)
+        elif not (event.buttons() & Qt.MouseButton.LeftButton):
+            edges = self._hit_edges(event.position().toPoint())
+            self.setCursor(self._cursor_for_edges(edges))
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
-        if self._drag_offset is not None:
+        if self._resize_edges:
+            self._resize_edges = 0
+            self._resize_start_global = None
+            self._resize_start_geom = None
+            self.unsetCursor()
+            size = self.size()
+            self.size_changed.emit(size.width(), size.height())
+        elif self._drag_offset is not None:
             self._drag_offset = None
             pos = self.pos()
             self.position_changed.emit(pos.x(), pos.y())
         super().mouseReleaseEvent(event)
+
+    # ── 적응형 레이아웃 ──────────────────────────────────────
+    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt override
+        super().resizeEvent(event)
+        self._relayout()
+
+    def _relayout(self) -> None:
+        """현재 창 크기에 맞춰 그리드/스트립/페이지/접힘 모드를 다시 계산·적용한다."""
+        if not hasattr(self, "_grid") or not self._buttons:
+            return
+        info = compute_pad_layout(self.width(), self.height())
+        previous = self._layout_info
+        self._layout_info = info
+
+        fold = info.is_fold
+        self._shell.setVisible(not fold)
+        self._fold_btn.setVisible(fold)
+        if fold:
+            if previous is not None and not previous.is_fold:
+                self._last_unfolded_size = QSize(self.width(), self.height())
+            return
+        if self.width() >= 200 and self.height() >= 200:
+            self._last_unfolded_size = QSize(self.width(), self.height())
+
+        if info.mode != PAD_MODE_PAGED:
+            self._page_offset = 0
+
+        while self._grid.count():
+            item = self._grid.takeAt(0)
+            if item.widget():
+                item.widget().setParent(self._grid_host)
+
+        self._grid.setSpacing(max(2, min(8, info.gap)))
+
+        compact = not info.show_label
+        if info.mode == PAD_MODE_GRID:
+            for idx, btn in enumerate(self._buttons):
+                btn._compact = compact
+                self._grid.addWidget(btn, idx // info.cols, idx % info.cols)
+            self._more_btn.hide()
+        else:  # PAD_MODE_PAGED
+            visible = max(1, info.visible_slots)
+            total_cells = info.cols * info.rows
+            for k in range(min(visible, total_cells - 1)):
+                slot_idx = (self._page_offset + k) % 9
+                btn = self._buttons[slot_idx]
+                btn._compact = True
+                self._grid.addWidget(btn, k // info.cols, k % info.cols)
+            more_pos = min(visible, total_cells - 1)
+            self._grid.addWidget(self._more_btn, more_pos // info.cols, more_pos % info.cols)
+            self._more_btn.show()
+        for btn in self._buttons:
+            btn.update()
+        self._update_chrome_visibility()
+
+    def _update_chrome_visibility(self) -> None:
+        """좁은 폭/낮은 높이에서 텍스트·보조 단추를 단계적으로 숨겨 겹침을 막는다.
+
+        헤더 단추(설정/최소화/숨기기)는 항상 남기되 크기를 줄이고,
+        레이아웃·모드 전환 단추와 브랜드 텍스트는 공간이 있을 때만 보인다.
+        (트레이 메뉴와 설정창에 같은 기능이 있어 접근 경로는 유지된다.)
+        """
+        w, h = self.width(), self.height()
+        narrow = w < 170
+        very_narrow = w < 110
+        short = h < 130
+
+        self._title_lbl.setVisible(not narrow)
+        self._topo_pill.setVisible(not narrow)
+        self._layout_btn.setVisible(not narrow)
+        self._mode_btn.setVisible(not narrow)
+        self._footer_hint.setVisible(not (narrow or short))
+        self._brand_ico.setVisible(not very_narrow)
+
+        btn_side = 18 if very_narrow else (24 if narrow else 30)
+        btn_h = 18 if very_narrow else (24 if narrow else 28)
+        for btn in (self._settings_btn, self._minimize_btn, self._hide_btn):
+            btn.setFixedSize(btn_side, btn_h)
+
+        # 좁을수록 셸 여백을 줄여 헤더 단추가 들어갈 자리를 확보한다
+        if very_narrow:
+            self._shell_layout.setContentsMargins(5, 5, 5, 5)
+        elif narrow:
+            self._shell_layout.setContentsMargins(9, 8, 9, 9)
+        else:
+            self._shell_layout.setContentsMargins(14, 12, 14, 14)
+        self._shell.updateGeometry()
+
+    def _advance_page(self) -> None:
+        """페이지 스트립 모드에서 다음 슬롯 묶음으로 넘긴다."""
+        info = self._layout_info
+        visible = info.visible_slots if info is not None and info.mode == PAD_MODE_PAGED else 1
+        self._page_offset = (self._page_offset + max(1, visible)) % 9
+        self._relayout()
+
+    def unfold(self) -> None:
+        """접힘 상태에서 직전(또는 기본) 크기로 펼친다."""
+        size = self._last_unfolded_size
+        if size is None or size.width() < 150 or size.height() < 150:
+            cfg_size = self._config.pad_size
+            if cfg_size and cfg_size[0] >= 150 and cfg_size[1] >= 150:
+                size = QSize(cfg_size[0], cfg_size[1])
+            else:
+                size = QSize(406, 441)
+        max_w, max_h = self._current_max_size()
+        self.resize(
+            max(PAD_MIN_WIDTH, min(max_w, size.width())),
+            max(PAD_MIN_HEIGHT, min(max_h, size.height())),
+        )
+        self.size_changed.emit(self.width(), self.height())
+
+    def minimize_to_tray(self) -> None:
+        """도구 창은 작업 표시줄 단추가 없으므로 최소화 상태로 둔다.
+        트레이 메뉴·팝업 단축키·설정의 '가상 패드 띄우기'로 복원한다."""
+        self.showMinimized()
+
+    def _enable_tracking_recursive(self) -> None:
+        """가장자리 커서 피드백이 자식 위젯 위에서도 동작하도록 마우스 추적을 켠다."""
+        self.setMouseTracking(True)
+        for child in self.findChildren(QWidget):
+            child.setMouseTracking(True)

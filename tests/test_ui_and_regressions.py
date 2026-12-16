@@ -135,6 +135,32 @@ def test_b3_and_m13_offcut_branding_isolation_and_start_exit_copy() -> None:
     assert "종료하기" not in btn_texts
 
 
+def test_promo_image_label_uses_signal_not_instance_monkeypatch() -> None:
+    """회귀: 광고 이미지 라벨에 mousePressEvent를 인스턴스 monkeypatch로 할당하면
+    PySide6 객체 수명이 깨져 이후 위젯 생성 시 access violation이 발생했다.
+    서브클래스+Signal 방식이어야 하며, 반복 생성/파괴 후에도 위젯 생성이 안전해야 한다."""
+    import gc
+
+    _app()
+    theme = get_theme("dark")
+    dlg = ExitPromoDialog(default_promo(), theme, trigger="on_exit")
+    labels = [l for l in dlg.findChildren(QLabel) if l.objectName() == "AdImage"]
+    assert labels, "embedded popup image label missing"
+    label = labels[0]
+    assert "mousePressEvent" not in label.__dict__, "instance monkeypatch regression"
+    assert hasattr(type(label), "clicked"), "clickable label must expose a Qt Signal"
+
+    for _ in range(10):
+        d = ExitPromoDialog(default_promo(), theme, trigger="on_exit")
+        del d
+    gc.collect()
+    # 손상됐다면 이후 painting/위젯 생성에서 access violation으로 프로세스가 죽는다.
+    probe = ExitPromoDialog(default_promo(), theme, trigger="on_start")
+    assert probe is not None
+    snap = SnapOverlayWindow(theme)
+    snap.hide()
+
+
 def test_m2_and_m19_snap_overlay_clickthrough_and_150_dpi_scaling() -> None:
     """M2 & M19(4): 스냅 오버레이 클릭 통과 플래그 및 150% DPI 논리 좌표 변환."""
     _app()
@@ -502,7 +528,6 @@ def test_n7_startup_promo_and_killswitch_quit_cleanly_inside_event_loop() -> Non
     """n7 회귀: 시작 시 1회 팝업이 start()를 막지 않고 QTimer.singleShot(0)로 app.exec() 뒤 표시되며,
     팝업 중 트레이 종료 또는 killswitch 수신 시 고아 프로세스 없이 이벤트 루프가 정상 종료된다."""
     from app.storage import LoadResult
-    from app.updater import UpdateDecision
     from main import SsakWindowSplitController
 
     app = _app()
@@ -550,7 +575,7 @@ def test_n7_startup_promo_and_killswitch_quit_cleanly_inside_event_loop() -> Non
     with patch("main.Win32Backend", return_value=_NoopBackend()), \
          patch("main.load_config", return_value=LoadResult(config=cfg)), \
          patch("main.fetch_promo_async"), \
-         patch("main.check_for_update_async"), \
+         patch("main.check_for_update"), \
          patch("app.hotkeys.GlobalHotkeyManager.reload", return_value=[]), \
          patch.object(ExitPromoDialog, "exec", _tracked_promo_exec):
         ctrl = SsakWindowSplitController(app, start_minimized=True)
@@ -585,14 +610,15 @@ def test_n7_startup_promo_and_killswitch_quit_cleanly_inside_event_loop() -> Non
     with patch("main.Win32Backend", return_value=_NoopBackend()), \
          patch("main.load_config", return_value=LoadResult(config=cfg2)), \
          patch("main.fetch_promo_async"), \
-         patch("main.check_for_update_async"), \
+         patch("main.check_for_update"), \
          patch("app.hotkeys.GlobalHotkeyManager.reload", return_value=[]), \
          patch.object(UpdateDialog, "exec", _tracked_upd_exec):
         ctrl2 = SsakWindowSplitController(app, start_minimized=True)
         ctrl2.start()
         ctrl2._on_update_result(
-            UpdateDecision(kind="killswitch", message="긴급 점검", latest="1.0.1"),
+            {"kind": "killswitch", "message": "긴급 점검", "latest": "1.0.1"},
             manual=False,
+            safety_only=False,
         )
         # singleShot(0)으로 지연되었으므로 아직 실행 전
         assert ks_opened == []
@@ -606,3 +632,87 @@ def test_n7_startup_promo_and_killswitch_quit_cleanly_inside_event_loop() -> Non
     assert ks_opened == [True]
     assert rc2 == 0
     assert ctrl2._quitting is True
+
+
+def test_update_snooze_and_skip_actually_suppress_auto_alerts() -> None:
+    """회귀: '7일 동안 안 보기'/'이 버전 건너뛰기' 저장 후에도 자동 알림이 다시 뜨던 배선 버그.
+    컨트롤러는 should_show_update_alert 로 억제를 강제해야 한다 (수동 확인·force_update는 예외)."""
+    from app.storage import LoadResult
+    from main import SsakWindowSplitController
+    from ssak_update import UpdateAlertPrefs
+
+    app = _app()
+    cfg = AppConfig(promo_mode="off")
+    cfg.ensure_nine_slots()
+
+    class _NoopBackend:
+        def get_own_pid(self) -> int:
+            return 9999
+
+        def enumerate_monitors(self) -> list[MonitorInfo]:
+            return [MonitorInfo(0, r"\\.\DISPLAY1", True, PixelRect(0, 0, 1920, 1040), PixelRect(0, 0, 1920, 1080))]
+
+        def enumerate_windows(self, include_tool_windows: bool = False) -> list[LiveWindow]:
+            return []
+
+        def get_window_rects(self, hwnd: int):
+            return None
+
+        def is_window_alive(self, hwnd: int) -> bool:
+            return False
+
+        def is_window_hung(self, hwnd: int) -> bool:
+            return False
+
+        def restore_window(self, hwnd: int) -> WindowOpResult:
+            return WindowOpResult(ok=True)
+
+        def move_and_show_window(self, *args, **kwargs) -> WindowOpResult:
+            return WindowOpResult(ok=True)
+
+        def minimize_window(self, hwnd: int) -> WindowOpResult:
+            return WindowOpResult(ok=True)
+
+    import time
+
+    with patch("main.Win32Backend", return_value=_NoopBackend()), \
+         patch("main.load_config", return_value=LoadResult(config=cfg)), \
+         patch("main.fetch_promo_async"), \
+         patch("main.check_for_update"), \
+         patch("app.hotkeys.GlobalHotkeyManager.reload", return_value=[]):
+        ctrl = SsakWindowSplitController(app, start_minimized=False)
+        ctrl.start()
+
+        shown = []
+
+        import app.ui.dialogs as dlg_mod
+        orig_exec = dlg_mod.UpdateDialog.exec
+        dlg_mod.UpdateDialog.exec = lambda self_dlg: shown.append(True) or 0
+        try:
+            new_result = {"kind": "new_version", "latest": "1.1.0", "message": "새 버전"}
+            force_result = {"kind": "force_update", "latest": "1.1.0", "required": True, "message": "지원 종료"}
+
+            # 1) 건너뛴 버전은 자동 알림 억제
+            ctrl._update_prefs = UpdateAlertPrefs(skipped_version="1.1.0")
+            ctrl._on_update_result(dict(new_result), manual=False, safety_only=False)
+            assert shown == []
+
+            # 2) 같은 버전이라도 수동 확인이면 표시
+            ctrl._on_update_result(dict(new_result), manual=True, safety_only=False)
+            assert len(shown) == 1
+
+            # 3) 더 새 버전(1.2.0)은 건너뛰기와 무관하게 표시
+            ctrl._on_update_result({"kind": "new_version", "latest": "1.2.0"}, manual=False, safety_only=False)
+            assert len(shown) == 2
+
+            # 4) snooze 기간에는 자동 알림 억제
+            ctrl._update_prefs = UpdateAlertPrefs(snooze_until=time.time() + 3 * 86400.0)
+            ctrl._on_update_result(dict(new_result), manual=False, safety_only=False)
+            assert len(shown) == 2
+
+            # 5) snooze 중에도 force_update는 항상 표시
+            ctrl._on_update_result(dict(force_result), manual=False, safety_only=False)
+            assert len(shown) == 3
+        finally:
+            dlg_mod.UpdateDialog.exec = orig_exec
+            ctrl._quitting = True
