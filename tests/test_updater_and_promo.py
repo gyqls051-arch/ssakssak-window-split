@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from app import DEFAULT_OFFCUT_URL, LATEST_RELEASE_URL
-from app.models import PROMO_MODE_OFF, PROMO_MODE_ON_EXIT, PROMO_MODE_ON_START, AppConfig
+from app.models import PROMO_MODE_OFF, PROMO_MODE_ON_EXIT, AppConfig
 from app.promo import (
     FIXED_PROMO_BADGE,
     _NoRedirect as PromoNoRedirect,
@@ -144,7 +144,7 @@ def test_b3_and_m12_promo_ignores_remote_subtitle_and_restricts_host() -> None:
 
     cfg = AppConfig(promo_mode=PROMO_MODE_ON_EXIT, promo_snooze_date="")
     assert should_show_promo(cfg, PROMO_MODE_ON_EXIT, today="2026-12-16") is True
-    assert should_show_promo(cfg, PROMO_MODE_ON_START, today="2026-12-16") is False
+    assert should_show_promo(cfg, "on_start", today="2026-12-16") is False
 
     cfg.promo_snooze_date = "2026-12-16"
     assert should_show_promo(cfg, PROMO_MODE_ON_EXIT, today="2026-12-16") is False

@@ -13,7 +13,7 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlparse
 
-from app.models import AppConfig, AutoPlaceRule, WindowRule
+from app.models import AppConfig, AutoPlaceRule, WindowRule, _safe_int
 
 ALLOWED_EXE_EXTENSIONS = frozenset({".exe"})
 WINDOWS_RESERVED_NAMES = frozenset(
@@ -32,6 +32,7 @@ class LoadResult:
 
     config: AppConfig
     recovered_from_corrupt: bool = False
+    partially_recovered: bool = False  # 일부만 깨져 원본을 백업하고 나머지를 모두 살림
     read_locked: bool = False
     save_locked: bool = False
     backup_path: str = ""
@@ -191,8 +192,14 @@ def load_config(
     dropped_count = _count_dropped_corrupt_entries(parsed)
     if dropped_count > 0:
         backup_str, backup_ok = _backup_config_file(path)
+        if backup_ok:
+            try:
+                save_config(cfg, path)  # 고친 내용을 바로 남겨 다음 실행 때 백업이 또 쌓이지 않게 한다
+            except OSError:
+                pass
         return LoadResult(
             config=cfg,
+            partially_recovered=backup_ok,
             save_locked=not backup_ok,
             backup_path=backup_str,
             error_detail=(
@@ -212,10 +219,16 @@ def _count_dropped_corrupt_entries(parsed: dict) -> int:
         if not isinstance(raw_slots, list):
             dropped += 1
         else:
-            for slot_item in raw_slots:
+            seen_ids: set[int] = set()
+            for position, slot_item in enumerate(raw_slots, start=1):
                 if not isinstance(slot_item, dict):
                     dropped += 1
                     continue
+                # 번호가 겹치거나 1~9를 벗어나면 다른 자리로 옮겨지므로 원본을 남겨야 한다
+                slot_id = _safe_int(slot_item.get("slot_id"), position)
+                if not 1 <= slot_id <= 9 or slot_id in seen_ids:
+                    dropped += 1
+                seen_ids.add(slot_id)
                 raw_layouts = slot_item.get("layouts_by_topology")
                 if raw_layouts is None:
                     continue

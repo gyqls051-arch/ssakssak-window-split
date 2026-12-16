@@ -11,7 +11,6 @@ LAUNCH_POLICY_AUTO_LAUNCH = "auto_launch"
 LAUNCH_POLICY_INHERIT = "inherit"
 
 PROMO_MODE_ON_EXIT = "on_exit"
-PROMO_MODE_ON_START = "on_start"
 PROMO_MODE_OFF = "off"
 
 PAD_MODE_PINNED = "pinned"
@@ -307,6 +306,10 @@ class WorkspaceSlot:
     def active_rule_count(self, topology_key: str) -> int:
         return sum(1 for r in self.rules_for_topology(topology_key) if r.enabled)
 
+    def has_content(self) -> bool:
+        """사용자가 만든 내용(배치 또는 이름)이 있는지."""
+        return bool(self.name) or any(self.layouts_by_topology.values())
+
     def is_empty(self, topology_key: str | None = None) -> bool:
         if topology_key is not None:
             return len(self.rules_for_topology(topology_key)) == 0
@@ -327,7 +330,10 @@ class WorkspaceSlot:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any], default_slot_id: int) -> "WorkspaceSlot":
-        slot_id = max(1, min(9, _safe_int(data.get("slot_id"), default_slot_id)))
+        # 범위를 벗어난 번호는 1이나 9로 누르지 않고 0(주소 없음)으로 두어 다른 슬롯을 덮지 않게 한다
+        slot_id = _safe_int(data.get("slot_id"), default_slot_id)
+        if not 1 <= slot_id <= 9:
+            slot_id = 0
         raw_layouts = data.get("layouts_by_topology", {})
         layouts: dict[str, list[WindowRule]] = {}
         if isinstance(raw_layouts, dict):
@@ -346,7 +352,7 @@ class WorkspaceSlot:
         if "hotkey" in data and data["hotkey"] is not None:
             hotkey = str(data["hotkey"]).strip()
         else:
-            hotkey = f"Ctrl+Alt+{slot_id}"
+            hotkey = f"Ctrl+Alt+{slot_id}" if slot_id else ""
         return cls(
             slot_id=slot_id,
             name=str(data.get("name") or ""),
@@ -529,7 +535,29 @@ class AppConfig:
     slots: list[WorkspaceSlot] = field(default_factory=list)
 
     def ensure_nine_slots(self) -> None:
-        by_id = {s.slot_id: s for s in self.slots if 1 <= s.slot_id <= 9}
+        """1~9번을 한 자리씩 채운다. 번호가 겹치거나 범위를 벗어난 슬롯은 빈 번호로 옮겨 살린다."""
+        by_id: dict[int, WorkspaceSlot] = {}
+        homeless: list[WorkspaceSlot] = []
+        for s in self.slots:
+            if not 1 <= s.slot_id <= 9:
+                homeless.append(s)
+            elif s.slot_id not in by_id:
+                by_id[s.slot_id] = s
+            elif by_id[s.slot_id].has_content() or not s.has_content():
+                homeless.append(s)
+            else:  # 먼저 온 쪽이 빈 껍데기면 내용이 있는 쪽이 그 번호를 쓴다
+                homeless.append(by_id[s.slot_id])
+                by_id[s.slot_id] = s
+        for s in homeless:
+            free = next((i for i in range(1, 10) if i not in by_id), None)
+            if free is None or not s.has_content():
+                continue
+            s.slot_id = free
+            taken = {o.hotkey.lower() for o in by_id.values() if o.hotkey}
+            if s.hotkey.lower() in taken:
+                default_hotkey = f"Ctrl+Alt+{free}"
+                s.hotkey = "" if default_hotkey.lower() in taken else default_hotkey
+            by_id[free] = s
         result: list[WorkspaceSlot] = []
         for idx in range(1, 10):
             if idx in by_id:
@@ -615,7 +643,7 @@ class AppConfig:
             policy = LAUNCH_POLICY_RUNNING_ONLY
 
         promo_mode = str(data.get("promo_mode") or PROMO_MODE_ON_EXIT)
-        if promo_mode not in (PROMO_MODE_ON_EXIT, PROMO_MODE_ON_START, PROMO_MODE_OFF):
+        if promo_mode not in (PROMO_MODE_ON_EXIT, PROMO_MODE_OFF):
             promo_mode = PROMO_MODE_ON_EXIT
 
         raw_pos = data.get("pad_position")

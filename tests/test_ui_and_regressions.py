@@ -8,11 +8,12 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+import pytest
 from PySide6.QtCore import QRect, QTimer, Qt
 from PySide6.QtWidgets import QApplication, QLabel, QPushButton
 
 from app.models import (
-    PROMO_MODE_ON_START,
+    PROMO_MODE_ON_EXIT,
     AppConfig,
     LiveWindow,
     MonitorInfo,
@@ -122,17 +123,16 @@ def test_b3_and_m13_offcut_branding_isolation_and_start_exit_copy() -> None:
 
     # 원격에서 자매 브랜드 문구가 들어있는 PromoInfo를 넘겨도 UI는 '추천 도구 · AD' 고정
     forged = PromoInfo(subtitle="싹싹김치의 자매 브랜드")
-    exit_dlg = ExitPromoDialog(forged, theme, trigger="on_exit")
+    exit_dlg = ExitPromoDialog(forged, theme)
     exit_texts = [l.text() for l in exit_dlg.findChildren(QLabel) if l.text()]
     assert FIXED_PROMO_BADGE in exit_texts
     assert all("자매" not in t for t in exit_texts)
     assert "종료" in exit_dlg.windowTitle()
 
-    start_dlg = ExitPromoDialog(default_promo(), theme, trigger=PROMO_MODE_ON_START)
-    assert "시작" in start_dlg.windowTitle()
-    btn_texts = [b.text() for b in start_dlg.findChildren(QPushButton)]
-    assert "닫기" in btn_texts
-    assert "종료하기" not in btn_texts
+    # 시작할 때 띄우는 팝업은 없앴다: 종류를 고르는 인자도, 전용 그림도 남지 않는다
+    with pytest.raises(TypeError):
+        ExitPromoDialog(default_promo(), theme, trigger="on_start")
+    assert not (ROOT / "app" / "assets" / "popup_start.png").exists()
 
 
 def test_promo_image_label_uses_signal_not_instance_monkeypatch() -> None:
@@ -143,7 +143,7 @@ def test_promo_image_label_uses_signal_not_instance_monkeypatch() -> None:
 
     _app()
     theme = get_theme("dark")
-    dlg = ExitPromoDialog(default_promo(), theme, trigger="on_exit")
+    dlg = ExitPromoDialog(default_promo(), theme)
     labels = [l for l in dlg.findChildren(QLabel) if l.objectName() == "AdImage"]
     assert labels, "embedded popup image label missing"
     label = labels[0]
@@ -151,11 +151,11 @@ def test_promo_image_label_uses_signal_not_instance_monkeypatch() -> None:
     assert hasattr(type(label), "clicked"), "clickable label must expose a Qt Signal"
 
     for _ in range(10):
-        d = ExitPromoDialog(default_promo(), theme, trigger="on_exit")
+        d = ExitPromoDialog(default_promo(), theme)
         del d
     gc.collect()
     # 손상됐다면 이후 painting/위젯 생성에서 access violation으로 프로세스가 죽는다.
-    probe = ExitPromoDialog(default_promo(), theme, trigger="on_start")
+    probe = ExitPromoDialog(default_promo(), theme)
     assert probe is not None
     snap = SnapOverlayWindow(theme)
     snap.hide()
@@ -524,14 +524,14 @@ def test_m17_offscreen_pad_detection_and_m18_svg_qss_and_m4_m16_dialogs() -> Non
     assert dlg.confirm_btn.isDefault() is False
 
 
-def test_n7_startup_promo_and_killswitch_quit_cleanly_inside_event_loop() -> None:
-    """n7 회귀: 시작 시 1회 팝업이 start()를 막지 않고 QTimer.singleShot(0)로 app.exec() 뒤 표시되며,
-    팝업 중 트레이 종료 또는 killswitch 수신 시 고아 프로세스 없이 이벤트 루프가 정상 종료된다."""
+def test_n7_exit_promo_once_and_killswitch_quit_cleanly_inside_event_loop() -> None:
+    """n7 회귀: 시작할 때는 팝업이 없고, 종료할 때 한 번만 뜬다. 팝업 중 종료를 또 누르거나
+    killswitch를 받아도 고아 프로세스 없이 이벤트 루프가 끝난다."""
     from app.storage import LoadResult
     from main import SsakWindowSplitController
 
     app = _app()
-    cfg = AppConfig(promo_mode=PROMO_MODE_ON_START, promo_snooze_date="")
+    cfg = AppConfig(promo_mode=PROMO_MODE_ON_EXIT, promo_snooze_date="")
     cfg.ensure_nine_slots()
 
     class _NoopBackend:
@@ -562,7 +562,7 @@ def test_n7_startup_promo_and_killswitch_quit_cleanly_inside_event_loop() -> Non
         def minimize_window(self, hwnd: int) -> WindowOpResult:
             return WindowOpResult(ok=True)
 
-    # 케이스 1: 시작 팝업 중 트레이 종료(request_quit) -> app.exec()가 정상 반환
+    # 케이스 1: 종료 팝업 중 트레이 종료를 또 누름 -> 팝업은 한 번뿐이고 app.exec()가 정상 반환
     promo_opened = []
     orig_exec = ExitPromoDialog.exec
 
@@ -570,6 +570,7 @@ def test_n7_startup_promo_and_killswitch_quit_cleanly_inside_event_loop() -> Non
         promo_opened.append(True)
         # 팝업이 열린 직후 트레이에서 종료를 누른 상황 시뮬레이션
         QTimer.singleShot(10, ctrl.request_quit)
+        QTimer.singleShot(40, self_dlg.accept)
         return orig_exec(self_dlg)
 
     with patch("main.Win32Backend", return_value=_NoopBackend()), \
@@ -582,6 +583,10 @@ def test_n7_startup_promo_and_killswitch_quit_cleanly_inside_event_loop() -> Non
         ctrl.start()
         # start() 직후(app.exec() 진입 전)에는 팝업이 아직 열리지 않아야 함
         assert promo_opened == []
+        for _ in range(5):
+            app.processEvents()
+        assert promo_opened == []  # 시작 뒤 이벤트가 돌아도 뜨지 않는다
+        QTimer.singleShot(0, ctrl.request_quit)
         # 안전 타임아웃(고아 루프 방지)
         guard = QTimer()
         guard.setSingleShot(True)

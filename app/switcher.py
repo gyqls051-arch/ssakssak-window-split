@@ -16,6 +16,7 @@ from app.matcher import (
     assign_order_indices,
     find_windows_to_minimize,
     is_protected_window,
+    match_rules,
     match_rules_to_windows,
 )
 from app.models import (
@@ -69,6 +70,7 @@ class SwitchReport:
     skipped_closed_count: int = 0
     minimized_others_count: int = 0
     monitor_fallback_count: int = 0
+    skipped_ambiguous_count: int = 0
     cancelled: bool = False
     issues: list[SwitchIssue] = field(default_factory=list)
 
@@ -89,8 +91,11 @@ class SwitchReport:
             parts.append(f"다른 창 {self.minimized_others_count}개 최소화")
         if self.monitor_fallback_count:
             parts.append(f"모니터 변경 폴백 {self.monitor_fallback_count}개")
-        if self.issues:
-            parts.append(f"실패 {len(self.issues)}개")
+        if self.skipped_ambiguous_count:
+            parts.append(f"제목이 달라진 창 {self.skipped_ambiguous_count}개 건너뜀")
+        failed = len(self.issues) - self.skipped_ambiguous_count
+        if failed > 0:
+            parts.append(f"실패 {failed}개")
         status = "전환 실패" if (self.moved_count == 0 and self.issues) else "전환 완료"
         return f"'{name}' {status} · " + " / ".join(parts)
 
@@ -228,6 +233,35 @@ def safe_launch_executable(
             set_dll_directory(prev_dll_dir)
 
 
+def _is_same_app(a: WindowRule, b: WindowRule) -> bool:
+    """두 규칙이 같은 프로그램을 가리키는지. 저장할 때 AUMID가 빠졌거나 경로 표기가 달라도 알아본다."""
+    if a.aumid and b.aumid:
+        return a.aumid.strip().lower() == b.aumid.strip().lower()
+
+    def _exe(rule: WindowRule) -> str:
+        return (rule.exe_name.strip() or Path(rule.exe_path.strip().replace("\\", "/")).name).lower()
+
+    return bool(_exe(a)) and _exe(a) == _exe(b)
+
+
+@dataclass
+class _RecentLaunch:
+    rule: WindowRule
+    at: float
+    process: object = None
+
+    def still_starting(self, now: float) -> bool:
+        if not 0 <= now - self.at < RELAUNCH_GUARD_SEC:
+            return False
+        poll = getattr(self.process, "poll", None)
+        code = poll() if callable(poll) else None
+        return code in (None, 0)  # 오류로 바로 꺼진 앱은 다시 켤 수 있다
+
+
+# 켜 둔 앱이 아직 창을 띄우지 못했을 때 같은 앱을 또 켜지 않는 시간
+RELAUNCH_GUARD_SEC = 60.0
+
+
 class WorkspaceSwitcher:
     """실제 작업공간 전환 로직 (UI와 분리되어 단위 테스트 가능)."""
 
@@ -246,6 +280,50 @@ class WorkspaceSwitcher:
         self._monotonic = monotonic_fn or time.monotonic
         self._is_elevated_fn = is_elevated_fn
         self._launch_stability_sec = max(0.0, float(launch_stability_sec))
+        self._recent_launches: list[_RecentLaunch] = []
+
+    def _launch_once(self, rule: WindowRule) -> tuple[bool, str]:
+        """방금 켠 앱이 아직 뜨는 중이면 다시 켜지 않고, 아니면 한 번 켠다."""
+        now = self._monotonic()
+        self._recent_launches = [r for r in self._recent_launches if r.still_starting(now)]
+        if any(_is_same_app(r.rule, rule) for r in self._recent_launches):
+            return True, ""
+        started: list[object] = []
+
+        def _factory(*args, **kwargs):
+            started.append((self._popen_factory or subprocess.Popen)(*args, **kwargs))
+            return started[-1]
+
+        ok, err = safe_launch_executable(
+            rule.exe_path,
+            aumid=rule.aumid,
+            popen_factory=_factory,
+            is_elevated_fn=self._is_elevated_fn,
+        )
+        if ok:
+            self._recent_launches.append(_RecentLaunch(rule, now, started[-1] if started else None))
+        return ok, err
+
+    def _forget_launch(self, rule: WindowRule) -> None:
+        """창이 떴으므로 다음에는 다시 켤 수 있다."""
+        self._recent_launches = [r for r in self._recent_launches if not _is_same_app(r.rule, rule)]
+
+    @staticmethod
+    def _report_ambiguous(
+        report: SwitchReport, ambiguous: list[tuple[WindowRule, list[LiveWindow]]]
+    ) -> None:
+        for rule, windows in ambiguous:
+            report.skipped_ambiguous_count += 1
+            report.issues.append(
+                SwitchIssue(
+                    app_label=rule.app_label,
+                    reason_title=f"{rule.app_label} 창 {len(windows)}개 중 저장한 제목과 맞는 창이 없어 건너뛰었습니다",
+                    cause=f"저장할 때 제목은 '{rule.title_hint}'였습니다.",
+                    action_hint="원하는 창을 제자리에 둔 뒤 현재 화면을 다시 저장해 주세요.",
+                    technical_detail="; ".join(w.title for w in windows)[:400],
+                    toast_only=True,
+                )
+            )
 
     def apply_rule_to_window(
         self,
@@ -358,10 +436,14 @@ class WorkspaceSwitcher:
         live_windows = self._backend.enumerate_windows(include_tool_windows=include_tools)
         own_pid = self._backend.get_own_pid()
 
-        matched, unmatched = match_rules_to_windows(rules, live_windows, own_pid)
+        found = match_rules(rules, live_windows, own_pid)
+        matched, unmatched = found.matched, found.unmatched
+        self._report_ambiguous(report, found.ambiguous)
         matched_hwnds: set[int] = {w.hwnd for _r, w in matched}
+        # 고르지 못해 건너뛴 앱의 창은 '다른 창 최소화'에서도 건드리지 않는다
+        untouched_hwnds: set[int] = {w.hwnd for _r, windows in found.ambiguous for w in windows}
         total_steps = max(1, len(rules) + (1 if config.minimize_others_on_switch else 0))
-        completed = 0
+        completed = len(found.ambiguous)
 
         # 1단계: 이미 열려 있는 창을 저장된 z-order의 역순으로 배치 (맨 앞 창에만 포커스)
         reversed_matched = list(reversed(matched))
@@ -408,7 +490,7 @@ class WorkspaceSwitcher:
                 for w in live_windows
                 if w.aumid and not is_protected_window(w, own_pid)
             }
-            launched_keys: set[str] = set()
+            handled: list[WindowRule] = []
             launched_rules: list[WindowRule] = []
 
             for rule in pending_launch:
@@ -416,13 +498,8 @@ class WorkspaceSwitcher:
                     report.cancelled = True
                     return report
 
-                launch_key = (
-                    rule.aumid.strip().lower()
-                    or rule.exe_path.strip().lower()
-                    or rule.exe_name.strip().lower()
-                )
-                if launch_key in launched_keys:
-                    # 같은 실행 파일은 전환당 1회만 실행 (다중 창 규칙은 대기 목록에는 유지)
+                if any(_is_same_app(rule, other) for other in handled):
+                    # 같은 앱은 전환당 1회만 실행 (다중 창 규칙은 대기 목록에는 유지)
                     launched_rules.append(rule)
                     continue
 
@@ -438,14 +515,9 @@ class WorkspaceSwitcher:
                         else f"{rule.app_label} 프로그램을 자동 실행하는 중…"
                     ),
                 )
-                ok, err = safe_launch_executable(
-                    rule.exe_path,
-                    aumid=rule.aumid,
-                    popen_factory=self._popen_factory,
-                    is_elevated_fn=self._is_elevated_fn,
-                )
+                ok, err = self._launch_once(rule)
                 if ok:
-                    launched_keys.add(launch_key)
+                    handled.append(rule)
                     launched_rules.append(rule)
                 else:
                     report.issues.append(
@@ -504,6 +576,7 @@ class WorkspaceSwitcher:
                         )
                         matched_hwnds.add(win.hwnd)
                         placed_rules.add(id(rule))
+                        self._forget_launch(rule)
                         if used_fallback:
                             report.monitor_fallback_count += 1
                         if res.ok:
@@ -527,10 +600,12 @@ class WorkspaceSwitcher:
                     unclaimed_windows = [
                         w for w in latest_windows if w.hwnd not in matched_hwnds
                     ]
-                    fallback_matched, still_missing = match_rules_to_windows(
-                        remaining, unclaimed_windows, own_pid, strict_class=False
-                    )
-                    for rule, win in fallback_matched:
+                    late = match_rules(remaining, unclaimed_windows, own_pid, strict_class=False)
+                    self._report_ambiguous(report, late.ambiguous)
+                    untouched_hwnds |= {w.hwnd for _r, windows in late.ambiguous for w in windows}
+                    completed += len(late.ambiguous)
+                    for rule, win in late.matched:
+                        self._forget_launch(rule)
                         res, used_fallback = self.apply_rule_to_window(
                             rule, win, monitors, bring_to_front=True, raise_zorder=True
                         )
@@ -543,7 +618,7 @@ class WorkspaceSwitcher:
                         else:
                             report.issues.append(self._issue_for_move_failure(rule, win, res))
                         completed += 1
-                    remaining = still_missing
+                    remaining = late.unmatched
 
                 for rule in remaining:
                     report.issues.append(
@@ -561,7 +636,9 @@ class WorkspaceSwitcher:
         if config.minimize_others_on_switch and not _cancelled() and report.moved_count > 0:
             _emit(90, "작업공간에 포함되지 않은 다른 창을 정리하는 중…")
             latest_windows = self._backend.enumerate_windows(include_tool_windows=False)
-            to_minimize = find_windows_to_minimize(latest_windows, matched_hwnds, own_pid)
+            to_minimize = find_windows_to_minimize(
+                latest_windows, matched_hwnds | untouched_hwnds, own_pid
+            )
             for win in to_minimize:
                 res = self._backend.minimize_window(win.hwnd)
                 if res.ok:

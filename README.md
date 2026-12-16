@@ -74,7 +74,7 @@ pyinstaller --noconfirm build.spec
 
 ## 설정 저장 위치 및 보안 원칙
 
-- 설정 파일: `%APPDATA%\SsakKimchi\WindowSplit\config.json` (일시적 잠금 시 재시도 및 덮어쓰기 방지, 실제 JSON 손상 시 `.bak` 백업 성공 후에만 복구)
+- 설정 파일: `%APPDATA%\SsakKimchi\WindowSplit\config.json` (일시적 잠금 시 재시도 및 덮어쓰기 방지, 실제 JSON 손상 시 `.bak` 백업 성공 후에만 복구, 작업공간 번호가 겹치거나 범위를 벗어나면 원본을 백업한 뒤 빈 번호로 옮겨 살리고 알림)
 - 외부 실행: `shell=False`, 절대 로컬 경로 `.exe` 검증(UNC/`\\?\` 차단), 관리자 권한 실행 시 자동 실행 차단, 자식 프로세스 Qt 환경 격리
 - 외부 링크: `https://` 프로토콜 및 허용 호스트 검증
 - 업데이트 안내: 공식 GitHub Releases(`https://github.com/gyqls051-arch/ssakssak-window-split/releases`) 비동기 확인
@@ -85,7 +85,7 @@ pyinstaller --noconfirm build.spec
 - **두 모니터에 걸쳐 있는 창:** 창 영역은 교차 면적이 가장 큰 단일 모니터의 작업 영역(`0.0~1.0`) 기준으로 정규화되므로, 두 모니터에 걸쳐 넓게 펼쳐 둔 창은 한 모니터 범위 안으로 맞춰져 저장됩니다.
 - **Microsoft Store(WindowsApps) / UWP 앱:** `GetApplicationUserModelId`와 `ApplicationFrameHost` 자식 `CoreWindow`를 통해 앱 식별 및 `shell:AppsFolder\<AUMID>` 실행을 지원하지만, 일부 특수 패키지나 업데이트로 클래스명이 바뀐 앱은 수동 실행 후 배치해야 할 수 있습니다.
 - **분리 패널(툴윈도우):** Premiere Pro 등의 분리 패널은 앱 자체 작업공간 복원과 겹칠 수 있어 "실험적" 토글로 제공합니다.
-- **같은 앱의 다중 창(브라우저 등):** 앱이나 PC를 재시작한 뒤에는 저장된 창 제목 힌트와 창 순번으로 구분하므로, 탭 제목이 수시로 바뀌는 브라우저는 순번에 의존할 수 있습니다.
+- **같은 앱의 다중 창(브라우저 등):** 같은 앱의 창이 하나뿐이면 제목이 달라져도 그 창을 옮깁니다. 여러 개인데 제목이 하나도 맞지 않으면 아무 창이나 고르지 않고 건너뛴 뒤, 무엇을 건너뛰었는지 알려 줍니다.
 
 ## 라이선스
 

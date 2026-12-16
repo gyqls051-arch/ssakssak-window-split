@@ -24,7 +24,6 @@ from app.models import (
     PAD_MODE_PINNED,
     PAD_MODE_POPUP,
     PROMO_MODE_ON_EXIT,
-    PROMO_MODE_ON_START,
     AppConfig,
 )
 from app.monitor import topology_key
@@ -97,7 +96,7 @@ def _is_rect_visible_on_screens(rect: QRect, screens) -> bool:
 
 def _run_self_check() -> int:
     """CI/패키징 검증용 헤드리스 자가 점검 (창 이동·전역 단축키 등록 없음)."""
-    for fname in ("check_white.svg", "chevron_down_dark.svg", "chevron_down_light.svg", "app_icon.ico", "popup_start.png", "popup_exit.png"):
+    for fname in ("check_white.svg", "chevron_down_dark.svg", "chevron_down_light.svg", "app_icon.ico", "popup_exit.png"):
         p = asset_path(fname)
         if not os.path.isfile(p):
             sys.stderr.write(f"Missing asset: {p}\n")
@@ -134,6 +133,7 @@ class SsakWindowSplitController(QObject):
         self._save_locked = load_res.save_locked
         self._read_locked_detail = load_res.error_detail if load_res.read_locked else ""
         self._recovered_notice = load_res.backup_path if load_res.recovered_from_corrupt else ""
+        self._partial_notice = load_res.backup_path if load_res.partially_recovered else ""
         self._update_prefs_path = default_config_dir() / "update_prefs.json"
         self._update_prefs = load_alert_prefs(self._update_prefs_path)
 
@@ -199,6 +199,8 @@ class SsakWindowSplitController(QObject):
 
         # 설정창
         self._settings.config_changed.connect(self._persist_and_refresh)
+        # 창 위치·크기 저장은 화면을 다시 그리지 않는다 (입력 중인 글자가 지워지지 않게)
+        self._settings.window_state_changed.connect(self._safe_save_config)
         self._settings.capture_slot_requested.connect(self.open_capture_dialog)
         self._settings.switch_slot_requested.connect(self.switch_slot)
         self._settings.hotkeys_reload_requested.connect(lambda: self._reload_hotkeys(silent=False))
@@ -257,16 +259,16 @@ class SsakWindowSplitController(QObject):
                 "손상된 이전 설정을 백업(.bak)하고 기본 설정으로 안전 복구했습니다.",
                 is_warning=True,
             )
-
-        # n7: 시작 시 1회 팝업을 app.exec() 진입 이후로 지연해 팝업 중 트레이 종료 시 고아 프로세스 방지
-        if should_show_promo(self._config, PROMO_MODE_ON_START) and self._promo_info.enabled:
-            QTimer.singleShot(0, self._show_startup_promo_if_needed)
-
-    def _show_startup_promo_if_needed(self) -> None:
-        if self._quitting:
-            return
-        if should_show_promo(self._config, PROMO_MODE_ON_START) and self._promo_info.enabled:
-            self._show_promo_dialog(trigger=PROMO_MODE_ON_START)
+        elif self._partial_notice:
+            self._notify_toast(
+                "설정 일부가 깨져 있어 원본을 백업(.bak)하고 읽을 수 있는 작업공간은 모두 살렸습니다.",
+                is_warning=True,
+            )
+        elif self._save_locked:
+            self._notify_toast(
+                "깨진 설정을 백업하지 못해 원본을 지키려고 저장을 잠갔습니다. 디스크 공간과 폴더 권한을 확인해 주세요.",
+                is_warning=True,
+            )
 
     def _on_ipc_message(self) -> None:
         conn = self._ipc.nextPendingConnection()
@@ -334,6 +336,8 @@ class SsakWindowSplitController(QObject):
     def open_settings(self) -> None:
         self._refresh_monitors()
         self._settings.refresh_all(self._config, self._monitors, self._theme)
+        if self._settings.isMinimized():
+            self._settings.showNormal()
         self._settings.show()
         self._settings.raise_()
         self._settings.activateWindow()
@@ -794,7 +798,7 @@ class SsakWindowSplitController(QObject):
         if self._update_prefs.auto_check_enabled:
             self._promo_info = info
 
-    def _show_promo_dialog(self, trigger: str = PROMO_MODE_ON_EXIT) -> None:
+    def _show_promo_dialog(self) -> None:
         def _snooze() -> None:
             self._config.promo_snooze_date = today_iso()
             self._safe_save_config()
@@ -803,7 +807,6 @@ class SsakWindowSplitController(QObject):
             promo=self._promo_info,
             theme=self._theme,
             on_snooze_today=_snooze,
-            trigger=trigger,
         )
         self._active_modal = dlg
         try:
@@ -851,6 +854,7 @@ class SsakWindowSplitController(QObject):
         if self._quitting:
             return
         self._quitting = True
+        self._settings.commit_pending_edits()
         had_modal = self._active_modal is not None
         self._close_active_modal()
         if (
@@ -858,7 +862,7 @@ class SsakWindowSplitController(QObject):
             and should_show_promo(self._config, PROMO_MODE_ON_EXIT)
             and self._promo_info.enabled
         ):
-            self._show_promo_dialog(trigger=PROMO_MODE_ON_EXIT)
+            self._show_promo_dialog()
         self.cleanup_resources()
         self._app.quit()
         QTimer.singleShot(0, self._app.quit)
