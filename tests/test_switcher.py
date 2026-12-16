@@ -285,8 +285,8 @@ def test_m7_auto_launch_launches_same_exe_once_and_skips_already_running(tmp_pat
     slot.set_rules_for_topology(
         "1모니터",
         [
-            WindowRule(app_label="Premiere 1", exe_name="Premiere.exe", exe_path=str(prem_exe), class_name="MainClass", order_index=0, launch_policy=LAUNCH_POLICY_AUTO_LAUNCH),
-            WindowRule(app_label="Premiere 2", exe_name="Premiere.exe", exe_path=str(prem_exe), class_name="MainClass", order_index=1, launch_policy=LAUNCH_POLICY_AUTO_LAUNCH),
+            WindowRule(app_label="Premiere 1", exe_name="Premiere.exe", exe_path=str(prem_exe), class_name="MainClass", title_hint="Timeline", order_index=0, launch_policy=LAUNCH_POLICY_AUTO_LAUNCH),
+            WindowRule(app_label="Premiere 2", exe_name="Premiere.exe", exe_path=str(prem_exe), class_name="MainClass", title_hint="Monitor", order_index=1, launch_policy=LAUNCH_POLICY_AUTO_LAUNCH),
         ],
     )
     sw = WorkspaceSwitcher(

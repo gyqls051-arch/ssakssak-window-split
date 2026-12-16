@@ -114,13 +114,15 @@ def test_m1_two_windows_split_across_slots_and_subset_capture() -> None:
     assert [w.hwnd for _, w in sub_matched] == [32, 33]
 
 
-def test_order_index_score_distinguishes_same_exe_without_titles() -> None:
-    """M19(11): 창 순번 점수가 제거되면 실패하는 테스트."""
+def test_same_titles_are_not_guessed_by_position() -> None:
+    """제목이 똑같은 창 둘 중 하나만 저장했으면 위치로 짐작하지 않는다. 둘 다 저장했으면 순서대로 놓는다."""
     w1 = _win(101, "notepad.exe", "제목 없음", left=0)
     w2 = _win(102, "notepad.exe", "제목 없음", left=960)
     rule_second = WindowRule(app_label="메모장 #2", exe_name="notepad.exe", order_index=1)
-    matched, _ = match_rules_to_windows([rule_second], [w1, w2], own_pid=9999)
-    assert matched[0][1].hwnd == 102
+    assert match_rules_to_windows([rule_second], [w1, w2], own_pid=9999) == ([], [rule_second])
+    both = [WindowRule.from_dict(r.to_dict()) for r in capture_windows_to_rules([w2, w1], _mon())]
+    matched, _ = match_rules_to_windows(both, [w1, w2], own_pid=9999)
+    assert {r.order_index: w.hwnd for r, w in matched} == {0: 101, 1: 102}
 
 
 def test_r2_restart_same_app_two_windows_tables_and_partial_match(tmp_path) -> None:
@@ -230,7 +232,7 @@ def test_r2_restart_same_app_two_windows_tables_and_partial_match(tmp_path) -> N
         left_titles.append(leftmost.title)
     assert left_titles == ["Project A", "Project B", "Project A"]
 
-    # 부분 일치: 후보가 정확히 1개일 때만 순번보다 우선, 2개 이상이면 순번 우선
+    # 문서 부분이 같은 창이 하나면 그 창, 하나도 같지 않으면 순번으로 짐작하지 않는다
     r_partial = WindowRule(
         app_label="Code",
         exe_name="Code.exe",
@@ -249,7 +251,6 @@ def test_r2_restart_same_app_two_windows_tables_and_partial_match(tmp_path) -> N
     )
     assert m_uniq[0][1].hwnd == 22
 
-    # 후보 2개 모두 부분 일치 -> 순번(order_index=1)이 결정
     r_ambig = WindowRule(
         app_label="Code",
         exe_name="Code.exe",
@@ -265,7 +266,7 @@ def test_r2_restart_same_app_two_windows_tables_and_partial_match(tmp_path) -> N
         ],
         own_pid=9999,
     )
-    assert m_ambig[0][1].hwnd == 32
+    assert m_ambig == []
 
 
 def test_m9_aumid_matches_even_when_versioned_exe_path_changes() -> None:
@@ -297,9 +298,10 @@ def test_tool_window_requires_explicit_opt_in() -> None:
         WindowRule(app_label="Premiere 1", exe_name="Adobe Premiere Pro.exe", order_index=0, include_tool_window=False),
         WindowRule(app_label="Premiere 2", exe_name="Adobe Premiere Pro.exe", order_index=1, include_tool_window=False),
     ]
-    matched, unmatched = match_rules_to_windows(rules_default, live, own_pid=9999)
-    assert len(matched) == 1
-    assert len(unmatched) == 1
+    matched, _ = match_rules_to_windows(rules_default[:1], live, own_pid=9999)
+    assert [w.hwnd for _r, w in matched] == [201]
+    # 칸이 둘인데 창이 하나면 어느 칸의 창인지 모른다
+    assert match_rules_to_windows(rules_default, live, own_pid=9999)[0] == []
 
     rules_opt_in = [
         WindowRule(app_label="Premiere Main", exe_name="Adobe Premiere Pro.exe", order_index=0, include_tool_window=False),

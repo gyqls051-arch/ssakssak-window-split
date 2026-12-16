@@ -25,6 +25,7 @@ from app.models import (
     PAD_MODE_POPUP,
     PROMO_MODE_ON_EXIT,
     AppConfig,
+    LiveWindow,
 )
 from app.monitor import topology_key
 from app.promo import (
@@ -167,8 +168,7 @@ class SsakWindowSplitController(QObject):
             self._pad.move(self._config.pad_position[0], self._config.pad_position[1])
         self._ensure_pad_on_screen()
 
-        self._settings = SettingsWindow(self._config, self._monitors, self._theme)
-        self._settings.set_update_auto_check_enabled(self._update_prefs.auto_check_enabled)
+        self._settings: SettingsWindow | None = None  # 처음 열 때 만든다
         self._snap_overlay = SnapOverlayWindow(self._theme)
         self._tray = TrayController(self)
 
@@ -204,19 +204,6 @@ class SsakWindowSplitController(QObject):
         self._pad.position_changed.connect(self._save_pad_position)
         self._pad.size_changed.connect(self._save_pad_size)
 
-        # 설정창
-        self._settings.config_changed.connect(self._persist_and_refresh)
-        # 창 위치·크기 저장은 화면을 다시 그리지 않는다 (입력 중인 글자가 지워지지 않게)
-        self._settings.window_state_changed.connect(self._safe_save_config)
-        self._settings.capture_slot_requested.connect(self.open_capture_dialog)
-        self._settings.switch_slot_requested.connect(self.switch_slot)
-        self._settings.hotkeys_reload_requested.connect(lambda: self._reload_hotkeys(silent=False))
-        self._settings.theme_changed.connect(self._apply_theme)
-        self._settings.autostart_toggled.connect(self._handle_autostart_toggle)
-        self._settings.check_update_requested.connect(lambda: self._check_update(manual=True))
-        self._settings.update_auto_check_toggled.connect(self._handle_update_auto_toggle)
-        self._settings.open_pad_requested.connect(self.show_pad)
-
         # 트레이
         self._tray.toggle_pad_requested.connect(self.toggle_pad)
         self._tray.reset_pad_position_requested.connect(self.reset_pad_position)
@@ -238,6 +225,38 @@ class SsakWindowSplitController(QObject):
         # M17: 모니터 분리 시 화면 밖에 남은 패드를 주 모니터로 복귀
         self._app.screenRemoved.connect(self._on_screen_removed)
         self._app.aboutToQuit.connect(self.cleanup_resources)
+
+    def _ensure_settings(self) -> SettingsWindow:
+        """설정 창은 처음 열 때 만든다. 패드만 쓰는 동안에는 메모리를 쓰지 않는다."""
+        if self._settings is not None:
+            return self._settings
+        win = SettingsWindow(self._config, self._monitors, self._theme)
+        win.set_update_auto_check_enabled(self._update_prefs.auto_check_enabled)
+        win.windows_provider = lambda: self._app_windows(False)
+        win.config_changed.connect(self._persist_and_refresh)
+        # 창 위치·크기 저장은 화면을 다시 그리지 않는다 (입력 중인 글자가 지워지지 않게)
+        win.window_state_changed.connect(self._safe_save_config)
+        win.capture_slot_requested.connect(self.open_capture_dialog)
+        win.switch_slot_requested.connect(self.switch_slot)
+        win.hotkeys_reload_requested.connect(lambda: self._reload_hotkeys(silent=False))
+        win.theme_changed.connect(self._apply_theme)
+        win.autostart_toggled.connect(self._handle_autostart_toggle)
+        win.check_update_requested.connect(lambda: self._check_update(manual=True))
+        win.update_auto_check_toggled.connect(self._handle_update_auto_toggle)
+        win.open_pad_requested.connect(self.show_pad)
+        self._settings = win
+        return win
+
+    def _settings_visible(self) -> bool:
+        return self._settings is not None and self._settings.isVisible()
+
+    def _app_windows(self, include_tools: bool) -> list[LiveWindow]:
+        own_pid = self._backend.get_own_pid()
+        return [
+            w
+            for w in self._backend.enumerate_windows(include_tool_windows=include_tools)
+            if not is_protected_window(w, own_pid)
+        ]
 
     def start(self) -> None:
         self._tray.show()
@@ -342,12 +361,13 @@ class SsakWindowSplitController(QObject):
 
     def open_settings(self) -> None:
         self._refresh_monitors()
-        self._settings.refresh_all(self._config, self._monitors, self._theme)
-        if self._settings.isMinimized():
-            self._settings.showNormal()
-        self._settings.show()
-        self._settings.raise_()
-        self._settings.activateWindow()
+        win = self._ensure_settings()
+        win.refresh_all(self._config, self._monitors, self._theme)
+        if win.isMinimized():
+            win.showNormal()
+        win.show()
+        win.raise_()
+        win.activateWindow()
 
     def _open_settings_on_slot(self, slot_id: int) -> None:
         self.open_settings()
@@ -363,19 +383,11 @@ class SsakWindowSplitController(QObject):
 
         self._refresh_monitors()
         own_pid = self._backend.get_own_pid()
-
-        def _filtered_windows(inc_tools: bool):
-            return [
-                w
-                for w in self._backend.enumerate_windows(include_tool_windows=inc_tools)
-                if not is_protected_window(w, own_pid)
-            ]
-
-        modal_parent = self._settings if self._settings.isVisible() else self._pad
+        modal_parent = self._settings if self._settings_visible() else self._pad
         dlg = CaptureDialog(
             config=self._config,
             monitors=self._monitors,
-            windows_provider=_filtered_windows,
+            windows_provider=self._app_windows,
             theme=self._theme,
             initial_slot_id=slot_id,
             own_pid=own_pid,
@@ -451,9 +463,13 @@ class SsakWindowSplitController(QObject):
         summary = report.summary_text()
         if toast_only_issues:
             first = report.issues[0]
-            summary += f" — {first.reason_title}"
-            if len(report.issues) > 1:
-                summary += f" 외 {len(report.issues) - 1}건"
+            if report.skipped_labels:
+                names = ", ".join(dict.fromkeys(report.skipped_labels))
+                summary += f" — {names}: 설정의 앱별 배치에서 놓을 창을 골라 주세요."
+            else:
+                summary += f" — {first.reason_title}"
+            if len(report.issues) > max(1, report.skipped_ambiguous_count):
+                summary += f" 외 {len(report.issues) - max(1, report.skipped_ambiguous_count)}건"
         self._notify_toast(summary, is_warning=report.has_issues or report.cancelled)
 
         if report.has_issues and not report.cancelled and not toast_only_issues:
@@ -463,7 +479,7 @@ class SsakWindowSplitController(QObject):
                 issues=report.issues,
                 theme=self._theme,
                 can_retry=True,
-                parent=self._settings if self._settings.isVisible() else None,
+                parent=self._settings if self._settings_visible() else None,
             )
             err_dlg.retry_requested.connect(lambda sid=report.slot_id: self.switch_slot(sid))
             err_dlg.exec()
@@ -584,14 +600,15 @@ class SsakWindowSplitController(QObject):
                 ],
                 theme=self._theme,
                 can_retry=False,
-                parent=self._settings if self._settings.isVisible() else None,
+                parent=self._settings if self._settings_visible() else None,
             ).exec()
             return False
 
     def _persist_and_refresh(self) -> None:
         self._safe_save_config()
+        self._auto_place.sync_rules()
         self._pad.refresh(self._config, self._theme, self._topo, self._active_slot_id)
-        if self._settings.isVisible():
+        if self._settings_visible():
             self._settings.refresh_all(self._config, self._monitors, self._theme)
         self._tray.rebuild_menu(self._config, self._topo)
 
@@ -600,7 +617,8 @@ class SsakWindowSplitController(QObject):
         self._app.setStyleSheet(build_stylesheet(self._theme))
         self._snap_overlay.apply_theme(self._theme)
         self._pad.refresh(self._config, self._theme, self._topo, self._active_slot_id)
-        self._settings.refresh_all(self._config, self._monitors, self._theme)
+        if self._settings is not None:
+            self._settings.refresh_all(self._config, self._monitors, self._theme)
 
     def _reload_hotkeys(self, silent: bool = False) -> None:
         slot_map = {s.slot_id: s.hotkey for s in self._config.slots}
@@ -633,7 +651,7 @@ class SsakWindowSplitController(QObject):
             issues=issues,
             theme=self._theme,
             can_retry=False,
-            parent=self._settings if self._settings.isVisible() else None,
+            parent=self._settings if self._settings_visible() else None,
         ).exec()
 
     def _handle_autostart_toggle(self, enabled: bool) -> None:
@@ -704,7 +722,8 @@ class SsakWindowSplitController(QObject):
             prefs = set_auto_check_enabled(self._update_prefs_path, enabled)
         except (OSError, ValueError) as exc:
             self._show_update_pref_error("시작 시 자동 확인", str(exc))
-            self._settings.set_update_auto_check_enabled(self._update_prefs.auto_check_enabled)
+            if self._settings is not None:
+                self._settings.set_update_auto_check_enabled(self._update_prefs.auto_check_enabled)
             return
         self._update_prefs = prefs
         if enabled:
@@ -756,7 +775,7 @@ class SsakWindowSplitController(QObject):
             self._start_minimized
             and not manual
             and kind == "new_version"
-            and not self._settings.isVisible()
+            and not self._settings_visible()
             and not self._pad.isVisible()
         ):
             self._tray.show_balloon(
@@ -770,7 +789,7 @@ class SsakWindowSplitController(QObject):
                 result,
                 APP_VERSION,
                 self._theme,
-                parent=self._settings if self._settings.isVisible() else None,
+                parent=self._settings if self._settings_visible() else None,
                 on_snooze=self._snooze_update_alerts,
                 on_skip=self._skip_update_version,
                 prefs=self._update_prefs,
@@ -790,7 +809,7 @@ class SsakWindowSplitController(QObject):
             result,
             APP_VERSION,
             self._theme,
-            parent=self._settings if self._settings.isVisible() else None,
+            parent=self._settings if self._settings_visible() else None,
             prefs=self._update_prefs,
         )
         self._active_modal = dlg
@@ -841,7 +860,7 @@ class SsakWindowSplitController(QObject):
         if self._pad.isVisible():
             self._pad.show_toast(message, is_warning=is_warning)
             shown = True
-        if self._settings.isVisible():
+        if self._settings_visible():
             self._settings.show_toast(message, is_warning=is_warning)
             shown = True
         # m14: 패드와 설정창이 모두 닫혀 있을 때는 트레이 알림으로 전달
@@ -861,7 +880,8 @@ class SsakWindowSplitController(QObject):
         if self._quitting:
             return
         self._quitting = True
-        self._settings.commit_pending_edits()
+        if self._settings is not None:
+            self._settings.commit_pending_edits()
         had_modal = self._active_modal is not None
         self._close_active_modal()
         if (

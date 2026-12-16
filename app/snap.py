@@ -268,7 +268,7 @@ class MagneticSnapController(QObject):
 class AutoPlaceWatcher(QObject):
     """특정 앱이 새로 실행될 때 1회만 자동 배치하는 백그라운드 감시기.
 
-    - 규칙 유무와 무관하게 열려 있던 모든 창 HWND를 기록해, 규칙 추가 시 기존 창이 끌려가지 않음
+    - 규칙이 없으면 창을 훑지 않는다. 규칙이 생기는 순간 열려 있던 창을 기록해 기존 창이 끌려가지 않음
     - 창이 실제로 닫힌 경우(IsWindow == False)에만 기록을 지워 트레이 숨김/가상 데스크톱 복귀 재이동 방지
     - 작업공간 전환 중에는 일시 정지해 배치가 서로 덮어쓰지 않도록 보호
     - 실제 폴링과 이동은 백그라운드 워커 스레드에서 수행해 UI 프리징 차단
@@ -313,11 +313,28 @@ class AutoPlaceWatcher(QObject):
             for hwnd in ints:
                 self._pending_stable.pop(hwnd, None)
 
+    def _has_rules(self) -> bool:
+        cfg: AppConfig = self._get_config()
+        return cfg.auto_place_enabled and any(r.enabled for r in cfg.auto_place_rules)
+
     def start(self) -> None:
         self._stop_event.clear()
-        self._seed_existing()
-        if not self._timer.isActive():
+        self.sync_rules()
+
+    def sync_rules(self) -> None:
+        """설정이 바뀔 때마다 부른다. 쓸 규칙이 있을 때만 750ms 감시를 돌린다."""
+        if self._stop_event.is_set() or not self._has_rules():
+            self._timer.stop()
+            self._forget_seen()
+        elif not self._timer.isActive():
+            self._seed_existing()
             self._timer.start()
+
+    def _forget_seen(self) -> None:
+        with self._lock:
+            self._seen_hwnds.clear()
+            self._pending_stable.clear()
+            self._initialized = False
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -362,6 +379,9 @@ class AutoPlaceWatcher(QObject):
                 return 0
             initialized = self._initialized
 
+        if not self._has_rules():
+            self._forget_seen()
+            return 0
         if not initialized:
             self._seed_existing()
             return 0
@@ -382,9 +402,6 @@ class AutoPlaceWatcher(QObject):
             new_windows = [w for w in windows if w.hwnd not in self._seen_hwnds]
             for w in windows:
                 self._seen_hwnds.add(w.hwnd)
-
-        if not cfg.auto_place_enabled or not cfg.auto_place_rules:
-            return 0
 
         candidate_windows = list(new_windows)
         if self._stability_sec > 0:

@@ -27,6 +27,9 @@ from app.ui.icons import draw_vector_icon, make_app_icon, make_icon
 from app.ui.theme import LIGHT_THEME, SCRIM, ThemeTokens, color, mark_color, ui_font
 
 
+PAD_HINT = "끌면 이동, 오른쪽 클릭은 메뉴"
+
+
 class PadKey(QPushButton):
     """패드 위 단추. 조금이라도 시스템 끌기 거리 이상 움직이면 클릭 대신 패드를 옮긴다."""
 
@@ -210,10 +213,10 @@ class PadSlotButton(PadKey):
         hk = f"\n{self._slot.hotkey}" if self._slot.hotkey else ""
         if count > 0:
             name = self._slot.name or f"작업공간 {sid}"
-            self.setToolTip(f"{sid} {name} · 앱 {count}개{hk}")
+            self.setToolTip(f"{sid} {name} · 앱 {count}개{hk}\n{PAD_HINT}")
         else:
             name = self._slot.name or "빈 공간"
-            self.setToolTip(f"{sid} {name} · 누르면 현재 화면을 저장합니다{hk}")
+            self.setToolTip(f"{sid} {name} · 누르면 현재 화면을 저장합니다{hk}\n{PAD_HINT}")
         self.setAccessibleName(f"{sid} {name}" + (", 지금 쓰는 작업공간" if self._is_active else ""))
 
     def label_text(self) -> str:
@@ -260,6 +263,7 @@ class PadSlotButton(PadKey):
             pad.add_pad_actions(menu)
 
         menu.exec(self.mapToGlobal(pos))
+        menu.deleteLater()
 
     def paintEvent(self, _event) -> None:
         p = QPainter(self)
@@ -712,6 +716,7 @@ class VirtualPadWindow(QWidget):
         menu = QMenu(self)
         self.add_pad_actions(menu)
         menu.exec(event.globalPos())
+        menu.deleteLater()
 
     def add_pad_actions(self, menu: QMenu) -> None:
         """패드에는 단추 줄이 없으므로 패드 기능은 모두 이 메뉴에 둔다."""
