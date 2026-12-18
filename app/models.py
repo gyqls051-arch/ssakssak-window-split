@@ -77,8 +77,29 @@ def _safe_int(value: Any, default: int) -> int:
         return default
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):  # 1e400(무한대)이나 너무 큰 수도 기본값으로
         return default
+
+
+COORD_LIMIT = 1_000_000  # 화면 좌표로 믿을 수 있는 절댓값 상한 (이보다 크면 손상으로 본다)
+
+
+def _safe_coord_pair(raw: Any) -> list[int] | None:
+    """저장된 화면 좌표 [x, y]. 숫자 둘이고 유한하며 상한 안일 때만 받는다 (들어오는 문에서 한 번 검사)."""
+    if not isinstance(raw, list) or len(raw) != 2:
+        return None
+    out: list[int] = []
+    for v in raw:
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return None
+        try:
+            n = int(v)
+        except (ValueError, OverflowError):  # nan, inf
+            return None
+        if abs(n) > COORD_LIMIT:
+            return None
+        out.append(n)
+    return out
 
 
 @dataclass(frozen=True)
@@ -310,18 +331,22 @@ class WorkspaceSlot:
     # 키: 모니터 구성 키("1모니터", "2모니터", "3모니터" 등) -> 창 규칙 리스트
     layouts_by_topology: dict[str, list[WindowRule]] = field(default_factory=dict)
 
-    def rules_for_topology(self, topology_key: str) -> list[WindowRule]:
-        """현재 모니터 구성에 맞는 규칙을 반환하고, 없으면 가장 가까운 저장 구성으로 폴백."""
+    def effective_topology_key(self, topology_key: str) -> str | None:
+        """이 구성에서 실제로 쓰이는 저장 구성 키: 같은 키가 있으면 그것, 없으면 가장 가까운 구성, 저장이 없으면 None."""
         if topology_key in self.layouts_by_topology:
-            return self.layouts_by_topology[topology_key]
+            return topology_key
         if not self.layouts_by_topology:
-            return []
+            return None
         target_n = _topology_count(topology_key)
-        best_key = min(
+        return min(
             self.layouts_by_topology.keys(),
             key=lambda k: (abs(_topology_count(k) - target_n), k),
         )
-        return self.layouts_by_topology[best_key]
+
+    def rules_for_topology(self, topology_key: str) -> list[WindowRule]:
+        """현재 모니터 구성에 맞는 규칙을 반환하고, 없으면 가장 가까운 저장 구성으로 폴백."""
+        key = self.effective_topology_key(topology_key)
+        return [] if key is None else self.layouts_by_topology[key]
 
     def set_rules_for_topology(self, topology_key: str, rules: list[WindowRule]) -> None:
         self.layouts_by_topology[topology_key] = list(rules)
@@ -673,21 +698,8 @@ class AppConfig:
         if promo_mode not in (PROMO_MODE_ON_EXIT, PROMO_MODE_OFF):
             promo_mode = PROMO_MODE_ON_EXIT
 
-        raw_pos = data.get("pad_position")
-        pad_pos: list[int] | None = None
-        if isinstance(raw_pos, list) and len(raw_pos) == 2:
-            try:
-                pad_pos = [int(raw_pos[0]), int(raw_pos[1])]
-            except (TypeError, ValueError):
-                pad_pos = None
-
-        raw_mini = data.get("pad_mini_position")
-        pad_mini: list[int] | None = None
-        if isinstance(raw_mini, list) and len(raw_mini) == 2:
-            try:
-                pad_mini = [int(raw_mini[0]), int(raw_mini[1])]
-            except (TypeError, ValueError):
-                pad_mini = None
+        pad_pos = _safe_coord_pair(data.get("pad_position"))
+        pad_mini = _safe_coord_pair(data.get("pad_mini_position"))
 
         raw_size = data.get("pad_size")
         pad_size: list[int] | None = None
@@ -696,7 +708,7 @@ class AppConfig:
                 sw, sh = int(raw_size[0]), int(raw_size[1])
                 if PAD_MIN_WIDTH <= sw <= PAD_MAX_WIDTH and PAD_MIN_HEIGHT <= sh <= PAD_MAX_HEIGHT:
                     pad_size = [sw, sh]
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 pad_size = None
 
         raw_settings_geom = data.get("settings_geometry")
@@ -704,9 +716,9 @@ class AppConfig:
         if isinstance(raw_settings_geom, list) and len(raw_settings_geom) == 4:
             try:
                 x, y, w, h = (int(v) for v in raw_settings_geom)
-                if w >= 300 and h >= 240:
+                if w >= 300 and h >= 240 and max(abs(x), abs(y), w, h) <= COORD_LIMIT:
                     settings_geom = [x, y, w, h]
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 settings_geom = None
         settings_page = max(0, min(3, _safe_int(data.get("settings_page"), 0)))
 

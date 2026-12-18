@@ -127,10 +127,14 @@ def norm_to_pixel(norm: NormRect, work_rect: PixelRect) -> PixelRect:
     work_w = max(MIN_WINDOW_WIDTH_PX, work_rect.width)
     work_h = max(MIN_WINDOW_HEIGHT_PX, work_rect.height)
 
-    left = work_rect.left + round(c.x * work_w)
-    top = work_rect.top + round(c.y * work_h)
-    width = max(MIN_WINDOW_WIDTH_PX, round(c.w * work_w))
-    height = max(MIN_WINDOW_HEIGHT_PX, round(c.h * work_h))
+    # 왼쪽·오른쪽 가장자리를 각각 같은 식으로 반올림한다: 이웃한 칸의 맞닿는 선이 같은 픽셀이 되어
+    # 3분할처럼 나누어떨어지지 않는 폭에서도 1px 빈틈이나 겹침이 생기지 않는다
+    x0 = round(c.x * work_w)
+    y0 = round(c.y * work_h)
+    left = work_rect.left + x0
+    top = work_rect.top + y0
+    width = max(MIN_WINDOW_WIDTH_PX, round(round(c.x + c.w, 4) * work_w) - x0)
+    height = max(MIN_WINDOW_HEIGHT_PX, round(round(c.y + c.h, 4) * work_h) - y0)
 
     return clamp_pixel_rect(
         PixelRect(left=left, top=top, right=left + width, bottom=top + height),

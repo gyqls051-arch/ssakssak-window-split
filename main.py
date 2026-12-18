@@ -180,6 +180,11 @@ class SsakWindowSplitController(QObject):
         self._ipc.listen(IPC_SERVER_NAME)
         self._ipc.newConnection.connect(self._on_ipc_message)
 
+        self._screens_timer = QTimer(self)
+        self._screens_timer.setSingleShot(True)
+        self._screens_timer.setInterval(150)
+        self._screens_timer.timeout.connect(self._apply_screen_change)
+
         self._wire_signals()
 
     def _wire_signals(self) -> None:
@@ -217,7 +222,11 @@ class SsakWindowSplitController(QObject):
         self._auto_place.auto_placed_toast.connect(self._notify_toast)
 
         # M17: 모니터 분리 시 화면 밖에 남은 패드를 주 모니터로 복귀
-        self._app.screenRemoved.connect(self._on_screen_removed)
+        self._app.screenRemoved.connect(self._on_screens_changed)
+        self._app.screenAdded.connect(self._watch_screen)
+        self._app.primaryScreenChanged.connect(self._on_screens_changed)
+        for screen in self._app.screens():
+            self._watch_screen(screen, changed=False)
         self._app.aboutToQuit.connect(self.cleanup_resources)
 
     def _ensure_settings(self) -> SettingsWindow:
@@ -292,9 +301,26 @@ class SsakWindowSplitController(QObject):
             conn.disconnectFromServer()
         self.show_pad()
 
-    def _on_screen_removed(self, _screen) -> None:
+    def _watch_screen(self, screen, changed: bool = True) -> None:
+        """모니터가 꽂히거나 해상도·배율·작업 영역(작업 표시줄)이 바뀌면 화면 구성을 다시 읽는다."""
+        for signal in (screen.availableGeometryChanged, screen.geometryChanged):
+            signal.connect(self._on_screens_changed)
+        if changed:
+            self._on_screens_changed()
+
+    def _on_screens_changed(self, *_args) -> None:
+        # 연달아 오는 신호를 한 번으로 모은다
+        if not self._screens_timer.isActive():
+            self._screens_timer.start()
+
+    def _apply_screen_change(self) -> None:
+        if self._quitting:  # 종료 중에는 이미 지워진 창을 건드리지 않는다
+            return
         self._refresh_monitors()
-        self._ensure_pad_on_screen()
+        if self._ensure_pad_on_screen():
+            self._safe_save_config()
+        self._pad.refresh(self._config, self._theme, self._topo, self._active_slot_id)
+        self._tray.rebuild_menu(self._config, self._topo)
 
     def _ensure_pad_on_screen(self, force_center: bool = False) -> bool:
         """M17: 패드가 어느 화면에도 걸치지 않으면 주 모니터 안으로 안전하게 이동한다."""
@@ -402,13 +428,23 @@ class SsakWindowSplitController(QObject):
             self._pad.set_modal_child_open(True)
         try:
             if dlg.exec() == QDialog.DialogCode.Accepted:
+                # 저장 창을 여는 동안 모니터를 뺐다 꽂았다면, 화면 구성이 달라진 채 이 배치를 다른 구성 칸에
+                # 덮어쓰지 않도록 저장을 멈추고 다시 고르게 한다 (확인창은 처음 구성 기준이었다)
+                self._refresh_monitors()
+                if self._topo != dlg.topology:
+                    self._pad.refresh(self._config, self._theme, self._topo, self._active_slot_id)
+                    self._notify_toast(
+                        f"저장하는 동안 모니터 구성이 {dlg.topology}에서 {self._topo}로 바뀌어 저장하지 않았습니다. "
+                        "현재 화면 저장을 다시 눌러 주세요.",
+                        is_warning=True,
+                    )
+                    return
                 slot = self._config.get_slot(dlg.result_slot_id)
                 slot.name = dlg.result_slot_name
                 slot.icon = dlg.result_icon
                 slot.accent = dlg.result_accent
                 slot.set_rules_for_topology(self._topo, dlg.result_rules)
-                self._persist_and_refresh()
-                self._notify_toast(
+                self._commit_change(
                     f"{slot.slot_id}번 작업공간('{slot.name}')에 창 {len(dlg.result_rules)}개 배치를 저장했습니다."
                 )
         finally:
@@ -507,19 +543,29 @@ class SsakWindowSplitController(QObject):
         if not accepted:
             return
         slot.name = dlg.text()
-        self._persist_and_refresh()
-        self._notify_toast(f"{slot_id}번 이름을 '{slot.name or f'작업공간 {slot_id}'}'(으)로 바꿨습니다.")
+        self._commit_change(f"{slot_id}번 이름을 '{slot.name or f'작업공간 {slot_id}'}'(으)로 바꿨습니다.")
 
     def _confirm_clear_slot(self, slot_id: int) -> None:
+        self._refresh_monitors()  # 모니터를 막 연결·분리했어도 지금 구성을 기준으로 지운다
         slot = self._config.get_slot(slot_id)
         topo = self._topo
+        # 현재 구성용 배치가 없으면 가장 가까운 구성의 배치가 대신 쓰인다: 사용자가 보는 것은 그쪽이다
+        shown = slot.effective_topology_key(topo)
         slot_label = slot.name or f"작업공간 {slot_id}"
+        if shown is not None and shown != topo:
+            scope = (
+                f"지금 화면 구성({topo})용으로 저장한 배치가 없어 가장 가까운 {shown}용 배치가 쓰이고 있습니다. "
+                f"기본은 그 {shown}용 배치만 삭제합니다. 다른 구성용 배치는 그대로 남습니다."
+            )
+        else:
+            scope = (
+                f"기본은 현재 화면 구성({topo})의 배치만 삭제합니다. "
+                "다른 모니터 구성용으로 저장한 배치는 그대로 남습니다."
+            )
         dlg = ConfirmDialog(
             title=f"{slot_id}번 작업공간 비우기",
             message=(
-                f"{slot_id}번 작업공간('{slot_label}')에서 어떤 배치를 삭제할까요?\n\n"
-                f"기본은 현재 화면 구성({topo})의 배치만 삭제합니다. "
-                "다른 모니터 구성용으로 저장한 배치는 그대로 남습니다."
+                f"{slot_id}번 작업공간('{slot_label}')에서 어떤 배치를 삭제할까요?\n\n{scope}"
             ),
             confirm_label="현재 구성만 비우기",
             destructive=True,
@@ -528,6 +574,14 @@ class SsakWindowSplitController(QObject):
             alternative_label="모든 화면 구성 비우기",
         )
         if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        self._refresh_monitors()
+        if self._topo != topo:  # 물어보는 사이 모니터 구성이 바뀜: 확인받은 대상이 아니므로 지우지 않는다
+            self._pad.refresh(self._config, self._theme, self._topo, self._active_slot_id)
+            self._notify_toast(
+                f"묻는 동안 모니터 구성이 {topo}에서 {self._topo}로 바뀌어 지우지 않았습니다. 다시 눌러 주세요.",
+                is_warning=True,
+            )
             return
 
         if dlg.alternative_chosen:
@@ -548,19 +602,20 @@ class SsakWindowSplitController(QObject):
             removed_count = len(slot.layouts_by_topology)
             slot.layouts_by_topology.clear()
             slot.name = ""
-            self._persist_and_refresh()
-            self._notify_toast(f"{slot_id}번 작업공간의 모든 화면 구성 배치({removed_count}개)를 비웠습니다.")
+            self._commit_change(f"{slot_id}번 작업공간의 모든 화면 구성 배치({removed_count}개)를 비웠습니다.")
             return
 
-        had_current = topo in slot.layouts_by_topology
-        slot.layouts_by_topology.pop(topo, None)
+        shown = slot.effective_topology_key(topo)
+        if shown is None:
+            self._notify_toast(f"{slot_id}번 작업공간에는 지울 배치가 없습니다.")
+            return
+        slot.layouts_by_topology.pop(shown, None)
         if not slot.layouts_by_topology:
             slot.name = ""
-        self._persist_and_refresh()
-        if had_current:
-            self._notify_toast(f"{slot_id}번 작업공간의 현재 화면 구성 배치만 비웠습니다.")
-        else:
-            self._notify_toast(f"{slot_id}번 작업공간에는 현재 화면 구성 배치가 없습니다.")
+        message = f"{slot_id}번 작업공간의 {shown}용 배치만 비웠습니다."
+        if slot.active_rule_count(topo) > 0:  # 다른 구성의 배치가 다시 대신 쓰이게 된다: 숨기지 않고 알린다
+            message += " 다른 화면 구성용 배치가 남아 있어 이 칸은 아직 차 있습니다. 모두 지우려면 다시 비우기를 누르세요."
+        self._commit_change(message)
 
     def _toggle_pad_layout(self) -> None:
         self._config.pad_layout = (
@@ -640,13 +695,26 @@ class SsakWindowSplitController(QObject):
             ).exec()
             return False
 
-    def _persist_and_refresh(self) -> None:
-        self._safe_save_config()
+    def _persist_and_refresh(self) -> bool:
+        """저장하고 화면을 다시 그린다. 파일에 못 썼으면 False (화면과 메모리만 바뀐 상태)."""
+        saved = self._safe_save_config()
         self._auto_place.sync_rules()
         self._pad.refresh(self._config, self._theme, self._topo, self._active_slot_id)
         if self._settings_visible():
             self._settings.refresh_all(self._config, self._monitors, self._theme)
         self._tray.rebuild_menu(self._config, self._topo)
+        return saved
+
+    def _commit_change(self, done_message: str) -> bool:
+        """바꾼 내용을 저장하고, 실제로 저장됐을 때만 완료 알림을 띄운다."""
+        if self._persist_and_refresh():
+            self._notify_toast(done_message)
+            return True
+        self._notify_toast(
+            "설정 파일에 저장하지 못했습니다. 지금은 바뀐 것처럼 보여도 앱을 다시 켜면 되돌아갑니다.",
+            is_warning=True,
+        )
+        return False
 
     def _apply_theme(self, theme_name: str) -> None:
         self._theme = get_theme(theme_name)
