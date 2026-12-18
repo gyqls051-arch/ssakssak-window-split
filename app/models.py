@@ -30,9 +30,13 @@ PAD_DEFAULT_HEIGHT = 441
 PAD_STRIP_WIDTH = 640
 PAD_STRIP_HEIGHT = 120
 # 접은 패드(작은 알약). 크기는 고정이라 어느 크기·배율에서도 잘리지 않는다.
-PAD_CHIP_WIDTH = 132
+PAD_CHIP_WIDTH = 176  # 아이콘 · '패드 펼치기' · 화살표 · 끄기(X) 단추가 모두 들어가는 폭
 PAD_CHIP_HEIGHT = 44
 PAD_CHIP_MARGIN = 8  # 화면 가장자리에서 띄우는 거리
+# 끄기(X) 단추: 윈도우 창의 닫기 단추처럼 오른쪽 위 모서리에 둔다 (패드·알약 공통)
+PAD_CLOSE_WIDTH = 28
+PAD_CLOSE_HEIGHT = 20
+PAD_CLOSE_INSET = 4
 
 SETTINGS_MIN_WIDTH = 400
 SETTINGS_MIN_HEIGHT = 600
