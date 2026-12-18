@@ -133,22 +133,22 @@ def test_failed_clear_all_and_failed_rename_and_failed_capture_save_all_roll_bac
     cfg.get_slot(1).name = "편집"
     save_config(cfg, path)
     with _Session(path) as ctrl:
-        slot = ctrl._config.get_slot(1)
         p1, p2 = _failing_save(ctrl)
         with p1, p2:
             with _confirm(True, alternative=True):
                 ctrl._confirm_clear_slot(1)
+            slot = ctrl._config.get_slot(1)
             assert set(slot.layouts_by_topology) == {"1모니터", "2모니터"} and slot.name == "편집"
             with patch("main.TextPromptDialog") as prompt:
                 prompt.return_value.exec.return_value = QDialog.DialogCode.Accepted
                 prompt.return_value.text.return_value = "바뀐 이름"
                 ctrl._rename_slot(1)
-            assert slot.name == "편집"
+            assert ctrl._config.get_slot(1).name == "편집"
             fake = _FakeCapture("1모니터", [_rule("new.exe")])
             with patch("main.CaptureDialog", return_value=fake):
                 ctrl.open_capture_dialog(1)
+            slot = ctrl._config.get_slot(1)
             assert [r.exe_name for r in slot.layouts_by_topology["1모니터"]] == ["one.exe"] and slot.name == "편집"
-        assert ctrl._config.get_slot(1) is slot  # 같은 객체를 되돌렸다 (다른 곳이 쥔 참조가 유효)
         ctrl._save_pad_collapsed(True)
     back = load_config(path).config.get_slot(1)
     assert back.name == "편집" and set(back.layouts_by_topology) == {"1모니터", "2모니터"}

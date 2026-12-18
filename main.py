@@ -133,6 +133,9 @@ class SsakWindowSplitController(QObject):
         load_res = load_config()
         self._config = load_res.config
         self._save_locked = load_res.save_locked
+        # 파일에 쓰기까지 성공해 '확정된' 설정. 쓰기에 실패하면 메모리를 여기로 되돌린다 (타이머 등이 미확정 변경을 쓰지 못하게)
+        self._committed = copy.deepcopy(self._config)
+        self._ready = False
         self._read_locked_detail = load_res.error_detail if load_res.read_locked else ""
         self._recovered_notice = load_res.backup_path if load_res.recovered_from_corrupt else ""
         self._partial_notice = load_res.backup_path if load_res.partially_recovered else ""
@@ -151,6 +154,7 @@ class SsakWindowSplitController(QObject):
         self._capture_dialog: CaptureDialog | None = None
         self._active_modal: QDialog | None = None
         self._quitting = False
+        self._save_error_open = False
 
         # UI 구성
         self._pad = VirtualPadWindow(self._config, self._theme, self._topo)
@@ -188,6 +192,7 @@ class SsakWindowSplitController(QObject):
         self._screens_timer.timeout.connect(self._apply_screen_change)
 
         self._wire_signals()
+        self._ready = True
 
     def _wire_signals(self) -> None:
         # 가상 패드
@@ -241,6 +246,7 @@ class SsakWindowSplitController(QObject):
         win.config_changed.connect(self._persist_and_refresh)
         # 창 위치·크기 저장은 화면을 다시 그리지 않는다 (입력 중인 글자가 지워지지 않게)
         win.window_state_changed.connect(self._safe_save_config)
+        win.topology_check = self._settings_topology_current
         win.capture_slot_requested.connect(self.open_capture_dialog)
         win.slot_clear_requested.connect(self._confirm_clear_slot)
         win.switch_slot_requested.connect(self.switch_slot)
@@ -322,8 +328,7 @@ class SsakWindowSplitController(QObject):
         self._refresh_monitors()
         if self._ensure_pad_on_screen():
             self._safe_save_config()
-        self._pad.refresh(self._config, self._theme, self._topo, self._active_slot_id)
-        self._tray.rebuild_menu(self._config, self._topo)
+        self._refresh_views()  # 패드·트레이뿐 아니라 열려 있는 설정 창도 새 모니터 구성으로 다시 그린다
 
     def _ensure_pad_on_screen(self, force_center: bool = False) -> bool:
         """M17: 패드가 어느 화면에도 걸치지 않으면 주 모니터 안으로 안전하게 이동한다."""
@@ -709,20 +714,43 @@ class SsakWindowSplitController(QObject):
         self._topo = topology_key(self._monitors)
 
     def _safe_save_config(self) -> bool:
-        """M16: 저장 잠금 보호 및 저장 실패(OSError) 시 사용자에게 명확한 실패창을 표시한다."""
+        """설정을 파일에 쓰는 유일한 함수 (직접 바꾼 설정 · 위치 저장 같은 자동 저장 모두).
+
+        쓰기에 성공해야만 지금 설정이 '확정'된다. 못 쓰면 오류창을 열기 *전에* 메모리를 마지막 확정 상태로 되돌린다.
+        그렇지 않으면 오류창이 떠 있는 동안 도는 타이머가 미확정 변경을 파일에 써 버린다.
+        """
         if self._save_locked:
+            self._discard_unsaved()
             self._notify_toast(
-                "설정 파일 읽기 잠금 상태라 기존 설정 보호를 위해 자동 저장이 보류되었습니다.",
+                "설정 파일 읽기 잠금 상태라 기존 설정 보호를 위해 저장하지 않고, 이번 변경은 되돌렸습니다.",
                 is_warning=True,
             )
             return False
         try:
             save_config(self._config)
-            return True
         except OSError as exc:
+            self._discard_unsaved()
+            self._show_save_error(exc)
+            return False
+        self._committed = copy.deepcopy(self._config)
+        return True
+
+    def _discard_unsaved(self) -> None:
+        """메모리 설정을 마지막으로 파일에 쓴 상태로 되돌리고 화면을 그 상태로 다시 그린다 (같은 설정 객체를 유지)."""
+        fresh = copy.deepcopy(self._committed)
+        vars(self._config).clear()
+        vars(self._config).update(vars(fresh))
+        if self._ready:
+            self._refresh_views()
+
+    def _show_save_error(self, exc: OSError) -> None:
+        if self._save_error_open:  # 오류창이 떠 있는 동안의 또 다른 실패는 겹쳐 띄우지 않는다
+            return
+        self._save_error_open = True
+        try:
             ErrorReportDialog(
                 title="설정을 저장하지 못했습니다",
-                summary="설정 파일(config.json)을 기록하는 중 오류가 발생했습니다.",
+                summary="설정 파일(config.json)을 기록하는 중 오류가 발생했습니다. 이번 변경은 적용하지 않고 이전 상태로 되돌렸습니다.",
                 issues=[
                     SwitchIssue(
                         app_label="설정 저장",
@@ -736,7 +764,8 @@ class SsakWindowSplitController(QObject):
                 can_retry=False,
                 parent=self._settings if self._settings_visible() else None,
             ).exec()
-            return False
+        finally:
+            self._save_error_open = False
 
     def _refresh_views(self) -> None:
         """설정이 바뀐 뒤 패드·설정 창·트레이·자동 배치를 다시 그린다 (저장은 하지 않는다)."""
@@ -747,28 +776,37 @@ class SsakWindowSplitController(QObject):
         self._tray.rebuild_menu(self._config, self._topo)
 
     def _persist_and_refresh(self) -> bool:
-        """저장하고 화면을 다시 그린다. 파일에 못 썼으면 False (화면과 메모리만 바뀐 상태)."""
+        """설정 창 등에서 바꾼 설정을 저장하고 확정된 상태로 화면을 다시 그린다. 못 썼으면 되돌려졌고 False."""
         saved = self._safe_save_config()
-        self._refresh_views()
+        if saved:
+            self._refresh_views()
+        if self._settings is not None:
+            self._settings.report_commit_result(saved)  # 설정 창이 성공 알림을 띄울지 알게 한다
         return saved
 
-    def _change_slot(self, slot_id: int, mutate, done_message) -> bool:
-        """작업공간 하나를 고치고 저장하는 유일한 길 (저장 창 · 이름 바꾸기 · 비우기 공통).
+    def _settings_topology_current(self, shown_topo: str) -> bool:
+        """설정 창이 보여 주던 모니터 구성이 지금도 맞는가. 아니면 창을 새 구성으로 다시 그리고 편집을 막는다."""
+        self._refresh_monitors()
+        if self._topo == shown_topo:
+            return True
+        self._refresh_views()
+        self._notify_toast(
+            f"모니터 구성이 {shown_topo}에서 {self._topo}로 바뀌어 목록을 다시 불러왔습니다. 다시 눌러 주세요.",
+            is_warning=True,
+        )
+        return False
 
-        저장하지 못하면 고친 내용을 되돌려 화면·메모리·파일이 같은 상태로 남게 한다. 그렇지 않으면 안내와 달리
-        메모리에만 남은 변경이 다음 자동 저장(패드 접기 등)에 같이 실려 디스크에 반영된다.
-        done_message(slot) -> 저장 성공 때만 띄울 알림 글.
+    def _change_slot(self, slot_id: int, mutate, done_message) -> bool:
+        """작업공간 하나를 고치고 저장한다 (저장 창 · 이름 바꾸기 · 비우기 공통).
+
+        저장하지 못하면 `_safe_save_config` 가 메모리를 확정 상태로 되돌린다. done_message(slot) 은 성공 때만 쓴다.
         """
         slot = self._config.get_slot(slot_id)
-        before = copy.deepcopy(slot)
         mutate(slot)
         if self._safe_save_config():
             self._refresh_views()
-            self._notify_toast(done_message(slot))
+            self._notify_toast(done_message(self._config.get_slot(slot_id)))
             return True
-        for key, value in vars(before).items():  # 같은 객체를 그대로 복원한다 (다른 곳이 쥔 참조가 유효하도록)
-            setattr(slot, key, value)
-        self._refresh_views()
         self._notify_toast(
             "설정 파일에 저장하지 못해 이번 변경을 되돌렸습니다. 폴더 권한과 남은 용량을 확인한 뒤 다시 해 주세요.",
             is_warning=True,

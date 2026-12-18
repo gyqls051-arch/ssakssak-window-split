@@ -355,6 +355,8 @@ class SettingsWindow(KeyboardFocusWindow, QMainWindow):
         self._topo = topology_key(monitors)
         self._selected_slot_id: int = 1
         self.windows_provider: Callable[[], list[LiveWindow]] = list
+        self.topology_check: Callable[[str], bool] = lambda _topo: True  # 컨트롤러가 지금 모니터 구성과 맞는지 확인해 준다
+        self._commit_ok = True
         self._syncing = False
         self._nav_mode = ""  # resizeEvent가 생성자 도중에도 올 수 있어 미리 둔다
         self._normal_geometry: QRect | None = None
@@ -1250,6 +1252,8 @@ class SettingsWindow(KeyboardFocusWindow, QMainWindow):
             menu.addAction("직접 고른 창 풀기").triggered.connect(lambda: self._release_window(row_idx))
 
     def _remember_window(self, row_idx: int, win: LiveWindow, windows: list[LiveWindow]) -> None:
+        if not self._topology_current():
+            return
         rules = self._config.get_slot(self._selected_slot_id).rules_for_topology(self._topo)
         if not 0 <= row_idx < len(rules):
             return
@@ -1271,7 +1275,8 @@ class SettingsWindow(KeyboardFocusWindow, QMainWindow):
             )
             return
         rule.bind_to(win, len(windows))
-        self._after_slot_edit()
+        if not self._after_slot_edit():
+            return
         message = f"{rule.app_label} 자리에 놓을 창을 기억했습니다."
         if others:
             message += f" {others[0] + 1}번째 줄도 이 창을 찾고 있으니 그 줄의 창을 다시 골라 주세요."
@@ -1280,10 +1285,13 @@ class SettingsWindow(KeyboardFocusWindow, QMainWindow):
         self.show_toast(message, is_warning=bool(others) or twins > 1)
 
     def _release_window(self, row_idx: int) -> None:
+        if not self._topology_current():
+            return
         rules = self._config.get_slot(self._selected_slot_id).rules_for_topology(self._topo)
         if 0 <= row_idx < len(rules):
             rules[row_idx].pinned = False
-            self._after_slot_edit()
+            if not self._after_slot_edit():
+                return
             self.show_toast(f"{rules[row_idx].app_label} 자리에 직접 고른 창을 풀었습니다.")
 
     def _ask_rule_title(self, row_idx: int) -> None:
@@ -1309,9 +1317,26 @@ class SettingsWindow(KeyboardFocusWindow, QMainWindow):
         self._config.get_slot(self._selected_slot_id).accent = color
         self._after_slot_edit()
 
-    def _after_slot_edit(self) -> None:
+    def _emit_config_changed(self) -> bool:
+        """바꾼 설정을 컨트롤러에 넘기고 '파일에 저장돼 확정됐는지'를 돌려받는다 (신호는 즉시 처리된다).
+
+        저장에 실패하면 컨트롤러가 메모리를 마지막 확정 상태로 되돌리고 이 창을 다시 그린다. 성공 알림은 True 일 때만 띄운다.
+        """
+        self._commit_ok = True
         self.config_changed.emit()
+        return self._commit_ok
+
+    def report_commit_result(self, ok: bool) -> None:
+        self._commit_ok = bool(ok)
+
+    def _topology_current(self) -> bool:
+        """지금 연결된 모니터 구성이 이 창이 보여 주던 것과 같은가. 다르면 컨트롤러가 목록을 다시 그리고 False."""
+        return bool(self.topology_check(self._topo))
+
+    def _after_slot_edit(self) -> bool:
+        ok = self._emit_config_changed()
         self._refresh_slot_view()
+        return ok
 
     def _save_slot_meta(self) -> None:
         if self._syncing:
@@ -1324,6 +1349,8 @@ class SettingsWindow(KeyboardFocusWindow, QMainWindow):
     def _update_rule_title(self, row_idx: int, text: str) -> None:
         if self._syncing:
             return
+        if not self._topology_current():
+            return
         slot = self._config.get_slot(self._selected_slot_id)
         rules = slot.rules_for_topology(self._topo)
         if 0 <= row_idx < len(rules):
@@ -1332,6 +1359,8 @@ class SettingsWindow(KeyboardFocusWindow, QMainWindow):
 
     def _update_rule_policy(self, row_idx: int, policy: str) -> None:
         if self._syncing:
+            return
+        if not self._topology_current():
             return
         slot = self._config.get_slot(self._selected_slot_id)
         rules = slot.rules_for_topology(self._topo)
@@ -1347,9 +1376,11 @@ class SettingsWindow(KeyboardFocusWindow, QMainWindow):
                 )
                 if chosen and os.path.isfile(chosen):
                     rule.exe_path = chosen
-            self.config_changed.emit()
+            self._emit_config_changed()
 
     def _delete_rule(self, row_idx: int) -> None:
+        if not self._topology_current():  # 모니터 구성이 바뀐 뒤라면 다른 구성의 규칙을 지우지 않는다
+            return
         slot_id = self._selected_slot_id
         topo = self._topo
         slot = self._config.get_slot(slot_id)
@@ -1357,16 +1388,18 @@ class SettingsWindow(KeyboardFocusWindow, QMainWindow):
         if 0 <= row_idx < len(rules):
             removed = rules.pop(row_idx)
             slot.set_rules_for_topology(topo, rules)
-            self.config_changed.emit()
+            ok = self._emit_config_changed()
             self._refresh_slot_view()
+            if not ok:  # 저장하지 못해 컨트롤러가 되돌렸다: '제거했습니다'라고 하지 않는다
+                return
 
             def _undo() -> None:
                 s = self._config.get_slot(slot_id)
                 cur = list(s.rules_for_topology(topo))
                 cur.insert(min(row_idx, len(cur)), removed)
                 s.set_rules_for_topology(topo, cur)
-                self.config_changed.emit()
-                self._refresh_slot_view()
+                if not self._after_slot_edit():
+                    return
                 self.show_toast(f"'{removed.app_label}' 항목을 복원했습니다.")
 
             self.show_toast(
@@ -1389,7 +1422,7 @@ class SettingsWindow(KeyboardFocusWindow, QMainWindow):
         self._config.launch_timeout_sec = float(self._timeout_spin.value())
         self._config.minimize_others_on_switch = self._chk_min_others.isChecked()
         self._config.include_tool_windows_experimental = self._chk_tool_exp.isChecked()
-        self.config_changed.emit()
+        self._emit_config_changed()
 
     def _save_snap_settings(self) -> None:
         if self._syncing:
@@ -1399,7 +1432,7 @@ class SettingsWindow(KeyboardFocusWindow, QMainWindow):
         if tpl_id:
             self._config.snap_template_id = str(tpl_id)
         self._config.auto_place_enabled = self._chk_auto_place.isChecked()
-        self.config_changed.emit()
+        self._emit_config_changed()
         self._update_custom_snap_delete_button()
 
     @staticmethod
@@ -1440,8 +1473,10 @@ class SettingsWindow(KeyboardFocusWindow, QMainWindow):
         )
         if existing is not None:
             self._config.snap_template_id = existing.template_id
-            self.config_changed.emit()
+            ok = self._emit_config_changed()
             self.refresh_all(self._config, self._monitors, self._theme)
+            if not ok:
+                return
             self.show_toast("같은 60/40 분할 템플릿이 이미 있어 새로 저장하지 않고 선택했습니다.")
             return
 
@@ -1454,8 +1489,10 @@ class SettingsWindow(KeyboardFocusWindow, QMainWindow):
         )
         self._config.custom_snap_templates.append(tpl)
         self._config.snap_template_id = tid
-        self.config_changed.emit()
+        ok = self._emit_config_changed()
         self.refresh_all(self._config, self._monitors, self._theme)
+        if not ok:
+            return
         self.show_toast("사용자 자석 스냅 템플릿(60/40)을 추가하고 적용했습니다.")
 
     def _delete_custom_snap_template(self) -> None:
@@ -1470,17 +1507,20 @@ class SettingsWindow(KeyboardFocusWindow, QMainWindow):
         removed = self._config.custom_snap_templates.pop(idx)
         fallback = self._config.all_snap_templates()[0].template_id
         self._config.snap_template_id = fallback
-        self.config_changed.emit()
+        ok = self._emit_config_changed()
         self.refresh_all(self._config, self._monitors, self._theme)
+        if not ok:
+            return
 
         def _undo() -> None:
             if any(t.template_id == removed.template_id for t in self._config.custom_snap_templates):
                 return
             self._config.custom_snap_templates.insert(min(idx, len(self._config.custom_snap_templates)), removed)
             self._config.snap_template_id = removed.template_id
-            self.config_changed.emit()
+            ok = self._emit_config_changed()
             self.refresh_all(self._config, self._monitors, self._theme)
-            self.show_toast("사용자 분할 템플릿을 복원했습니다.")
+            if ok:
+                self.show_toast("사용자 분할 템플릿을 복원했습니다.")
 
         self.show_toast("사용자 분할 템플릿을 삭제하고 기본 템플릿으로 바꿨습니다.", undo_callback=_undo)
 
@@ -1520,24 +1560,28 @@ class SettingsWindow(KeyboardFocusWindow, QMainWindow):
             rect=NormRect(*coords),
         )
         self._config.auto_place_rules.append(rule)
-        self._auto_exe_edit.clear()
-        self.config_changed.emit()
+        ok = self._emit_config_changed()
         self._refresh_auto_place_table()
+        if not ok:
+            return
+        self._auto_exe_edit.clear()
         self.show_toast(f"'{exe}' 새 창 자동 배치 규칙을 추가했습니다.")
 
     def _remove_auto_place_rule(self, idx: int) -> None:
         if 0 <= idx < len(self._config.auto_place_rules):
             removed = self._config.auto_place_rules.pop(idx)
-            self.config_changed.emit()
+            ok = self._emit_config_changed()
             self._refresh_auto_place_table()
+            if not ok:
+                return
 
             def _undo() -> None:
                 self._config.auto_place_rules.insert(
                     min(idx, len(self._config.auto_place_rules)), removed
                 )
-                self.config_changed.emit()
-                self._refresh_auto_place_table()
-                self.show_toast(f"'{removed.exe_name}' 자동 배치 규칙을 복원했습니다.")
+                if self._emit_config_changed():
+                    self._refresh_auto_place_table()
+                    self.show_toast(f"'{removed.exe_name}' 자동 배치 규칙을 복원했습니다.")
 
             self.show_toast(
                 f"'{removed.exe_name}' 자동 배치 규칙을 삭제했습니다.",
@@ -1550,13 +1594,13 @@ class SettingsWindow(KeyboardFocusWindow, QMainWindow):
             return
         self._config.pad_mode = str(self._pad_mode_combo.currentData() or PAD_MODE_PINNED)
         self._config.pad_layout = str(self._pad_layout_combo.currentData() or PAD_LAYOUT_GRID)
-        self.config_changed.emit()
+        self._emit_config_changed()
 
     def _save_promo_mode(self) -> None:
         if self._syncing:
             return
         self._config.promo_mode = str(self._promo_combo.currentData() or PROMO_MODE_ON_EXIT)
-        self.config_changed.emit()
+        self._emit_config_changed()
 
     def _save_hotkeys_and_general(self) -> None:
         if self._syncing:
@@ -1569,7 +1613,8 @@ class SettingsWindow(KeyboardFocusWindow, QMainWindow):
         for idx, edit in enumerate(self._slot_hk_edits):
             self._config.get_slot(idx + 1).hotkey = edit.text().strip()
         self._dirty_hotkey_values.clear()
-        self.config_changed.emit()
+        if not self._emit_config_changed():
+            return
         self.hotkeys_reload_requested.emit()
         self.show_toast("단축키 및 일반 설정을 저장했습니다.")
 
@@ -1578,8 +1623,8 @@ class SettingsWindow(KeyboardFocusWindow, QMainWindow):
             return
         new_theme = str(self._theme_combo.currentData() or THEME_DARK)
         self._config.theme = new_theme
-        self.config_changed.emit()
-        self.theme_changed.emit(new_theme)
+        if self._emit_config_changed():
+            self.theme_changed.emit(new_theme)
 
     def _on_autostart_toggled(self, checked: bool) -> None:
         if self._syncing:
