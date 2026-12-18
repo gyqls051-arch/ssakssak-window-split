@@ -29,6 +29,10 @@ PAD_DEFAULT_WIDTH = 406
 PAD_DEFAULT_HEIGHT = 441
 PAD_STRIP_WIDTH = 640
 PAD_STRIP_HEIGHT = 120
+# 접은 패드(작은 알약). 크기는 고정이라 어느 크기·배율에서도 잘리지 않는다.
+PAD_CHIP_WIDTH = 132
+PAD_CHIP_HEIGHT = 44
+PAD_CHIP_MARGIN = 8  # 화면 가장자리에서 띄우는 거리
 
 SETTINGS_MIN_WIDTH = 400
 SETTINGS_MIN_HEIGHT = 600
@@ -535,6 +539,8 @@ class AppConfig:
     pad_layout: str = PAD_LAYOUT_GRID
     pad_position: list[int] | None = None
     pad_size: list[int] | None = None  # [width, height]
+    pad_collapsed: bool = False  # 패드를 작게 접어 둔 상태 (다시 켜도 유지)
+    pad_mini_position: list[int] | None = None  # 접은 패드의 위치 (화면 가장자리)
     popup_hotkey: str = "Ctrl+Alt+Space"
     global_launch_policy: str = LAUNCH_POLICY_RUNNING_ONLY
     launch_timeout_sec: float = 12.0
@@ -619,6 +625,8 @@ class AppConfig:
             "pad_layout": self.pad_layout,
             "pad_position": self.pad_position,
             "pad_size": self.pad_size,
+            "pad_collapsed": bool(self.pad_collapsed),
+            "pad_mini_position": self.pad_mini_position,
             "popup_hotkey": self.popup_hotkey,
             "global_launch_policy": self.global_launch_policy,
             "launch_timeout_sec": float(self.launch_timeout_sec),
@@ -672,6 +680,14 @@ class AppConfig:
                 pad_pos = [int(raw_pos[0]), int(raw_pos[1])]
             except (TypeError, ValueError):
                 pad_pos = None
+
+        raw_mini = data.get("pad_mini_position")
+        pad_mini: list[int] | None = None
+        if isinstance(raw_mini, list) and len(raw_mini) == 2:
+            try:
+                pad_mini = [int(raw_mini[0]), int(raw_mini[1])]
+            except (TypeError, ValueError):
+                pad_mini = None
 
         raw_size = data.get("pad_size")
         pad_size: list[int] | None = None
@@ -743,6 +759,8 @@ class AppConfig:
             pad_layout=pad_layout,
             pad_position=pad_pos,
             pad_size=pad_size,
+            pad_collapsed=data.get("pad_collapsed") is True,
+            pad_mini_position=pad_mini,
             popup_hotkey=popup_hotkey,
             global_launch_policy=policy,
             launch_timeout_sec=timeout_sec,

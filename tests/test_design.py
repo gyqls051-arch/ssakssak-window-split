@@ -227,8 +227,8 @@ def test_pad_menu_keeps_every_former_header_button(app) -> None:
         actions[text].trigger()
     assert fired == ["layout", "mode", "settings", "hide"]
     assert actions["항상 위에 고정"].isCheckable()
-    actions["최소화"].trigger()
-    assert pad.isMinimized()
+    actions["작게 접기"].trigger()  # 예전 '최소화'는 알약으로 접는 동작이 됐다
+    assert pad.is_collapsed() and not pad.isMinimized()
 
 
 def test_slot_menu_sets_icon_color_and_clear(app) -> None:

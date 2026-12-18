@@ -235,14 +235,17 @@ def test_pad_paged_mode_cycles_through_all_slots() -> None:
     assert visible >= 1
 
 
-def test_pad_has_minimize_button_and_method() -> None:
+def test_pad_has_collapse_action_instead_of_os_minimize() -> None:
     pad = _make_pad()
-    # 최소화는 오른쪽 클릭 메뉴에 있고, 누르면 실제 최소화 상태로 들어간다
+    # 윈도우 최소화는 도구 창을 화면 구석의 잘린 조각으로 만든다(2026-12-18 오너 실사용).
+    # 그래서 '작게 접기'가 고정 크기 알약으로 접고, 누르면 다시 펼쳐진다
     pad.show()
     menu = QMenu()
     pad.add_pad_actions(menu)
-    next(a for a in menu.actions() if a.text() == "최소화").trigger()
-    assert pad.isMinimized()
+    next(a for a in menu.actions() if a.text() == "작게 접기").trigger()
+    assert pad.is_collapsed() and not pad.isMinimized()
+    pad.expand()
+    assert not pad.is_collapsed()
 
 
 def test_pad_edge_hit_test_zones() -> None:

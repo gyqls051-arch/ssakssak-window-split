@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import sys
 
-from PySide6.QtCore import QObject, QRect, QTimer, Qt, Signal
+from PySide6.QtCore import QObject, QPoint, QRect, QTimer, Qt, Signal
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication, QDialog
@@ -44,6 +44,7 @@ from app.ui.icons import make_app_icon
 from app.ui.pad import VirtualPadWindow
 from app.ui.settings import SettingsWindow
 from app.ui.snap_overlay import SnapOverlayWindow
+from app.ui.widgets import TextPromptDialog
 from app.ui.theme import asset_path, build_stylesheet, get_theme, init_app_font
 from app.ui.tray import TrayController
 from app.win32_api import NamedMutex, Win32Backend, set_app_user_model_id, set_dpi_awareness_v2
@@ -153,6 +154,9 @@ class SsakWindowSplitController(QObject):
         self._pad = VirtualPadWindow(self._config, self._theme, self._topo)
         if self._config.pad_position:
             self._pad.move(self._config.pad_position[0], self._config.pad_position[1])
+        if self._config.pad_collapsed:  # 접어 둔 채로 껐으면 접힌 채로 (같은 가장자리 자리에서) 다시 켠다
+            mini = self._config.pad_mini_position
+            self._pad.collapse(QPoint(mini[0], mini[1]) if mini else None, notify=False)
         self._ensure_pad_on_screen()
 
         self._settings: SettingsWindow | None = None  # 처음 열 때 만든다
@@ -184,6 +188,9 @@ class SsakWindowSplitController(QObject):
         self._pad.slot_capture_requested.connect(self.open_capture_dialog)
         self._pad.slot_edit_requested.connect(self._open_settings_on_slot)
         self._pad.slot_clear_requested.connect(self._confirm_clear_slot)
+        self._pad.slot_rename_requested.connect(self._rename_slot)
+        self._pad.collapsed_changed.connect(self._save_pad_collapsed)
+        self._pad.mini_position_changed.connect(self._save_pad_mini_position)
         self._pad.open_settings_requested.connect(self.open_settings)
         self._pad.toggle_layout_requested.connect(self._toggle_pad_layout)
         self._pad.toggle_mode_requested.connect(self._toggle_pad_mode)
@@ -255,7 +262,7 @@ class SsakWindowSplitController(QObject):
         self._check_update(manual=False, safety_only=not self._update_prefs.auto_check_enabled)
 
         if not self._start_minimized:
-            self.show_pad()
+            self.show_pad(expand=False)
 
         if self._read_locked_detail:
             self._notify_toast(
@@ -294,6 +301,14 @@ class SsakWindowSplitController(QObject):
         screens = QGuiApplication.screens()
         if not screens:
             return False
+        if self._pad.is_collapsed():
+            if force_center:  # '패드 위치 초기화': 접힌 패드도 펼쳐서 중앙으로 데려온다
+                self._pad.expand()
+            else:
+                moved = self._pad.ensure_chip_visible()
+                if moved is not None:
+                    self._config.pad_mini_position = [moved.x(), moved.y()]
+                return moved is not None
         pad_rect = self._pad.frameGeometry()
         if not force_center and _is_rect_visible_on_screens(pad_rect, screens):
             return False
@@ -314,18 +329,24 @@ class SsakWindowSplitController(QObject):
         self.show_pad()
         self._notify_toast("패드를 주 모니터 중앙으로 이동했습니다.")
 
-    def show_pad(self) -> None:
+    def show_pad(self, expand: bool = True) -> None:
         self._refresh_monitors()
         if self._ensure_pad_on_screen():
             self._safe_save_config()
         if self._pad.isMinimized():
             self._pad.showNormal()
+        if self._pad.is_collapsed() and expand:
+            self._pad.expand()
         self._pad.show()
         self._pad.raise_()
         self._pad.activateWindow()
 
     def toggle_pad(self) -> None:
-        if self._pad.isVisible() and not self._pad.isMinimized():
+        if self._pad.isVisible() and self._pad.is_collapsed():
+            self._pad.expand()  # 접어 둔 패드는 단축키·트레이로도 펼친다
+            self._pad.raise_()
+            self._pad.activateWindow()
+        elif self._pad.isVisible() and not self._pad.isMinimized():
             self._pad.hide()
         else:
             self.show_pad()
@@ -466,6 +487,29 @@ class SsakWindowSplitController(QObject):
             err_dlg.retry_requested.connect(lambda sid=report.slot_id: self.switch_slot(sid))
             err_dlg.exec()
 
+    def _rename_slot(self, slot_id: int) -> None:
+        """패드 칸의 이름 바꾸기. 비워 두면 '작업공간 N' 으로 돌아간다."""
+        slot = self._config.get_slot(slot_id)
+        dlg = TextPromptDialog(
+            f"{slot_id}번 이름 바꾸기",
+            "패드 칸과 트레이 메뉴에 이 이름이 보입니다. 비우면 '작업공간 %d'로 보입니다." % slot_id,
+            slot.name,
+            "예: 편집 모드",
+            self._theme,
+            self._pad,
+        )
+        dlg.edit.setMaxLength(28)
+        self._pad.set_modal_child_open(True)
+        try:
+            accepted = dlg.exec() == QDialog.DialogCode.Accepted
+        finally:
+            self._pad.set_modal_child_open(False)
+        if not accepted:
+            return
+        slot.name = dlg.text()
+        self._persist_and_refresh()
+        self._notify_toast(f"{slot_id}번 이름을 '{slot.name or f'작업공간 {slot_id}'}'(으)로 바꿨습니다.")
+
     def _confirm_clear_slot(self, slot_id: int) -> None:
         slot = self._config.get_slot(slot_id)
         topo = self._topo
@@ -543,11 +587,21 @@ class SsakWindowSplitController(QObject):
         self._notify_toast("자석 스냅을 켰습니다 (Shift+드래그)." if enabled else "자석 스냅을 껐습니다.")
 
     def _save_pad_position(self, x: int, y: int) -> None:
+        if self._pad.is_collapsed():
+            return  # 접은 알약의 자리는 따로(pad_mini_position) 기억한다
         self._config.pad_position = [x, y]
         self._safe_save_config()
 
+    def _save_pad_collapsed(self, collapsed: bool) -> None:
+        self._config.pad_collapsed = bool(collapsed)
+        self._safe_save_config()
+
+    def _save_pad_mini_position(self, x: int, y: int) -> None:
+        self._config.pad_mini_position = [x, y]
+        self._safe_save_config()
+
     def _save_pad_size(self, w: int, h: int) -> None:
-        if self._pad.isMinimized():
+        if self._pad.isMinimized() or self._pad.is_collapsed():
             return
         self._config.pad_size = [int(w), int(h)]
         self._safe_save_config()
