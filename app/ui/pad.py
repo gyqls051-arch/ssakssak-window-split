@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QKeyEvent, QMouseEvent, QPainter, QPen
+from PySide6.QtGui import QColor, QCursor, QGuiApplication, QKeyEvent, QMouseEvent, QPainter, QPen
 from PySide6.QtWidgets import QApplication, QMenu, QPushButton, QToolTip, QWidget
 
 from app import APP_NAME
 from app.models import (
+    PAD_CHIP_HEIGHT,
+    PAD_CHIP_MARGIN,
+    PAD_CHIP_WIDTH,
     PAD_LAYOUT_STRIP,
+    PAD_DEFAULT_HEIGHT,
+    PAD_DEFAULT_WIDTH,
     PAD_MAX_HEIGHT,
     PAD_MAX_WIDTH,
     PAD_MIN_HEIGHT,
@@ -22,13 +27,18 @@ from app.ui.pad_layout import (
     PAD_MODE_PAGED,
     PadLayoutInfo,
     compute_pad_layout,
+    expand_from_chip,
+    pick_work_area,
+    rect_touches_any,
+    snap_to_nearest_edge,
 )
 from app.ui.dialogs import ToastOverlay
 from app.ui.icons import draw_vector_icon, make_app_icon, make_icon
 from app.ui.theme import LIGHT_THEME, SCRIM, ThemeTokens, color, mark_color, ui_font
 
 
-PAD_HINT = "끌면 이동, 오른쪽 클릭은 메뉴"
+PAD_HINT = "끌면 이동 · 오른쪽 클릭이나 길게 누르면 메뉴"
+LONG_PRESS_MS = 600  # 칸을 이만큼 누르고 있으면 메뉴가 열린다
 
 
 class PadKey(QPushButton):
@@ -85,6 +95,9 @@ class PadKey(QPushButton):
         win = self.window()
         return win if isinstance(win, VirtualPadWindow) else None
 
+    def _cancel_long_press(self) -> None:
+        """길게 누르기를 쓰는 칸이 덮어쓴다."""
+
     def mousePressEvent(self, event: QMouseEvent) -> None:
         self._dragging = False
         self._press_pos = None
@@ -108,6 +121,7 @@ class PadKey(QPushButton):
             ):
                 self._dragging = True
                 self.setDown(False)
+                self._cancel_long_press()
                 if pad is not None:
                     pad.begin_move(self._press_pos)
             if self._dragging:
@@ -162,12 +176,53 @@ class _FoldKey(PadKey):
             p.drawRoundedRect(QRectF(box).adjusted(1, 1, -1, -1), side * 0.24, side * 0.24)
 
 
+class _MiniChip(PadKey):
+    """작게 접은 패드. 앱 아이콘 · '패드 펼치기' · 화살표를 한 알약에 담고, 크기는 고정이라 잘리지 않는다."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setText("")
+
+    def paintEvent(self, _event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        t = self.theme_now()
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        radius = rect.height() / 2.0 - 8.0  # 알약이 아니라 모서리가 둥근 직사각형(패드와 같은 말씨)
+        p.setPen(QPen(QColor(t.pad_edge), 1.0))
+        p.setBrush(QColor(t.pad_key_hover if self._hovered or self.isDown() else t.pad_bg))
+        p.drawRoundedRect(rect, radius, radius)
+        if self.hasFocus() and self._keyboard_focus:
+            p.setPen(QPen(QColor(t.focus), 2.0))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(rect.adjusted(2, 2, -2, -2), max(3.0, radius - 2), max(3.0, radius - 2))
+        h = float(self.height())
+        icon = QRect(0, 0, 24, 24)
+        icon.moveCenter(QPoint(int(rect.left()) + 8 + 12, int(h / 2)))
+        make_app_icon().paint(p, icon)
+        arrow = QRect(0, 0, 18, 18)
+        arrow.moveCenter(QPoint(int(rect.right()) - 8 - 9, int(h / 2)))
+        p.save()
+        p.translate(arrow.center())
+        p.rotate(180.0)  # 위쪽 화살표: 펼친다
+        p.translate(-arrow.center().x(), -arrow.center().y())
+        make_icon("down", t.pad_ink, 18).paint(p, arrow)
+        p.restore()
+        p.setPen(QColor(t.pad_ink))
+        p.setFont(ui_font(13, 700, 97.0))
+        text_rect = QRectF(icon.right() + 7, 0, arrow.left() - icon.right() - 11, h)
+        shown = p.fontMetrics().elidedText("패드 펼치기", Qt.TextElideMode.ElideRight, int(text_rect.width()))
+        p.drawText(text_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, shown)
+
+
 class PadSlotButton(PadKey):
     """작업공간 한 칸: 큰 번호, 이름, 작업공간 색. 칸이 작으면 이름 대신 색 막대를 그린다."""
 
     capture_requested = Signal(int)
     edit_requested = Signal(int)
     clear_requested = Signal(int)
+    rename_requested = Signal(int)
     switch_requested = Signal(int)
 
     def __init__(
@@ -190,6 +245,11 @@ class PadSlotButton(PadKey):
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.customContextMenuRequested.connect(self._open_context_menu)
         self.clicked.connect(self._on_clicked)
+        # 길게 누르기: 오른쪽 클릭을 모르는 사람도 메뉴(이름 바꾸기·지우기)를 찾을 수 있게 한다
+        self._long_press = QTimer(self)
+        self._long_press.setSingleShot(True)
+        self._long_press.setInterval(LONG_PRESS_MS)
+        self._long_press.timeout.connect(self._on_long_press)
         self._sync_tooltip()
 
     def update_slot(
@@ -232,6 +292,35 @@ class PadSlotButton(PadKey):
         if self._compact and self._keyboard_focus and self.isVisible():
             QToolTip.showText(self.mapToGlobal(QPoint(0, self.height())), self.toolTip(), self)
 
+    def _cancel_long_press(self) -> None:
+        self._long_press.stop()
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        super().mousePressEvent(event)
+        if event.button() == Qt.MouseButton.LeftButton and not self._dragging:
+            self._long_press.start()
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        self._long_press.stop()
+        super().mouseReleaseEvent(event)
+
+    def _on_long_press(self) -> None:
+        if not self.isDown() or self._dragging:
+            return
+        # 누름을 풀어 두어, 메뉴를 닫은 뒤의 손 떼기가 클릭(전환·저장)으로 이어지지 않게 한다
+        self.setDown(False)
+        self._open_context_menu(self.mapFromGlobal(QCursor.pos()))
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        filled = self._slot.active_rule_count(self._topology_key) > 0
+        if filled and event.key() == Qt.Key.Key_Delete:
+            self.clear_requested.emit(self._slot.slot_id)
+            return
+        if filled and event.key() == Qt.Key.Key_F2:
+            self.rename_requested.emit(self._slot.slot_id)
+            return
+        super().keyPressEvent(event)
+
     def _on_clicked(self) -> None:
         count = self._slot.active_rule_count(self._topology_key)
         if count > 0:
@@ -240,24 +329,26 @@ class PadSlotButton(PadKey):
             self.capture_requested.emit(self._slot.slot_id)
 
     def _open_context_menu(self, pos: QPoint) -> None:
+        sid = self._slot.slot_id
         menu = QMenu(self)
+        menu.setToolTipsVisible(True)
         count = self._slot.active_rule_count(self._topology_key)
         if count > 0:
-            act_go = menu.addAction("지금 전환")
-            act_go.triggered.connect(lambda: self.switch_requested.emit(self._slot.slot_id))
-            act_cap = menu.addAction("현재 화면으로 다시 저장")
-            act_cap.triggered.connect(lambda: self.capture_requested.emit(self._slot.slot_id))
-        else:
-            act_cap = menu.addAction("현재 화면 저장")
-            act_cap.triggered.connect(lambda: self.capture_requested.emit(self._slot.slot_id))
-
-        act_edit = menu.addAction("작업공간 편집")
-        act_edit.triggered.connect(lambda: self.edit_requested.emit(self._slot.slot_id))
-
-        if count > 0:
+            menu.addAction("지금 전환").triggered.connect(lambda: self.switch_requested.emit(sid))
             menu.addSeparator()
-            act_clear = menu.addAction("작업공간 비우기")
-            act_clear.triggered.connect(lambda: self.clear_requested.emit(self._slot.slot_id))
+            act_rename = menu.addAction("이름 바꾸기…  F2")
+            act_rename.triggered.connect(lambda: self.rename_requested.emit(sid))
+            act_cap = menu.addAction("현재 화면으로 덮어쓰기…")
+            act_cap.setToolTip("지금 열려 있는 창들로 이 칸을 다시 저장합니다")
+            act_cap.triggered.connect(lambda: self.capture_requested.emit(sid))
+            menu.addAction("작업공간 편집").triggered.connect(lambda: self.edit_requested.emit(sid))
+            menu.addSeparator()
+            act_clear = menu.addAction("비우기 (빈 공간으로)…  Del")
+            act_clear.setToolTip("저장한 배치를 지우고 이 칸을 비웁니다. 지우기 전에 한 번 더 물어봅니다")
+            act_clear.triggered.connect(lambda: self.clear_requested.emit(sid))
+        else:
+            menu.addAction("현재 화면 저장").triggered.connect(lambda: self.capture_requested.emit(sid))
+            menu.addAction("작업공간 편집").triggered.connect(lambda: self.edit_requested.emit(sid))
         pad = self._pad()
         if pad is not None:
             menu.addSeparator()
@@ -315,12 +406,15 @@ class VirtualPadWindow(QWidget):
     slot_capture_requested = Signal(int)
     slot_edit_requested = Signal(int)
     slot_clear_requested = Signal(int)
+    slot_rename_requested = Signal(int)
     open_settings_requested = Signal()
     toggle_layout_requested = Signal()
     toggle_mode_requested = Signal()
     hide_requested = Signal()
     position_changed = Signal(int, int)
     size_changed = Signal(int, int)
+    collapsed_changed = Signal(bool)  # 작게 접었다 / 펼쳤다
+    mini_position_changed = Signal(int, int)  # 접은 패드를 옮겼다
 
     def __init__(
         self,
@@ -342,6 +436,8 @@ class VirtualPadWindow(QWidget):
         self._page_offset = 0
         self._layout_info: PadLayoutInfo | None = None
         self._last_unfolded_size: QSize | None = None
+        self._collapsed = False
+        self._expanded_size: QSize | None = None
 
         self.setWindowTitle(f"{APP_NAME} 패드")
         self.setWindowIcon(make_app_icon())
@@ -374,6 +470,7 @@ class VirtualPadWindow(QWidget):
             btn.capture_requested.connect(self.slot_capture_requested.emit)
             btn.edit_requested.connect(self.slot_edit_requested.emit)
             btn.clear_requested.connect(self.slot_clear_requested.emit)
+            btn.rename_requested.connect(self.slot_rename_requested.emit)
             self._buttons.append(btn)
 
         # 알림은 칸 자리를 빼앗지 않게 패드 바깥에 따로 띄운다
@@ -389,6 +486,12 @@ class VirtualPadWindow(QWidget):
         self._fold_btn.setAccessibleName("패드 펼치기")
         self._fold_btn.clicked.connect(self.unfold)
         self._fold_btn.hide()
+
+        # 작게 접은 상태에서 칸 대신 보이는 알약 (고정 크기)
+        self._chip = _MiniChip(self)
+        self._chip.setAccessibleName("패드 펼치기")
+        self._chip.clicked.connect(self.expand)
+        self._chip.hide()
 
         initial_size = config.pad_size or [406, 441]
         self.resize(
@@ -425,6 +528,8 @@ class VirtualPadWindow(QWidget):
             self._active_slot_id = active_slot_id
 
         self._toast.apply_theme(theme)
+        hotkey = f"\n{config.popup_hotkey}" if config.popup_hotkey else ""
+        self._chip.setToolTip(f"클릭하면 패드가 펼쳐집니다 · 끌면 화면 가장자리로 옮깁니다{hotkey}")
 
         for slot, btn in zip(config.slots, self._buttons):
             btn.update_slot(
@@ -510,11 +615,22 @@ class VirtualPadWindow(QWidget):
             and not self.isActiveWindow()
             and self._config.pad_mode == PAD_MODE_POPUP
             and self.isVisible()
+            and not self._collapsed  # 접어 둔 알약은 사라지지 않는다 (어디 있는지 늘 보이게)
             and not self._modal_child_open
             and not self._has_owned_popup_or_modal()
         ):
             self.hide()
+        if event.type() == QEvent.Type.WindowStateChange and self.isMinimized():
+            # 어떤 경로로든 윈도우 최소화가 걸리면 잘린 조각으로 남지 않게 작은 알약으로 바꾼다
+            QTimer.singleShot(0, self._recover_from_minimized)
         super().changeEvent(event)
+
+    def _recover_from_minimized(self) -> None:
+        if not self.isMinimized():
+            return
+        self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
+        self.collapse()
+        self.show()
 
     # ── 크기 조절/이동 ─────────────────────────────────────────
     _RESIZE_MARGIN = 6  # 가장자리 감지 폭 (논리 px)
@@ -522,6 +638,8 @@ class VirtualPadWindow(QWidget):
     def _hit_edges(self, pos: QPoint) -> int:
         """창 안쪽 가장자리/모서리 감지. Qt.Edge 비트 조합을 돌려준다."""
         edges = 0
+        if self._collapsed:
+            return 0  # 접은 알약은 크기를 바꾸지 않는다
         m = self._RESIZE_MARGIN
         x, y = pos.x(), pos.y()
         w, h = self.width(), self.height()
@@ -621,7 +739,12 @@ class VirtualPadWindow(QWidget):
                 self.position_changed.emit(self.x(), self.y())
         elif self._drag_offset is not None:
             self._drag_offset = None
-            self.position_changed.emit(self.x(), self.y())
+            if self._collapsed:
+                x, y = self._snap_chip(self.x(), self.y())
+                self.move(x, y)
+                self.mini_position_changed.emit(x, y)
+            else:
+                self.position_changed.emit(self.x(), self.y())
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
@@ -652,7 +775,7 @@ class VirtualPadWindow(QWidget):
         self._place_toast()
 
     def paintEvent(self, _event) -> None:
-        if self._layout_info is not None and self._layout_info.is_fold:
+        if self._collapsed or (self._layout_info is not None and self._layout_info.is_fold):
             return
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
@@ -665,6 +788,14 @@ class VirtualPadWindow(QWidget):
         """현재 창 크기에 맞춰 접힘 여부를 정하고 칸을 다시 놓는다."""
         if not getattr(self, "_buttons", None) or not hasattr(self, "_fold_btn"):
             return
+        if self._collapsed:
+            self._key_area.hide()
+            self._fold_btn.hide()
+            self._chip.setGeometry(self.rect())
+            self._chip.show()
+            self.update()
+            return
+        self._chip.hide()
         self._layout_info = compute_pad_layout(self.width(), self.height())
         fold = self._layout_info.is_fold
         self._key_area.setGeometry(self.rect())
@@ -721,6 +852,12 @@ class VirtualPadWindow(QWidget):
 
     def add_pad_actions(self, menu: QMenu) -> None:
         """패드에는 단추 줄이 없으므로 패드 기능은 모두 이 메뉴에 둔다."""
+        if self._collapsed:
+            menu.addAction("패드 펼치기").triggered.connect(self.expand)
+            menu.addSeparator()
+            menu.addAction("설정").triggered.connect(lambda: self.open_settings_requested.emit())
+            menu.addAction("트레이로 숨기기").triggered.connect(lambda: self.hide_requested.emit())
+            return
         if self._layout_info is not None and self._layout_info.is_fold:
             menu.addAction("패드 펼치기").triggered.connect(self.unfold)
         menu.setToolTipsVisible(True)
@@ -735,7 +872,9 @@ class VirtualPadWindow(QWidget):
         pinned.triggered.connect(lambda: self.toggle_mode_requested.emit())
         menu.addSeparator()
         menu.addAction("설정").triggered.connect(lambda: self.open_settings_requested.emit())
-        menu.addAction("최소화").triggered.connect(lambda: self.minimize_to_tray())
+        fold_act = menu.addAction("작게 접기")
+        fold_act.setToolTip("패드를 화면 가장자리의 작은 단추로 접습니다. 단추를 누르면 다시 펼쳐집니다")
+        fold_act.triggered.connect(lambda: self.collapse())
         menu.addAction("트레이로 숨기기").triggered.connect(lambda: self.hide_requested.emit())
 
     def unfold(self) -> None:
@@ -762,10 +901,101 @@ class VirtualPadWindow(QWidget):
                 self.move(x, y)
                 self.position_changed.emit(x, y)
 
-    def minimize_to_tray(self) -> None:
-        """도구 창은 작업 표시줄 단추가 없으므로 최소화 상태로 둔다.
-        트레이 메뉴·단축키·설정 창의 '패드 열기'로 복원한다."""
-        self.showMinimized()
+    # ── 작게 접기 (최소화 대신) ──────────────────────────────
+    # 윈도우 최소화는 작업 표시줄 단추가 없는 도구 창을 화면 구석의 잘린 조각으로 만든다.
+    # 그래서 '접기'는 크기가 고정된 알약 하나로 바꾸고, 화면 가장자리에 붙여 위치를 기억한다.
+
+    def is_collapsed(self) -> bool:
+        return self._collapsed
+
+    @staticmethod
+    def _work_areas() -> list[tuple[int, int, int, int]]:
+        areas = []
+        for screen in QGuiApplication.screens():
+            g = screen.availableGeometry()
+            areas.append((g.left(), g.top(), g.width(), g.height()))
+        return areas
+
+    def _snap_chip(self, x: int, y: int) -> tuple[int, int]:
+        areas = self._work_areas()
+        if not areas:
+            return x, y
+        cx, cy = x + PAD_CHIP_WIDTH // 2, y + PAD_CHIP_HEIGHT // 2
+        area = pick_work_area(cx, cy, areas)
+        return snap_to_nearest_edge(x, y, PAD_CHIP_WIDTH, PAD_CHIP_HEIGHT, area, PAD_CHIP_MARGIN)
+
+    def _default_expanded_size(self) -> QSize:
+        size = self._config.pad_size
+        if size and size[0] >= 150 and size[1] >= 150:
+            return QSize(size[0], size[1])
+        return QSize(PAD_DEFAULT_WIDTH, PAD_DEFAULT_HEIGHT)
+
+    def collapse(self, pos: QPoint | None = None, notify: bool = True) -> None:
+        """패드를 작은 알약으로 접는다. pos 가 없으면 기억해 둔 자리, 없으면 패드가 있던 쪽 가장자리."""
+        if self._collapsed:
+            return
+        size = self.size()
+        if size.width() < 150 or size.height() < 150:  # 이미 아주 작게 줄여 둔 패드
+            size = self._last_unfolded_size or self._default_expanded_size()
+        self._expanded_size = QSize(size)
+        center = self.frameGeometry().center()
+        self._collapsed = True
+        self.setFixedSize(PAD_CHIP_WIDTH, PAD_CHIP_HEIGHT)
+        want = pos
+        if want is None and self._config.pad_mini_position:
+            want = QPoint(self._config.pad_mini_position[0], self._config.pad_mini_position[1])
+        areas = self._work_areas()
+        if want is not None and areas and rect_touches_any(
+            want.x(), want.y(), PAD_CHIP_WIDTH, PAD_CHIP_HEIGHT, areas
+        ):
+            x, y = self._snap_chip(want.x(), want.y())
+        else:
+            x, y = self._snap_chip(center.x() - PAD_CHIP_WIDTH // 2, center.y() - PAD_CHIP_HEIGHT // 2)
+        self.move(x, y)
+        self._relayout()
+        if notify:
+            self.collapsed_changed.emit(True)
+            self.mini_position_changed.emit(self.x(), self.y())
+
+    def expand(self, notify: bool = True) -> None:
+        """접은 알약을 있던 자리에서 펼친다 (화면 밖으로 나가지 않게)."""
+        if not self._collapsed:
+            return
+        areas = self._work_areas()
+        chip = self.geometry()
+        self._collapsed = False
+        self.setMinimumSize(PAD_MIN_WIDTH, PAD_MIN_HEIGHT)
+        self.setMaximumSize(PAD_MAX_WIDTH, PAD_MAX_HEIGHT)
+        size = self._expanded_size or self._default_expanded_size()
+        w = max(PAD_MIN_WIDTH, min(PAD_MAX_WIDTH, size.width()))
+        h = max(PAD_MIN_HEIGHT, min(PAD_MAX_HEIGHT, size.height()))
+        x, y = chip.x(), chip.y()
+        if areas:
+            area = pick_work_area(chip.center().x(), chip.center().y(), areas)
+            w, h = min(w, area[2]), min(h, area[3])
+            x, y = expand_from_chip(chip.x(), chip.y(), chip.width(), chip.height(), w, h, area)
+        self.setGeometry(x, y, w, h)
+        self._relayout()
+        if notify:
+            self.collapsed_changed.emit(False)
+            self.size_changed.emit(self.width(), self.height())
+            self.position_changed.emit(self.x(), self.y())
+
+    def ensure_chip_visible(self) -> QPoint | None:
+        """모니터가 빠져 알약이 화면 밖에 남았으면 주 모니터 오른쪽 아래 가장자리로 데려온다."""
+        areas = self._work_areas()
+        if not self._collapsed or not areas:
+            return None
+        if rect_touches_any(self.x(), self.y(), PAD_CHIP_WIDTH, PAD_CHIP_HEIGHT, areas):
+            return None
+        primary = QGuiApplication.primaryScreen()
+        g = primary.availableGeometry() if primary is not None else None
+        area = (g.left(), g.top(), g.width(), g.height()) if g is not None else areas[0]
+        x = area[0] + area[2] - PAD_CHIP_WIDTH - PAD_CHIP_MARGIN
+        y = area[1] + area[3] - PAD_CHIP_HEIGHT - PAD_CHIP_MARGIN
+        self.move(x, y)
+        self.mini_position_changed.emit(x, y)
+        return QPoint(x, y)
 
     def _enable_tracking_recursive(self) -> None:
         """가장자리 커서 피드백이 자식 위젯 위에서도 동작하도록 마우스 추적을 켠다."""

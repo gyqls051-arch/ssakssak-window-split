@@ -122,3 +122,87 @@ def clamp_pad_size(width: int, height: int, max_w: int, max_h: int,
         max(min_w, min(max_w, int(width))),
         max(min_h, min(max_h, int(height))),
     )
+
+
+# ── 접은 패드(작은 알약)의 자리 계산 ───────────────────────────
+# 모두 Qt 없이 계산한다. 영역은 (left, top, width, height) 논리 px.
+Area = tuple[int, int, int, int]
+
+
+def pick_work_area(px: int, py: int, areas: list[Area]) -> Area | None:
+    """점이 들어 있는 작업 영역. 어디에도 없으면 가장 가까운 영역(모니터를 뺀 뒤에도 쓸 수 있게)."""
+    best: Area | None = None
+    best_d = -1.0
+    for area in areas:
+        left, top, w, h = area
+        if left <= px < left + w and top <= py < top + h:
+            return area
+        dx = max(left - px, 0, px - (left + w - 1))
+        dy = max(top - py, 0, py - (top + h - 1))
+        d = float(dx * dx + dy * dy)
+        if best is None or d < best_d:
+            best, best_d = area, d
+    return best
+
+
+def clamp_into_area(x: int, y: int, w: int, h: int, area: Area) -> tuple[int, int]:
+    """창이 작업 영역 안에 통째로 들어오게 위치를 옮긴다 (영역보다 크면 왼쪽 위에 맞춘다)."""
+    left, top, aw, ah = area
+    return (
+        max(left, min(int(x), left + aw - w)),
+        max(top, min(int(y), top + ah - h)),
+    )
+
+
+def snap_to_nearest_edge(
+    x: int, y: int, w: int, h: int, area: Area, margin: int, near: int = 48
+) -> tuple[int, int]:
+    """접은 패드를 가장 가까운 화면 가장자리에 붙인다.
+
+    가장 가까운 한 변에는 반드시 붙고, 다른 변도 `near` 안이면 모서리로 붙는다.
+    가장자리를 따라서는 놓은 자리 그대로 둔다. 결과는 늘 작업 영역 안이다.
+    """
+    left, top, aw, ah = area
+    x, y = clamp_into_area(x, y, w, h, area)
+    dist = {
+        "left": x - left,
+        "right": (left + aw) - (x + w),
+        "top": y - top,
+        "bottom": (top + ah) - (y + h),
+    }
+    nearest = min(dist, key=lambda k: (dist[k], k))
+
+    def pull(side: str) -> None:
+        nonlocal x, y
+        if side == "left":
+            x = left + margin
+        elif side == "right":
+            x = left + aw - w - margin
+        elif side == "top":
+            y = top + margin
+        else:
+            y = top + ah - h - margin
+
+    pull(nearest)
+    for side in ("left", "right", "top", "bottom"):
+        if side != nearest and dist[side] <= near:
+            pull(side)
+    return clamp_into_area(x, y, w, h, area)
+
+
+def expand_from_chip(
+    chip_x: int, chip_y: int, chip_w: int, chip_h: int, w: int, h: int, area: Area
+) -> tuple[int, int]:
+    """접은 알약이 있던 자리에서 펼친 패드의 위치. 알약 중심에 맞추고 화면 안으로 밀어 넣는다."""
+    cx, cy = chip_x + chip_w // 2, chip_y + chip_h // 2
+    return clamp_into_area(cx - w // 2, cy - h // 2, w, h, area)
+
+
+def rect_touches_any(x: int, y: int, w: int, h: int, areas: list[Area], min_visible: int = 24) -> bool:
+    """창이 어느 작업 영역 안에 min_visible px 이상 걸쳐 보이는가 (저장된 위치가 아직 쓸 만한지)."""
+    for left, top, aw, ah in areas:
+        ox = min(x + w, left + aw) - max(x, left)
+        oy = min(y + h, top + ah) - max(y, top)
+        if ox >= min(min_visible, w) and oy >= min(min_visible, h):
+            return True
+    return False

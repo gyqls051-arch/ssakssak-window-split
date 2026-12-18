@@ -5,13 +5,15 @@ from __future__ import annotations
 import os
 from typing import Callable
 
-from PySide6.QtCore import QRectF, Qt, Signal
+from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QDialog,
     QHBoxLayout,
     QLineEdit,
+    QMenu,
     QPushButton,
     QScrollArea,
     QVBoxLayout,
@@ -25,13 +27,24 @@ from app.models import (
     AppConfig,
     LiveWindow,
     MonitorInfo,
+    NormRect,
     WindowRule,
 )
 from app.monitor import find_monitor_for_rect, pixel_to_norm, resolve_target_monitor, topology_key
+from app.placement import (
+    FREE_TEMPLATE_ID,
+    Placement,
+    apply_placements,
+    free_drop_rect,
+    menu_zones,
+    nearest_monitor_slot,
+    zone_index_at,
+    zones_for_template,
+)
 from app.switcher import capture_windows_to_rules
 from app.ui.dialogs import ConfirmDialog
 from app.ui.icons import color_icon, make_icon
-from app.ui.theme import ThemeTokens, plain_label, ui_font
+from app.ui.theme import ThemeTokens, color, plain_label, ui_font
 from app.ui.widgets import ElideLabel, QuietCombo, SoftDialog, describe_rect, icon_button, rule_line
 
 
@@ -39,6 +52,8 @@ class MonitorPreviewCanvas(QWidget):
     """모니터와 창 배치를 실제 비율로 보여 주는 미리보기. 고른 창만 포인트 색으로 칠한다."""
 
     window_clicked = Signal(int)
+    # (규칙 번호, 모니터 번호, 놓은 자리 NormRect): 창을 끌어 놓았을 때. 편집 모드에서만 나온다
+    window_dropped = Signal(int, int, object)
 
     def __init__(
         self,
@@ -54,6 +69,11 @@ class MonitorPreviewCanvas(QWidget):
         self._message = ""
         self._picked = -1
         self._boxes: list[tuple[int, QRectF]] = []
+        self._inners: list[tuple[int, QRectF]] = []  # 모니터마다 창이 놓이는 안쪽 영역
+        self._editable = False
+        self._zones: list[NormRect] = []
+        self._press: tuple[int, QRectF, QPointF] | None = None
+        self._drag_pos: QPointF | None = None
         self.setMinimumHeight(110)
         self.setAccessibleName("모니터 배치 미리보기")
 
@@ -61,13 +81,86 @@ class MonitorPreviewCanvas(QWidget):
         self._picked = index
         self.update()
 
-    def mousePressEvent(self, event) -> None:
+    def set_editable(self, editable: bool) -> None:
+        """켜면 미리보기의 창을 끌어 다른 모니터나 칸으로 옮길 수 있다."""
+        self._editable = bool(editable)
+        self.setMouseTracking(self._editable)
+
+    def set_zones(self, zones: list[NormRect]) -> None:
+        """모든 모니터 위에 점선으로 그릴 칸. 비우면 자유 배치."""
+        self._zones = list(zones)
+        self.update()
+
+    def is_dragging(self) -> bool:
+        return self._drag_pos is not None
+
+    def _box_at(self, pos: QPointF) -> tuple[int, QRectF] | None:
         for idx, box in reversed(self._boxes):  # 겹치면 위에 그린 창
-            if event.button() == Qt.MouseButton.LeftButton and box.contains(event.position()):
+            if box.contains(pos):
+                return idx, box
+        return None
+
+    def _drop_target(self, pos: QPointF) -> tuple[int, NormRect, int] | None:
+        """끌고 있는 창을 지금 놓으면 가는 곳: (모니터 번호, 자리, 칸 번호(자유 배치는 -1))."""
+        if self._press is None or not self._inners:
+            return None
+        idx, box, grab = self._press
+        center = pos - grab + QPointF(box.width() / 2, box.height() / 2)
+        mon, nx, ny = nearest_monitor_slot(
+            [(m, r.x(), r.y(), r.width(), r.height()) for m, r in self._inners], center.x(), center.y()
+        )
+        if self._zones:
+            zi = zone_index_at(self._zones, nx, ny)
+            return mon, self._zones[zi], zi
+        return mon, free_drop_rect(self._rules[idx].rect, nx, ny), -1
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            hit = self._box_at(event.position())
+            if hit is not None:
+                idx, box = hit
                 self.window_clicked.emit(idx)
+                if self._editable:
+                    self._press = (idx, box, event.position() - box.topLeft())
                 event.accept()
                 return
         super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        pos = event.position()
+        if self._press is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            start = self._press[1].topLeft() + self._press[2]
+            if self._drag_pos is not None or (pos - start).manhattanLength() >= QApplication.startDragDistance():
+                self._drag_pos = pos
+                self.setCursor(Qt.CursorShape.ClosedHandCursor)
+                self.update()
+                event.accept()
+                return
+        elif self._editable:
+            hand = Qt.CursorShape.OpenHandCursor if self._box_at(pos) is not None else Qt.CursorShape.ArrowCursor
+            self.setCursor(hand)
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        press, dragging = self._press, self._drag_pos is not None
+        if press is not None and event.button() == Qt.MouseButton.LeftButton:
+            target = self._drop_target(event.position()) if dragging else None
+            self._press, self._drag_pos = None, None
+            self.setCursor(Qt.CursorShape.OpenHandCursor if self._editable else Qt.CursorShape.ArrowCursor)
+            self.update()
+            if target is not None:
+                self.window_dropped.emit(press[0], target[0], target[1])
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() == Qt.Key.Key_Escape and self._press is not None:
+            self._press, self._drag_pos = None, None  # 끌다가 Esc: 놓지 않고 취소
+            self.update()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def set_message(self, message: str) -> None:
         """저장된 창이 없을 때 모니터 위에 보일 글."""
@@ -93,6 +186,7 @@ class MonitorPreviewCanvas(QWidget):
         w, h = float(self.width()), float(self.height())
         small = h < 170
         self._boxes = []
+        self._inners = []
 
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QColor(t.preview))
@@ -131,6 +225,23 @@ class MonitorPreviewCanvas(QWidget):
         for rect in mon_rects.values():
             p.drawRoundedRect(rect, 8.0 if small else 10.0, 8.0 if small else 10.0)
 
+        self._inners = [
+            (mon.index, mon_rects[mon.index].adjusted(frame, frame, -frame, -frame)) for mon in self._monitors
+        ]
+        if self._zones:  # 미리 정해진 칸: 모든 모니터 위에 점선으로 보여 준다
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            zone_pen = QPen(color(t.monitor_ink, 150), 1.2, Qt.PenStyle.DashLine)
+            p.setFont(ui_font(12 if small else 13, 700))
+            for _, inner in self._inners:
+                for zi, z in enumerate(self._zones):
+                    zr = self._zone_rect(inner, z)
+                    p.setPen(zone_pen)
+                    p.drawRoundedRect(zr, 5.0, 5.0)
+                    if zr.width() >= 22 and zr.height() >= 18:
+                        p.setPen(color(t.monitor_ink, 170))
+                        p.drawText(zr, Qt.AlignmentFlag.AlignCenter, str(zi + 1))
+
+        dragged = self._press[0] if self._press is not None and self._drag_pos is not None else -1
         for idx, rule in enumerate(self._rules):
             if not rule.enabled:
                 continue
@@ -148,6 +259,7 @@ class MonitorPreviewCanvas(QWidget):
             )
             self._boxes.append((idx, box))
             picked = idx == self._picked
+            p.setOpacity(0.35 if idx == dragged else 1.0)  # 끄는 동안 제자리는 흐리게
             p.setPen(QPen(QColor(t.monitor), 1.5))
             p.setBrush(QColor(t.point if picked else t.window_colors[idx % len(t.window_colors)]))
             p.drawRoundedRect(box, 6.0, 6.0)
@@ -157,6 +269,10 @@ class MonitorPreviewCanvas(QWidget):
             if box.height() >= fm.height() and box.width() >= 22:
                 name = fm.elidedText(rule.app_label, Qt.TextElideMode.ElideRight, int(box.width() - 8))
                 p.drawText(box.adjusted(4, 0, -4, 0), Qt.AlignmentFlag.AlignCenter, name)
+        p.setOpacity(1.0)
+
+        if dragged >= 0 and self._drag_pos is not None and self._press is not None:
+            self._paint_drag(p, t, w)
 
         p.setFont(ui_font(13 if small else 14))
         for mon in self._monitors:
@@ -192,8 +308,53 @@ class MonitorPreviewCanvas(QWidget):
         p.end()
 
 
+    @staticmethod
+    def _zone_rect(inner: QRectF, zone: NormRect) -> QRectF:
+        return QRectF(
+            inner.x() + zone.x * inner.width() + 1.0,
+            inner.y() + zone.y * inner.height() + 1.0,
+            max(6.0, zone.w * inner.width() - 2.0),
+            max(6.0, zone.h * inner.height() - 2.0),
+        )
+
+    def _paint_drag(self, p: QPainter, t: ThemeTokens, w: float) -> None:
+        """끌고 있는 창: 놓을 모니터와 칸을 포인트 색으로 보여 주고 창 그림자를 커서에 붙인다."""
+        assert self._press is not None and self._drag_pos is not None
+        idx, box, grab = self._press
+        target = self._drop_target(self._drag_pos)
+        if target is not None:
+            mon, rect, _zi = target
+            inner = next((r for m, r in self._inners if m == mon), None)
+            if inner is not None:
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.setPen(QPen(QColor(t.point), 2.0))
+                p.drawRoundedRect(inner.adjusted(-2, -2, 2, 2), 8.0, 8.0)
+                zr = self._zone_rect(inner, rect.clamped())
+                p.setBrush(color(t.point, 90))
+                p.setPen(QPen(QColor(t.point), 2.0))
+                p.drawRoundedRect(zr, 5.0, 5.0)
+        ghost = QRectF(self._drag_pos - grab, box.size())
+        p.setOpacity(0.85)
+        p.setPen(QPen(QColor(t.point), 1.5))
+        p.setBrush(QColor(t.point))
+        p.drawRoundedRect(ghost, 6.0, 6.0)
+        p.setOpacity(1.0)
+        p.setPen(QColor(t.point_ink))
+        p.setFont(ui_font(max(13, min(18, round(w * 0.0175))), 780))
+        fm = p.fontMetrics()
+        if ghost.height() >= fm.height() and ghost.width() >= 22:
+            name = fm.elidedText(self._rules[idx].app_label, Qt.TextElideMode.ElideRight, int(ghost.width() - 8))
+            p.drawText(ghost.adjusted(4, 0, -4, 0), Qt.AlignmentFlag.AlignCenter, name)
+
+
 class CaptureDialog(SoftDialog):
     """지금 열려 있는 창을 골라 1~9번 작업공간에 저장하는 창."""
+
+    # 좁은 창에서도 안 잘리게 줄 글은 짧게, 전체 문장은 마우스를 올리면 보인다
+    _HINT_FREE = "창을 끌어 옮기기"
+    _HINT_FREE_LONG = "미리보기의 창을 끌어 다른 모니터나 원하는 자리에 놓으세요"
+    _HINT_ZONES = "끌면 칸에 딱 맞음"
+    _HINT_ZONES_LONG = "미리보기의 창을 끌어 놓으면 점선 칸 중 가장 가까운 칸에 딱 맞게 저장됩니다"
 
     def __init__(
         self,
@@ -214,6 +375,12 @@ class CaptureDialog(SoftDialog):
         self._topo = topology_key(monitors)
         self._live_windows: list[LiveWindow] = []
         self._row_checks: list[tuple[QCheckBox, LiveWindow]] = []
+        # 미리보기에서 사용자가 옮긴 창의 자리 (창 핸들 기준). 저장할 때 처음 캡처한 자리를 덮어쓴다
+        self._placements: dict[int, Placement] = {}
+        self._preview_windows: list[LiveWindow] = []  # 지금 미리보기에 그려진 (=저장할) 창, 규칙과 같은 순서
+        self._row_pos: dict[int, QPushButton] = {}
+        self._row_widgets: dict[int, QWidget] = {}
+        self._templates = config.all_snap_templates()
 
         self.result_slot_id: int = initial_slot_id
         self.result_slot_name: str = ""
@@ -252,7 +419,26 @@ class CaptureDialog(SoftDialog):
         slot_row.addWidget(self._name_edit, 1)
         root.addLayout(slot_row)
 
+        zone_row = QHBoxLayout()
+        zone_row.setSpacing(8)
+        zone_row.addWidget(plain_label("칸 나누기", role="muted"))
+        self._zone_combo = QuietCombo(pill=True)
+        self._zone_combo.setAccessibleName("칸 나누기")
+        self._zone_combo.setToolTip("고르면 모든 모니터에 칸이 점선으로 보이고, 창을 끌어 놓으면 가까운 칸에 딱 맞습니다")
+        self._zone_combo.addItem("자유 배치", FREE_TEMPLATE_ID)
+        for tpl in self._templates:
+            self._zone_combo.addItem(tpl.name, tpl.template_id)
+        self._zone_combo.currentIndexChanged.connect(self._on_zone_template_changed)
+        zone_row.addWidget(self._zone_combo, 1)
+        self._drag_hint = ElideLabel(self._HINT_FREE, role="muted")
+        self._drag_hint.setToolTip(self._HINT_FREE_LONG)
+        zone_row.addWidget(self._drag_hint, 2)
+        root.addLayout(zone_row)
+
         self._preview = MonitorPreviewCanvas(monitors, [], theme)
+        self._preview.set_editable(True)
+        self._preview.window_clicked.connect(self._on_preview_window_clicked)
+        self._preview.window_dropped.connect(self._on_window_dropped)
         root.addWidget(self._preview, 2)
 
         opt_row = QHBoxLayout()
@@ -325,6 +511,16 @@ class CaptureDialog(SoftDialog):
 
         self._on_slot_changed()
         self._reload_windows()
+        # 줄이 늘어도 가장 작게 줄였을 때 글자가 겹치지 않게, 차지하는 세로 최소값만큼은 지켜 준다.
+        # 화면이 낮아 그래도 모자라면(낮은 노트북 + 큰 배율) 미리보기와 목록의 최소 높이와 간격을 줄인다
+        if self.layout().minimumSize().height() > room_h:
+            self._preview.setMinimumHeight(92)
+            self._scroll.setMinimumHeight(56)
+            root.setSpacing(8)
+        need = self.layout().minimumSize().height()
+        self.setMinimumHeight(min(room_h, max(self.minimumHeight(), need)))
+        if self.height() < self.minimumHeight():
+            self.resize(self.width(), self.minimumHeight())
 
     def _on_slot_changed(self) -> None:
         sid = int(self._slot_combo.currentData() or 1)
@@ -352,6 +548,11 @@ class CaptureDialog(SoftDialog):
             if item.widget():
                 item.widget().deleteLater()
         self._row_checks.clear()
+        self._row_pos.clear()
+        self._row_widgets.clear()
+        # 사라진 창의 옮김은 버린다 (핸들이 다른 창에 다시 쓰일 수 있다)
+        live_handles = {w.hwnd for w in self._live_windows}
+        self._placements = {h: pl for h, pl in self._placements.items() if h in live_handles}
 
         if not self._live_windows:
             empty = plain_label(
@@ -399,12 +600,18 @@ class CaptureDialog(SoftDialog):
                     if self._monitors
                     else resolve_target_monitor(self._monitors, win.monitor_index)[0]
                 )
-                pos_text = f"모니터 {mon.index + 1} · " + describe_rect(
-                    pixel_to_norm(ref_rect, mon.work_rect), win.show_state == "maximized"
-                )
-                if win.show_state == "minimized":
-                    pos_text += " · 최소화"
-                rl.addWidget(plain_label(pos_text, role="muted"))
+                pos_btn = QPushButton()
+                pos_btn.setProperty("variant", "bare")
+                pos_btn.setAutoDefault(False)
+                pos_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                pos_btn.setMaximumWidth(210)
+                pos_btn.setIcon(make_icon("down", self._theme.muted, 14))
+                pos_btn.setLayoutDirection(Qt.LayoutDirection.RightToLeft)  # 아래 화살표가 글 오른쪽에 온다
+                pos_btn.setAccessibleName(f"{name} 놓을 자리 바꾸기")
+                pos_btn.clicked.connect(lambda _=False, w=win, b=pos_btn: self._open_place_menu(w, b))
+                rl.addWidget(pos_btn)
+                self._row_pos[win.hwnd] = pos_btn
+                self._row_widgets[win.hwnd] = row
 
                 self._list_layout.addWidget(row)
                 self._list_layout.addWidget(rule_line())
@@ -420,12 +627,110 @@ class CaptureDialog(SoftDialog):
     def _selected_windows(self) -> list[LiveWindow]:
         return [w for chk, w in self._row_checks if chk.isChecked()]
 
+    def _build_rules(self, selected: list[LiveWindow]) -> list[WindowRule]:
+        """고른 창을 저장할 규칙으로 바꾸고, 미리보기에서 옮긴 창은 옮긴 자리로 덮어쓴다."""
+        rules = capture_windows_to_rules(selected, self._monitors, all_windows=self._live_windows)
+        return apply_placements(rules, selected, self._placements, self._monitors)
+
     def _update_preview(self) -> None:
         selected = self._selected_windows()
-        rules = capture_windows_to_rules(selected, self._monitors, all_windows=self._live_windows)
+        rules = self._build_rules(selected)
+        self._preview_windows = selected
         self._preview.update_preview(self._monitors, rules, self._theme)
         self._count_lbl.setText(f"저장할 창 {len(selected)}/{len(self._live_windows)}")
         self._save_btn.setEnabled(len(selected) > 0)
+        self._refresh_pos_buttons()
+
+    # ── 미리보기에서 창 자리 바꾸기 ─────────────────────────
+    def _zone_template_id(self) -> str:
+        return str(self._zone_combo.currentData() or FREE_TEMPLATE_ID)
+
+    def _on_zone_template_changed(self) -> None:
+        zones = zones_for_template(self._templates, self._zone_template_id())
+        self._preview.set_zones([rect for _label, rect in zones])
+        self._drag_hint.setText(self._HINT_ZONES if zones else self._HINT_FREE)
+        self._drag_hint.setToolTip(self._HINT_ZONES_LONG if zones else self._HINT_FREE_LONG)
+
+    def _zone_label_for(self, rect: NormRect) -> str:
+        """놓은 자리가 정해진 칸과 같으면 그 이름, 아니면 읽히는 말(왼쪽 64% 등)."""
+        r = rect.clamped()
+        for _tpl in self._templates:
+            for zone in _tpl.zones:
+                z = zone.rect.clamped()
+                if abs(z.x - r.x) < 0.002 and abs(z.y - r.y) < 0.002 and abs(z.w - r.w) < 0.002 and abs(z.h - r.h) < 0.002:
+                    return zone.label
+        return describe_rect(r)
+
+    def _pos_text(self, win: LiveWindow) -> str:
+        placed = self._placements.get(win.hwnd)
+        if placed is not None:
+            return f"모니터 {placed.monitor_index + 1} · {placed.zone_label or describe_rect(placed.rect)}"
+        ref_rect = win.capture_rect
+        mon = (
+            find_monitor_for_rect(self._monitors, ref_rect)
+            if self._monitors
+            else resolve_target_monitor(self._monitors, win.monitor_index)[0]
+        )
+        text = f"모니터 {mon.index + 1} · " + describe_rect(
+            pixel_to_norm(ref_rect, mon.work_rect), win.show_state == "maximized"
+        )
+        return text + (" · 최소화" if win.show_state == "minimized" else "")
+
+    def _refresh_pos_buttons(self) -> None:
+        for win in self._live_windows:
+            btn = self._row_pos.get(win.hwnd)
+            if btn is None:
+                continue
+            text = self._pos_text(win)
+            btn.setToolTip(f"{text}\n눌러서 모니터와 칸을 고릅니다. 미리보기에서 끌어 놓아도 됩니다")
+            btn.setText(btn.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, 170))
+
+    def _place_window(self, win: LiveWindow, monitor_index: int, rect: NormRect, label: str = "") -> None:
+        rect = rect.clamped()
+        self._placements[win.hwnd] = Placement(monitor_index, rect, label or self._zone_label_for(rect))
+        chk = next((c for c, w in self._row_checks if w.hwnd == win.hwnd), None)
+        if chk is not None and not chk.isChecked():
+            chk.setChecked(True)  # 자리를 정했으면 저장할 창이다 (체크 변화가 미리보기를 다시 그린다)
+        else:
+            self._update_preview()
+
+    def _on_window_dropped(self, rule_index: int, monitor_index: int, rect: object) -> None:
+        if 0 <= rule_index < len(self._preview_windows) and isinstance(rect, NormRect):
+            self._place_window(self._preview_windows[rule_index], monitor_index, rect)
+
+    def _on_preview_window_clicked(self, rule_index: int) -> None:
+        self._preview.set_picked(rule_index)
+        if 0 <= rule_index < len(self._preview_windows):
+            row = self._row_widgets.get(self._preview_windows[rule_index].hwnd)
+            if row is not None:
+                self._scroll.ensureWidgetVisible(row)
+
+    def _open_place_menu(self, win: LiveWindow, anchor: QWidget) -> None:
+        """창 한 줄에서 모니터와 칸을 메뉴로 고른다 (키보드로도 쓸 수 있는 같은 기능)."""
+        menu = QMenu(self)
+        zones = menu_zones(self._templates, self._zone_template_id())
+        many = len(self._monitors) > 1
+        subs: list[QMenu] = []  # 파이썬이 하위 메뉴를 지우지 않게 메뉴가 닫힐 때까지 붙들어 둔다
+        for mon in self._monitors:
+            target = menu
+            if many:
+                target = QMenu(f"모니터 {mon.index + 1}" + (" · 주 화면" if mon.is_primary else ""), menu)
+                menu.addMenu(target)
+                subs.append(target)
+            for label, rect in zones:
+                act = target.addAction(label)
+                act.triggered.connect(
+                    lambda _=False, i=mon.index, r=rect, lb=label: self._place_window(win, i, r, lb)
+                )
+        if win.hwnd in self._placements:
+            menu.addSeparator()
+            menu.addAction("처음 자리로 되돌리기").triggered.connect(lambda: self._reset_window(win))
+        menu.exec(anchor.mapToGlobal(anchor.rect().bottomLeft()))
+        menu.deleteLater()
+
+    def _reset_window(self, win: LiveWindow) -> None:
+        self._placements.pop(win.hwnd, None)
+        self._update_preview()
 
     def _on_save(self) -> None:
         sid = int(self._slot_combo.currentData() or 1)
@@ -452,7 +757,5 @@ class CaptureDialog(SoftDialog):
         self.result_slot_name = self._name_edit.text().strip() or f"작업공간 {sid}"
         self.result_icon = str(self._icon_combo.currentData() or "grid")
         self.result_accent = str(self._accent_combo.currentData() or SLOT_ACCENTS[0][0])
-        self.result_rules = capture_windows_to_rules(
-            selected, self._monitors, all_windows=self._live_windows
-        )
+        self.result_rules = self._build_rules(selected)
         self.accept()
