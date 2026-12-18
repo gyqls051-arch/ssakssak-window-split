@@ -15,6 +15,14 @@ def topology_key(monitors: list[MonitorInfo]) -> str:
     return f"{count}모니터"
 
 
+def monitor_signature(monitors: list[MonitorInfo]) -> tuple:
+    """연결된 모니터 장치의 지문 (장치 이름·위치·크기). 같은 대수라도 장치가 바뀌면 달라진다."""
+    return tuple(
+        (m.device_name, m.is_primary, m.monitor_rect.left, m.monitor_rect.top, m.monitor_rect.right, m.monitor_rect.bottom)
+        for m in monitors
+    )
+
+
 def primary_monitor(monitors: list[MonitorInfo]) -> MonitorInfo:
     """주 모니터 반환 (없으면 첫 번째 모니터)."""
     if not monitors:

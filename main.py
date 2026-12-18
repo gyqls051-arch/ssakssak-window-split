@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import os
 import sys
 
@@ -26,8 +27,9 @@ from app.models import (
     PROMO_MODE_ON_EXIT,
     AppConfig,
     LiveWindow,
+    WorkspaceSlot,
 )
-from app.monitor import topology_key
+from app.monitor import monitor_signature, topology_key
 from app.promo import should_show_promo, today_iso
 from app.snap import AutoPlaceWatcher, MagneticSnapController
 from app.storage import default_config_dir, load_config, save_config
@@ -240,6 +242,7 @@ class SsakWindowSplitController(QObject):
         # 창 위치·크기 저장은 화면을 다시 그리지 않는다 (입력 중인 글자가 지워지지 않게)
         win.window_state_changed.connect(self._safe_save_config)
         win.capture_slot_requested.connect(self.open_capture_dialog)
+        win.slot_clear_requested.connect(self._confirm_clear_slot)
         win.switch_slot_requested.connect(self.switch_slot)
         win.hotkeys_reload_requested.connect(lambda: self._reload_hotkeys(silent=False))
         win.theme_changed.connect(self._apply_theme)
@@ -439,13 +442,25 @@ class SsakWindowSplitController(QObject):
                         is_warning=True,
                     )
                     return
-                slot = self._config.get_slot(dlg.result_slot_id)
-                slot.name = dlg.result_slot_name
-                slot.icon = dlg.result_icon
-                slot.accent = dlg.result_accent
-                slot.set_rules_for_topology(self._topo, dlg.result_rules)
-                self._commit_change(
-                    f"{slot.slot_id}번 작업공간('{slot.name}')에 창 {len(dlg.result_rules)}개 배치를 저장했습니다."
+                if monitor_signature(self._monitors) != dlg.monitor_signature:
+                    # 대수는 같아도 모니터를 다른 장치로 바꿨다: 미리보기 칸 번호가 다른 장치를 가리킨다
+                    self._pad.refresh(self._config, self._theme, self._topo, self._active_slot_id)
+                    self._notify_toast(
+                        "저장하는 동안 연결된 모니터가 다른 장치로 바뀌어 저장하지 않았습니다. 현재 화면 저장을 다시 눌러 주세요.",
+                        is_warning=True,
+                    )
+                    return
+
+                def _apply(slot: WorkspaceSlot) -> None:
+                    slot.name = dlg.result_slot_name
+                    slot.icon = dlg.result_icon
+                    slot.accent = dlg.result_accent
+                    slot.set_rules_for_topology(self._topo, dlg.result_rules)
+
+                self._change_slot(
+                    dlg.result_slot_id,
+                    _apply,
+                    lambda slot: f"{slot.slot_id}번 작업공간('{slot.name}')에 창 {len(dlg.result_rules)}개 배치를 저장했습니다.",
                 )
         finally:
             if pad_modal_guard:
@@ -542,80 +557,108 @@ class SsakWindowSplitController(QObject):
             self._pad.set_modal_child_open(False)
         if not accepted:
             return
-        slot.name = dlg.text()
-        self._commit_change(f"{slot_id}번 이름을 '{slot.name or f'작업공간 {slot_id}'}'(으)로 바꿨습니다.")
+        new_name = dlg.text()
+
+        def _apply(target: WorkspaceSlot) -> None:
+            target.name = new_name
+
+        self._change_slot(
+            slot_id,
+            _apply,
+            lambda target: f"{slot_id}번 이름을 '{target.name or f'작업공간 {slot_id}'}'(으)로 바꿨습니다.",
+        )
 
     def _confirm_clear_slot(self, slot_id: int) -> None:
+        """작업공간 비우기의 유일한 입구 (패드·설정 창 공통). 지금 화면 구성을 다시 읽고, 보이는 배치를 기준으로 묻는다."""
         self._refresh_monitors()  # 모니터를 막 연결·분리했어도 지금 구성을 기준으로 지운다
         slot = self._config.get_slot(slot_id)
         topo = self._topo
         # 현재 구성용 배치가 없으면 가장 가까운 구성의 배치가 대신 쓰인다: 사용자가 보는 것은 그쪽이다
         shown = slot.effective_topology_key(topo)
+        if shown is None:
+            self._notify_toast(f"{slot_id}번 작업공간에는 지울 배치가 없습니다.")
+            return
         slot_label = slot.name or f"작업공간 {slot_id}"
-        if shown is not None and shown != topo:
+        if shown != topo:
             scope = (
                 f"지금 화면 구성({topo})용으로 저장한 배치가 없어 가장 가까운 {shown}용 배치가 쓰이고 있습니다. "
                 f"기본은 그 {shown}용 배치만 삭제합니다. 다른 구성용 배치는 그대로 남습니다."
             )
+            confirm_label = f"{shown}용 배치만 비우기"  # 버튼에도 실제로 지워지는 구성을 적는다
         else:
             scope = (
                 f"기본은 현재 화면 구성({topo})의 배치만 삭제합니다. "
                 "다른 모니터 구성용으로 저장한 배치는 그대로 남습니다."
             )
+            confirm_label = f"현재 구성({topo})만 비우기"
+        parent = self._settings if self._settings_visible() else self._pad
+        guard = parent is self._pad
         dlg = ConfirmDialog(
             title=f"{slot_id}번 작업공간 비우기",
-            message=(
-                f"{slot_id}번 작업공간('{slot_label}')에서 어떤 배치를 삭제할까요?\n\n{scope}"
-            ),
-            confirm_label="현재 구성만 비우기",
+            message=f"{slot_id}번 작업공간('{slot_label}')에서 어떤 배치를 삭제할까요?\n\n{scope}",
+            confirm_label=confirm_label,
+            cancel_label="취소",
             destructive=True,
             theme=self._theme,
-            parent=self._pad,
+            parent=parent,
             alternative_label="모든 화면 구성 비우기",
         )
-        if dlg.exec() != QDialog.DialogCode.Accepted:
-            return
-        self._refresh_monitors()
-        if self._topo != topo:  # 물어보는 사이 모니터 구성이 바뀜: 확인받은 대상이 아니므로 지우지 않는다
-            self._pad.refresh(self._config, self._theme, self._topo, self._active_slot_id)
-            self._notify_toast(
-                f"묻는 동안 모니터 구성이 {topo}에서 {self._topo}로 바뀌어 지우지 않았습니다. 다시 눌러 주세요.",
-                is_warning=True,
-            )
-            return
-
-        if dlg.alternative_chosen:
-            confirm_all = ConfirmDialog(
-                title=f"{slot_id}번 작업공간 전체 삭제 확인",
-                message=(
-                    f"정말 {slot_id}번 작업공간의 모든 모니터 구성 배치를 삭제할까요?\n"
-                    "이 동작은 다른 화면 구성용 배치까지 모두 지우며 되돌릴 수 없습니다."
-                ),
-                confirm_label="모든 구성 삭제",
-                cancel_label="취소",
-                destructive=True,
-                theme=self._theme,
-                parent=self._pad,
-            )
-            if confirm_all.exec() != QDialog.DialogCode.Accepted:
+        if guard:
+            self._pad.set_modal_child_open(True)
+        try:
+            if dlg.exec() != QDialog.DialogCode.Accepted:
                 return
-            removed_count = len(slot.layouts_by_topology)
-            slot.layouts_by_topology.clear()
-            slot.name = ""
-            self._commit_change(f"{slot_id}번 작업공간의 모든 화면 구성 배치({removed_count}개)를 비웠습니다.")
-            return
+            self._refresh_monitors()
+            if self._topo != topo:  # 물어보는 사이 모니터 구성이 바뀜: 확인받은 대상이 아니므로 지우지 않는다
+                self._refresh_views()
+                self._notify_toast(
+                    f"묻는 동안 모니터 구성이 {topo}에서 {self._topo}로 바뀌어 지우지 않았습니다. 다시 눌러 주세요.",
+                    is_warning=True,
+                )
+                return
 
-        shown = slot.effective_topology_key(topo)
-        if shown is None:
-            self._notify_toast(f"{slot_id}번 작업공간에는 지울 배치가 없습니다.")
-            return
-        slot.layouts_by_topology.pop(shown, None)
-        if not slot.layouts_by_topology:
-            slot.name = ""
-        message = f"{slot_id}번 작업공간의 {shown}용 배치만 비웠습니다."
-        if slot.active_rule_count(topo) > 0:  # 다른 구성의 배치가 다시 대신 쓰이게 된다: 숨기지 않고 알린다
-            message += " 다른 화면 구성용 배치가 남아 있어 이 칸은 아직 차 있습니다. 모두 지우려면 다시 비우기를 누르세요."
-        self._commit_change(message)
+            if dlg.alternative_chosen:
+                confirm_all = ConfirmDialog(
+                    title=f"{slot_id}번 작업공간 전체 삭제 확인",
+                    message=(
+                        f"정말 {slot_id}번 작업공간의 모든 모니터 구성 배치를 삭제할까요?\n"
+                        "이 동작은 다른 화면 구성용 배치까지 모두 지우며 되돌릴 수 없습니다."
+                    ),
+                    confirm_label="모든 구성 삭제",
+                    cancel_label="취소",
+                    destructive=True,
+                    theme=self._theme,
+                    parent=parent,
+                )
+                if confirm_all.exec() != QDialog.DialogCode.Accepted:
+                    return
+                removed_count = len(slot.layouts_by_topology)
+
+                def _clear_all(target: WorkspaceSlot) -> None:
+                    target.layouts_by_topology.clear()
+                    target.name = ""
+
+                self._change_slot(
+                    slot_id, _clear_all,
+                    lambda target: f"{slot_id}번 작업공간의 모든 화면 구성 배치({removed_count}개)를 비웠습니다.",
+                )
+                return
+        finally:
+            if guard:
+                self._pad.set_modal_child_open(False)
+
+        def _clear_shown(target: WorkspaceSlot) -> None:
+            target.layouts_by_topology.pop(shown, None)
+            if not target.layouts_by_topology:
+                target.name = ""
+
+        def _done(target: WorkspaceSlot) -> str:
+            message = f"{slot_id}번 작업공간의 {shown}용 배치만 비웠습니다."
+            if target.active_rule_count(topo) > 0:  # 다른 구성의 배치가 다시 대신 쓰이게 된다: 숨기지 않고 알린다
+                message += " 다른 화면 구성용 배치가 남아 있어 이 칸은 아직 차 있습니다. 모두 지우려면 다시 비우기를 누르세요."
+            return message
+
+        self._change_slot(slot_id, _clear_shown, _done)
 
     def _toggle_pad_layout(self) -> None:
         self._config.pad_layout = (
@@ -695,23 +738,39 @@ class SsakWindowSplitController(QObject):
             ).exec()
             return False
 
-    def _persist_and_refresh(self) -> bool:
-        """저장하고 화면을 다시 그린다. 파일에 못 썼으면 False (화면과 메모리만 바뀐 상태)."""
-        saved = self._safe_save_config()
+    def _refresh_views(self) -> None:
+        """설정이 바뀐 뒤 패드·설정 창·트레이·자동 배치를 다시 그린다 (저장은 하지 않는다)."""
         self._auto_place.sync_rules()
         self._pad.refresh(self._config, self._theme, self._topo, self._active_slot_id)
         if self._settings_visible():
             self._settings.refresh_all(self._config, self._monitors, self._theme)
         self._tray.rebuild_menu(self._config, self._topo)
+
+    def _persist_and_refresh(self) -> bool:
+        """저장하고 화면을 다시 그린다. 파일에 못 썼으면 False (화면과 메모리만 바뀐 상태)."""
+        saved = self._safe_save_config()
+        self._refresh_views()
         return saved
 
-    def _commit_change(self, done_message: str) -> bool:
-        """바꾼 내용을 저장하고, 실제로 저장됐을 때만 완료 알림을 띄운다."""
-        if self._persist_and_refresh():
-            self._notify_toast(done_message)
+    def _change_slot(self, slot_id: int, mutate, done_message) -> bool:
+        """작업공간 하나를 고치고 저장하는 유일한 길 (저장 창 · 이름 바꾸기 · 비우기 공통).
+
+        저장하지 못하면 고친 내용을 되돌려 화면·메모리·파일이 같은 상태로 남게 한다. 그렇지 않으면 안내와 달리
+        메모리에만 남은 변경이 다음 자동 저장(패드 접기 등)에 같이 실려 디스크에 반영된다.
+        done_message(slot) -> 저장 성공 때만 띄울 알림 글.
+        """
+        slot = self._config.get_slot(slot_id)
+        before = copy.deepcopy(slot)
+        mutate(slot)
+        if self._safe_save_config():
+            self._refresh_views()
+            self._notify_toast(done_message(slot))
             return True
+        for key, value in vars(before).items():  # 같은 객체를 그대로 복원한다 (다른 곳이 쥔 참조가 유효하도록)
+            setattr(slot, key, value)
+        self._refresh_views()
         self._notify_toast(
-            "설정 파일에 저장하지 못했습니다. 지금은 바뀐 것처럼 보여도 앱을 다시 켜면 되돌아갑니다.",
+            "설정 파일에 저장하지 못해 이번 변경을 되돌렸습니다. 폴더 권한과 남은 용량을 확인한 뒤 다시 해 주세요.",
             is_warning=True,
         )
         return False

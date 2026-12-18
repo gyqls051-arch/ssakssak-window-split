@@ -27,7 +27,7 @@ from app.models import (
     WindowRule,
     default_snap_templates,
 )
-from app.monitor import norm_to_pixel
+from app.monitor import monitor_signature, norm_to_pixel
 from app.storage import load_config, save_config
 from app.ui.pad import VirtualPadWindow
 from app.ui.pad_layout import rect_fully_inside
@@ -67,8 +67,10 @@ def _set_monitors(ctrl, n: int) -> None:
 class _FakeCapture:
     """저장 창 대역: exec 도중에 어떤 일(모니터 분리 등)이 일어나게 하고 '저장 승인'을 돌려준다."""
 
-    def __init__(self, topology: str, rules: list[WindowRule], during=None) -> None:
+    def __init__(self, topology: str, rules: list[WindowRule], during=None, monitors=None) -> None:
         self.topology = topology
+        # 저장 창이 열릴 때 보던 모니터의 지문 (기본: 그 대수의 표준 모니터)
+        self.monitor_signature = monitor_signature(monitors if monitors is not None else _mons(int(topology[0])))
         self.result_slot_id = 1
         self.result_slot_name = "Chrome 배치"
         self.result_icon = "grid"
@@ -396,7 +398,7 @@ def test_rename_reports_failure_instead_of_success_when_the_write_fails(tmp_path
             ctrl._rename_slot(1)
         assert error_dialog.called  # 이유를 알려 주는 오류창은 뜬다
         assert not any("바꿨습니다" in m for m, _ in toasts)
-        assert toasts[-1][1] is True and "저장하지 못했습니다" in toasts[-1][0]
+        assert toasts[-1][1] is True and "저장하지 못해" in toasts[-1][0]
 
 
 def test_capture_and_clear_report_failure_instead_of_success(tmp_path) -> None:

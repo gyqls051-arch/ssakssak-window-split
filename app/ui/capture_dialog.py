@@ -30,7 +30,7 @@ from app.models import (
     NormRect,
     WindowRule,
 )
-from app.monitor import find_monitor_for_rect, pixel_to_norm, resolve_target_monitor, topology_key
+from app.monitor import find_monitor_for_rect, monitor_signature, pixel_to_norm, resolve_target_monitor, topology_key
 from app.placement import (
     FREE_TEMPLATE_ID,
     Placement,
@@ -373,6 +373,7 @@ class CaptureDialog(SoftDialog):
         self._theme = theme
         self._own_pid = os.getpid() if own_pid is None else own_pid
         self._topo = topology_key(monitors)
+        self.monitor_signature = monitor_signature(monitors)  # 같은 대수라도 장치가 바뀐 것을 알아보는 지문
         self.topology = self._topo  # 이 창이 열릴 때의 화면 구성. 저장하는 쪽이 아직 같은 구성인지 확인하는 데 쓴다
         self._live_windows: list[LiveWindow] = []
         self._row_checks: list[tuple[QCheckBox, LiveWindow]] = []
