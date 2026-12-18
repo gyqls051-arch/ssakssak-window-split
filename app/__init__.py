@@ -4,7 +4,7 @@ from __future__ import annotations
 
 APP_NAME = "싹싹창분할"
 APP_EN_NAME = "SsakKimchi Window Split"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 
 # GitHub Releases 배포 리포지토리
 GITHUB_OWNER = "gyqls051-arch"
