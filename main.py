@@ -217,6 +217,7 @@ class SsakWindowSplitController(QObject):
         self._pad.slot_clear_requested.connect(self._confirm_clear_slot)
         self._pad.slot_rename_requested.connect(self._rename_slot)
         self._pad.batch_finished.connect(self._flush_auto_save)
+        self._pad.quit_requested.connect(self.quit_from_pad)
         self._pad.collapsed_changed.connect(self._save_pad_collapsed)
         self._pad.mini_position_changed.connect(self._save_pad_mini_position)
         self._pad.open_settings_requested.connect(self.open_settings)
@@ -1112,6 +1113,15 @@ class SsakWindowSplitController(QObject):
         self.cleanup_resources()
         self._app.quit()
         QTimer.singleShot(0, self._app.quit)
+
+    def quit_from_pad(self) -> None:
+        """패드·알약 오른쪽 위 X 단추: 지금 상태를 저장하고 트레이 '완전 종료'와 똑같이 끝낸다(종료 안내 규칙 포함)."""
+        if self._quitting:
+            return
+        self._flush_auto_save()  # 접기·펼치기 도중이라면 모아 둔 저장을 먼저 끝낸다
+        if not self._save_locked:  # 읽기 잠금 중에는 원본을 지키려고 쓰지 않는다 (안내만 나오고 끝나는 일이 없게)
+            self._safe_save_config()
+        self.request_quit()
 
     def request_quit(self) -> None:
         if self._quitting:

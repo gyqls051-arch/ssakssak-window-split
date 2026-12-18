@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QCursor, QGuiApplication, QKeyEvent, QMouseEvent, QPainter, QPen
 from PySide6.QtWidgets import QApplication, QMenu, QPushButton, QToolTip, QWidget
 
@@ -11,6 +11,9 @@ from app.models import (
     PAD_CHIP_HEIGHT,
     PAD_CHIP_MARGIN,
     PAD_CHIP_WIDTH,
+    PAD_CLOSE_HEIGHT,
+    PAD_CLOSE_INSET,
+    PAD_CLOSE_WIDTH,
     PAD_LAYOUT_STRIP,
     PAD_DEFAULT_HEIGHT,
     PAD_DEFAULT_WIDTH,
@@ -204,7 +207,7 @@ class _MiniChip(PadKey):
         icon.moveCenter(QPoint(int(rect.left()) + 8 + 12, int(h / 2)))
         make_app_icon().paint(p, icon)
         arrow = QRect(0, 0, 18, 18)
-        arrow.moveCenter(QPoint(int(rect.right()) - 8 - 9, int(h / 2)))
+        arrow.moveCenter(QPoint(int(rect.right()) - 8 - 9 - (PAD_CLOSE_WIDTH + PAD_CLOSE_INSET + 2), int(h / 2)))  # 오른쪽 끝은 끄기(X) 자리
         p.save()
         p.translate(arrow.center())
         p.rotate(180.0)  # 위쪽 화살표: 펼친다
@@ -216,6 +219,48 @@ class _MiniChip(PadKey):
         text_rect = QRectF(icon.right() + 7, 0, arrow.left() - icon.right() - 11, h)
         shown = p.fontMetrics().elidedText("패드 펼치기", Qt.TextElideMode.ElideRight, int(text_rect.width()))
         p.drawText(text_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, shown)
+
+
+class _CloseKey(QPushButton):
+    """패드·알약 오른쪽 위의 끄기(X) 단추. 윈도우 창의 닫기 단추처럼 평소엔 글자만, 마우스를 올리면 빨간 바탕."""
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self._hovered = False
+        # 앱 전체 단추 서식(최소 높이 36·알약 모양)이 이 작은 단추를 키우지 않게 이 단추만 서식을 덮는다
+        self.setStyleSheet("QPushButton { min-width: 0; min-height: 0; padding: 0; border: none; background: transparent; }")
+        self.setFixedSize(PAD_CLOSE_WIDTH, PAD_CLOSE_HEIGHT)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)  # 실수로 Enter·Space 로 꺼지지 않게 마우스 전용
+        self.setCursor(Qt.CursorShape.ArrowCursor)
+        self.setMouseTracking(True)
+        self.setToolTip(f"{APP_NAME} 끄기")
+        self.setAccessibleName(f"{APP_NAME} 끄기")
+
+    def enterEvent(self, event) -> None:  # noqa: N802 - Qt override
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802 - Qt override
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, _event) -> None:  # noqa: N802 - Qt override
+        win = self.window()
+        t = win._theme if isinstance(win, VirtualPadWindow) else LIGHT_THEME
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        hot = self._hovered or self.isDown()
+        if hot:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(t.pad_close_hover))
+            p.drawRoundedRect(QRectF(self.rect()), 6, 6)
+        ink = QColor(t.pad_close_hover_ink if hot else t.pad_ink)
+        p.setPen(QPen(ink, 1.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        cx, cy, r = self.width() / 2.0, self.height() / 2.0, 4.5
+        p.drawLine(QPointF(cx - r, cy - r), QPointF(cx + r, cy + r))
+        p.drawLine(QPointF(cx - r, cy + r), QPointF(cx + r, cy - r))
 
 
 class PadSlotButton(PadKey):
@@ -414,6 +459,7 @@ class VirtualPadWindow(QWidget):
     toggle_layout_requested = Signal()
     toggle_mode_requested = Signal()
     hide_requested = Signal()
+    quit_requested = Signal()  # 오른쪽 위 X 단추: 저장하고 앱을 끝낸다
     position_changed = Signal(int, int)
     size_changed = Signal(int, int)
     collapsed_changed = Signal(bool)  # 작게 접었다 / 펼쳤다
@@ -497,6 +543,10 @@ class VirtualPadWindow(QWidget):
         # clicked(bool)의 checked(False)가 expand(notify)로 들어가 저장 신호가 꺼지지 않게 감싼다 (2026-12-19 실기 확인)
         self._chip.clicked.connect(lambda: self.expand())
         self._chip.hide()
+
+        # 끄기(X) 단추: 칸·알약 위에 얹는다 (맨 마지막에 만들어 맨 위)
+        self._close_btn = _CloseKey(self)
+        self._close_btn.clicked.connect(lambda: self.quit_requested.emit())
 
         initial_size = config.pad_size or [406, 441]
         self.resize(
@@ -798,6 +848,7 @@ class VirtualPadWindow(QWidget):
             self._fold_btn.hide()
             self._chip.setGeometry(self.rect())
             self._chip.show()
+            self._place_close(True)
             self.update()
             return
         self._chip.hide()
@@ -809,11 +860,41 @@ class VirtualPadWindow(QWidget):
         self._fold_btn.setVisible(fold)
         self.update()
         if fold:
+            self._place_close(False)
             return
         if self._layout_info.mode == PAD_MODE_GRID and max(self.width(), self.height()) >= 200:
             # 칸이 다 보이는 넉넉한 크기(한 줄 640×120 포함)만 '펼친 크기'로 기억
             self._last_unfolded_size = QSize(self.width(), self.height())
         self._place_keys()
+        self._place_close(True)
+
+    def _close_covers_a_key(self) -> bool:
+        """X 자리가 보이는 칸의 가운데 절반(가로·세로 25~75%)을 가리는가. 좁은 막대에서는 칸이 눌리지 않게 X 를 숨긴다."""
+        spot = QRect(
+            self.width() - PAD_CLOSE_WIDTH - PAD_CLOSE_INSET, PAD_CLOSE_INSET, PAD_CLOSE_WIDTH, PAD_CLOSE_HEIGHT
+        )
+        keys = [b for b in (*self._buttons, self._more_btn) if b.isVisible()]
+        for key in keys:
+            g = key.geometry()
+            core = QRect(
+                g.x() + g.width() // 4, g.y() + g.height() // 4, max(1, g.width() // 2), max(1, g.height() // 2)
+            )
+            if core.intersects(spot):
+                return True
+        return False
+
+    def _place_close(self, visible: bool) -> None:
+        """끄기(X) 단추를 오른쪽 위 모서리에 둔다. 아이콘 하나로 줄어든 64×64급이거나 칸 가운데를 가리게 되면 숨긴다(트레이로 끈다)."""
+        btn = getattr(self, "_close_btn", None)
+        if btn is None:
+            return
+        if visible and not self._collapsed and self._close_covers_a_key():
+            visible = False
+        btn.setVisible(visible)
+        btn.update()  # 테마가 바뀌었을 수 있다
+        if visible:
+            btn.move(self.width() - PAD_CLOSE_WIDTH - PAD_CLOSE_INSET, PAD_CLOSE_INSET)
+            btn.raise_()
 
     def _place_keys(self) -> None:
         """칸을 배치한다. 보이지 않는 칸은 반드시 숨긴다."""

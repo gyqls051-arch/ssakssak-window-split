@@ -136,6 +136,8 @@ class ThemeTokens:
     pad_key: str
     pad_key_hover: str
     pad_ink: str
+    pad_close_hover: str  # 패드·알약의 끄기(X) 단추에 마우스를 올렸을 때의 바탕 (윈도우 닫기 단추와 같은 빨강)
+    pad_close_hover_ink: str
 
 
 LIGHT_THEME = ThemeTokens(
@@ -174,6 +176,8 @@ LIGHT_THEME = ThemeTokens(
     pad_key="#f3f1ec",
     pad_key_hover="#e5e2da",
     pad_ink="#1d1c1e",
+    pad_close_hover="#c42b1c",
+    pad_close_hover_ink="#ffffff",
 )
 
 DARK_THEME = ThemeTokens(
@@ -212,6 +216,8 @@ DARK_THEME = ThemeTokens(
     pad_key="#333336",
     pad_key_hover="#47474b",
     pad_ink="#f4f3f1",
+    pad_close_hover="#c42b1c",
+    pad_close_hover_ink="#ffffff",
 )
 
 # 화면 위에 겹치는 검은 막 (투명도는 쓰는 곳에서 정한다)
