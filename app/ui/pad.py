@@ -408,6 +408,7 @@ class VirtualPadWindow(QWidget):
     slot_capture_requested = Signal(int)
     slot_edit_requested = Signal(int)
     slot_clear_requested = Signal(int)
+    batch_finished = Signal()  # 접기·펼치기의 상태 신호가 모두 나간 뒤 한 번
     slot_rename_requested = Signal(int)
     open_settings_requested = Signal()
     toggle_layout_requested = Signal()
@@ -431,6 +432,7 @@ class VirtualPadWindow(QWidget):
         self._topology_key = topology_key
         self._active_slot_id: int = 0
         self._modal_child_open = False
+        self._batching = False
         self._drag_offset: QPoint | None = None
         self._resize_edges: int = 0
         self._resize_start_global: QPoint | None = None
@@ -952,8 +954,9 @@ class VirtualPadWindow(QWidget):
         self.move(x, y)
         self._relayout()
         if notify:
-            self.collapsed_changed.emit(True)
-            self.mini_position_changed.emit(self.x(), self.y())
+            self._notify_batch(
+                lambda: (self.collapsed_changed.emit(True), self.mini_position_changed.emit(self.x(), self.y()))
+            )
 
     def expand(self, notify: bool = True) -> None:
         """접은 알약을 있던 자리에서 펼친다 (화면 밖으로 나가지 않게)."""
@@ -975,9 +978,25 @@ class VirtualPadWindow(QWidget):
         self.setGeometry(x, y, w, h)
         self._relayout()
         if notify:
-            self.collapsed_changed.emit(False)
-            self.size_changed.emit(self.width(), self.height())
-            self.position_changed.emit(self.x(), self.y())
+            self._notify_batch(
+                lambda: (
+                    self.collapsed_changed.emit(False),
+                    self.size_changed.emit(self.width(), self.height()),
+                    self.position_changed.emit(self.x(), self.y()),
+                )
+            )
+
+    def is_batching(self) -> bool:
+        """접기·펼치기가 여러 상태 신호를 연달아 보내는 중인가 (받는 쪽이 저장을 한 번으로 모으게)."""
+        return self._batching
+
+    def _notify_batch(self, emit_all) -> None:
+        self._batching = True
+        try:
+            emit_all()
+        finally:
+            self._batching = False
+        self.batch_finished.emit()
 
     def ensure_chip_visible(self) -> QPoint | None:
         """모니터가 빠져 알약이 화면 밖에 남았으면 주 모니터 오른쪽 아래 가장자리로 데려온다."""

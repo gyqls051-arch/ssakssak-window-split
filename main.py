@@ -117,6 +117,19 @@ def _run_self_check() -> int:
     return 0
 
 
+# 창 위치·크기·접힘처럼 '지금 화면의 사실'인 값. 저장에 실패해도 되돌리지 않는다(되돌리면 화면과 설정이 어긋난다).
+# 다음 저장이 성공할 때 같이 기록되고, 저장이 막혀 있으면 이번 실행에만 적용된다.
+_SESSION_ONLY_FIELDS = (
+    "pad_position", "pad_size", "pad_collapsed", "pad_mini_position", "settings_geometry", "settings_page",
+)
+
+SAVE_LOCKED_NOTICE = (
+    "설정 파일을 안전하게 읽지 못해(깨졌거나 다른 프로그램이 쓰는 중) 원본을 지키려고 저장을 막아 두었습니다. "
+    "그래서 이번 변경은 적용하지 않고 되돌렸습니다. 창 위치와 접기는 이번 실행에만 적용됩니다. "
+    "설정 폴더에 접근할 수 있게 복구한 뒤 앱을 다시 실행하면 저장할 수 있습니다."
+)
+
+
 class SsakWindowSplitController(QObject):
     """앱 전체 생명주기·UI·전환·단축키·자석 스냅·트레이 조율 컨트롤러."""
 
@@ -136,6 +149,8 @@ class SsakWindowSplitController(QObject):
         # 파일에 쓰기까지 성공해 '확정된' 설정. 쓰기에 실패하면 메모리를 여기로 되돌린다 (타이머 등이 미확정 변경을 쓰지 못하게)
         self._committed = copy.deepcopy(self._config)
         self._ready = False
+        self._auto_fail_key: tuple | None = None  # 자동 저장이 마지막으로 알린 실패 (같은 실패가 이어지면 조용히)
+        self._auto_pending = False
         self._read_locked_detail = load_res.error_detail if load_res.read_locked else ""
         self._recovered_notice = load_res.backup_path if load_res.recovered_from_corrupt else ""
         self._partial_notice = load_res.backup_path if load_res.partially_recovered else ""
@@ -201,6 +216,7 @@ class SsakWindowSplitController(QObject):
         self._pad.slot_edit_requested.connect(self._open_settings_on_slot)
         self._pad.slot_clear_requested.connect(self._confirm_clear_slot)
         self._pad.slot_rename_requested.connect(self._rename_slot)
+        self._pad.batch_finished.connect(self._flush_auto_save)
         self._pad.collapsed_changed.connect(self._save_pad_collapsed)
         self._pad.mini_position_changed.connect(self._save_pad_mini_position)
         self._pad.open_settings_requested.connect(self.open_settings)
@@ -298,10 +314,7 @@ class SsakWindowSplitController(QObject):
                 is_warning=True,
             )
         elif self._save_locked:
-            self._notify_toast(
-                "깨진 설정을 백업하지 못해 원본을 지키려고 저장을 잠갔습니다. 디스크 공간과 폴더 권한을 확인해 주세요.",
-                is_warning=True,
-            )
+            self._notify_toast(SAVE_LOCKED_NOTICE, is_warning=True)
 
     def _on_ipc_message(self) -> None:
         conn = self._ipc.nextPendingConnection()
@@ -686,60 +699,96 @@ class SsakWindowSplitController(QObject):
 
     def _toggle_snap_from_tray(self, enabled: bool) -> None:
         self._config.snap_enabled = enabled
-        self._persist_and_refresh()
-        self._notify_toast("자석 스냅을 켰습니다 (Shift+드래그)." if enabled else "자석 스냅을 껐습니다.")
+        if self._persist_and_refresh():  # 저장에 실패했으면 실제 설정은 그대로다: 바뀌었다고 알리지 않는다
+            self._notify_toast("자석 스냅을 켰습니다 (Shift+드래그)." if enabled else "자석 스냅을 껐습니다.")
 
     def _save_pad_position(self, x: int, y: int) -> None:
         if self._pad.is_collapsed():
             return  # 접은 알약의 자리는 따로(pad_mini_position) 기억한다
         self._config.pad_position = [x, y]
-        self._safe_save_config()
+        self._auto_save()
 
     def _save_pad_collapsed(self, collapsed: bool) -> None:
         self._config.pad_collapsed = bool(collapsed)
-        self._safe_save_config()
+        self._auto_save()
 
     def _save_pad_mini_position(self, x: int, y: int) -> None:
         self._config.pad_mini_position = [x, y]
-        self._safe_save_config()
+        self._auto_save()
 
     def _save_pad_size(self, w: int, h: int) -> None:
         if self._pad.isMinimized() or self._pad.is_collapsed():
             return
         self._config.pad_size = [int(w), int(h)]
+        self._auto_save()
+
+    def _auto_save(self) -> None:
+        """패드의 접기·펼치기처럼 상태 신호를 여러 개 연달아 보내는 동안은 모아 두었다가 한 번만 저장한다."""
+        if self._pad.is_batching():
+            self._auto_pending = True
+            return
         self._safe_save_config()
+
+    def _flush_auto_save(self) -> None:
+        if self._auto_pending:
+            self._auto_pending = False
+            self._safe_save_config()
 
     def _refresh_monitors(self) -> None:
         self._monitors = self._backend.enumerate_monitors()
         self._topo = topology_key(self._monitors)
 
-    def _safe_save_config(self) -> bool:
+    def _safe_save_config(self, manual: bool = False) -> bool:
         """설정을 파일에 쓰는 유일한 함수 (직접 바꾼 설정 · 위치 저장 같은 자동 저장 모두).
 
         쓰기에 성공해야만 지금 설정이 '확정'된다. 못 쓰면 오류창을 열기 *전에* 메모리를 마지막 확정 상태로 되돌린다.
         그렇지 않으면 오류창이 떠 있는 동안 도는 타이머가 미확정 변경을 파일에 써 버린다.
+        manual=True: 사용자가 직접 누른 저장·삭제. 실패하면 그때마다 알린다(오류창).
+        manual=False: 위치·크기·접기 같은 자동 저장. 실패는 한 번만 알리고, 같은 실패가 이어지면 조용히 넘어가며
+        저장이 성공하면 다시 알릴 수 있게 초기화한다.
         """
         if self._save_locked:
             self._discard_unsaved()
-            self._notify_toast(
-                "설정 파일 읽기 잠금 상태라 기존 설정 보호를 위해 저장하지 않고, 이번 변경은 되돌렸습니다.",
-                is_warning=True,
-            )
+            if manual or self._auto_fail_key != ("locked",):
+                self._notify_toast(SAVE_LOCKED_NOTICE, is_warning=True)
+            if not manual:
+                self._auto_fail_key = ("locked",)
             return False
         try:
             save_config(self._config)
         except OSError as exc:
             self._discard_unsaved()
-            self._show_save_error(exc)
+            if manual:
+                self._show_save_error(exc)
+            else:
+                self._note_auto_save_failure(exc)
             return False
+        self._auto_fail_key = None
         self._committed = copy.deepcopy(self._config)
         return True
 
+    def _note_auto_save_failure(self, exc: OSError) -> None:
+        key = (type(exc).__name__, getattr(exc, "errno", None))
+        if key == self._auto_fail_key:
+            return
+        self._auto_fail_key = key
+        self._notify_toast(
+            "설정 파일에 쓰지 못했습니다(디스크 용량이나 폴더 권한 문제일 수 있습니다). "
+            "창 위치·크기·접기는 이번 실행에만 적용됩니다. 같은 문제가 이어지는 동안에는 다시 알리지 않습니다.",
+            is_warning=True,
+        )
+
     def _discard_unsaved(self) -> None:
-        """메모리 설정을 마지막으로 파일에 쓴 상태로 되돌리고 화면을 그 상태로 다시 그린다 (같은 설정 객체를 유지)."""
+        """메모리 설정을 마지막으로 파일에 쓴 상태로 되돌리고 화면을 그 상태로 다시 그린다 (같은 설정 객체를 유지).
+
+        창 위치·접힘 같은 '지금 화면의 사실'은 그대로 둔다: 되돌리면 실제 창과 설정이 어긋난다.
+        """
+        session = {name: copy.deepcopy(getattr(self._config, name)) for name in _SESSION_ONLY_FIELDS}
         fresh = copy.deepcopy(self._committed)
         vars(self._config).clear()
         vars(self._config).update(vars(fresh))
+        for name, value in session.items():
+            setattr(self._config, name, value)
         if self._ready:
             self._refresh_views()
 
@@ -777,7 +826,7 @@ class SsakWindowSplitController(QObject):
 
     def _persist_and_refresh(self) -> bool:
         """설정 창 등에서 바꾼 설정을 저장하고 확정된 상태로 화면을 다시 그린다. 못 썼으면 되돌려졌고 False."""
-        saved = self._safe_save_config()
+        saved = self._safe_save_config(manual=True)
         if saved:
             self._refresh_views()
         if self._settings is not None:
@@ -803,14 +852,15 @@ class SsakWindowSplitController(QObject):
         """
         slot = self._config.get_slot(slot_id)
         mutate(slot)
-        if self._safe_save_config():
+        if self._safe_save_config(manual=True):
             self._refresh_views()
             self._notify_toast(done_message(self._config.get_slot(slot_id)))
             return True
-        self._notify_toast(
-            "설정 파일에 저장하지 못해 이번 변경을 되돌렸습니다. 폴더 권한과 남은 용량을 확인한 뒤 다시 해 주세요.",
-            is_warning=True,
-        )
+        if not self._save_locked:  # 잠금이면 방금 띄운 안내(이유·복구 방법)가 이미 전부 말했다. 덮어쓰지 않는다
+            self._notify_toast(
+                "설정 파일에 저장하지 못해 이번 변경을 되돌렸습니다. 폴더 권한과 남은 용량을 확인한 뒤 다시 해 주세요.",
+                is_warning=True,
+            )
         return False
 
     def _apply_theme(self, theme_name: str) -> None:
@@ -859,7 +909,7 @@ class SsakWindowSplitController(QObject):
         ok, err = set_autostart_enabled(enabled)
         if ok:
             self._config.start_with_windows = enabled
-            self._safe_save_config()
+            self._safe_save_config(manual=True)
             self._notify_toast(
                 "Windows 로그인 시 자동 실행을 등록했습니다." if enabled else "자동 실행 등록을 해제했습니다."
             )

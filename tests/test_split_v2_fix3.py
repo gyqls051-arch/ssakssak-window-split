@@ -38,6 +38,11 @@ def _memory_as_file(ctrl, tmp_path) -> dict:
     return _file(probe)
 
 
+def _without_session_state(data: dict) -> dict:
+    """창 위치·접힘 같은 '지금 화면의 사실'은 저장 실패 때 되돌리지 않으므로 비교에서 뺀다 (FIX-4)."""
+    return {k: v for k, v in data.items() if k not in main_module._SESSION_ONLY_FIELDS}
+
+
 class _Disk:
     """쓰기를 가로채 실패를 끼워 넣고, 마지막으로 '성공한' 파일 내용을 기억한다."""
 
@@ -100,7 +105,7 @@ def test_timer_firing_inside_the_error_dialog_cannot_commit_a_rolled_back_clear(
         assert seen == [1]  # 오류창이 뜬 시점에 메모리는 이미 확정 상태(A 있음)
         assert ctrl._config.get_slot(1).active_rule_count(TOPO) == 1
         assert [r.exe_name for r in load_config(path).config.get_slot(1).layouts_by_topology[TOPO]] == ["A.exe"]
-        assert _memory_as_file(ctrl, tmp_path) == _file(path)
+        assert _without_session_state(_memory_as_file(ctrl, tmp_path)) == _without_session_state(_file(path))
 
 
 # ───────── 높음 · 설정 창의 개별 규칙 삭제가 쓰기 실패 뒤 패드 접기로 확정되던 문제 ─────────
@@ -224,7 +229,7 @@ def test_unconfirmed_changes_never_stay_in_memory_after_a_failed_write(tmp_path)
     disk = _Disk(path, fail=lambda: True)
     with _session_with_disk(path, disk) as ctrl:
         before = _memory_as_file(ctrl, tmp_path)
-        ctrl._config.pad_position = [11, 22]
+        ctrl._config.snap_enabled = not ctrl._config.snap_enabled
         ctrl._config.get_slot(1).name = "미확정"
         with patch("main.ErrorReportDialog"):
             assert ctrl._safe_save_config() is False
@@ -318,7 +323,7 @@ def test_random_write_failures_never_leave_unconfirmed_state(tmp_path, seed) -> 
                 op = rng.choice(ops)
                 op()
                 on_disk = _file(path)
-                assert _memory_as_file(ctrl, tmp_path) == on_disk, f"seed {seed} step {step} {op.__name__}: 메모리가 파일과 다르다"
+                assert _without_session_state(_memory_as_file(ctrl, tmp_path)) == _without_session_state(on_disk), f"seed {seed} step {step} {op.__name__}: 메모리가 파일과 다르다"
         assert disk.failures > 0 and disk.writes > 0  # 실제로 실패와 성공이 섞였다
     final = load_config(path).config  # 파일은 항상 읽을 수 있는 상태
     assert isinstance(final, AppConfig)
