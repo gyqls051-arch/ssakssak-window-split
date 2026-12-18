@@ -28,6 +28,7 @@ class Placement:
     monitor_index: int
     rect: NormRect
     zone_label: str = ""
+    pid: int = 0  # 놓은 창의 프로세스 번호: 같은 핸들을 다른 프로그램이 다시 쓰는 경우를 가려낸다
 
 
 def template_by_id(templates: list[SnapTemplate], template_id: str) -> SnapTemplate | None:

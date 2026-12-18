@@ -373,6 +373,7 @@ class CaptureDialog(SoftDialog):
         self._theme = theme
         self._own_pid = os.getpid() if own_pid is None else own_pid
         self._topo = topology_key(monitors)
+        self.topology = self._topo  # 이 창이 열릴 때의 화면 구성. 저장하는 쪽이 아직 같은 구성인지 확인하는 데 쓴다
         self._live_windows: list[LiveWindow] = []
         self._row_checks: list[tuple[QCheckBox, LiveWindow]] = []
         # 미리보기에서 사용자가 옮긴 창의 자리 (창 핸들 기준). 저장할 때 처음 캡처한 자리를 덮어쓴다
@@ -538,9 +539,14 @@ class CaptureDialog(SoftDialog):
     def _reload_windows(self) -> None:
         raw_windows = list(self._windows_provider(self._tool_chk.isChecked()))
         # M13: 자체 창·작업표시줄·바탕화면은 분리 패널 토글과 무관하게 항상 제외
-        self._live_windows = [
-            w for w in raw_windows if not is_protected_window(w, self._own_pid)
-        ]
+        # 같은 핸들이 두 번 오면 한 창으로 본다 (자리 기억·행 표시가 핸들 하나에 하나씩이라 규칙이 둘로 갈라지지 않게)
+        seen_handles: set[int] = set()
+        self._live_windows = []
+        for w in raw_windows:
+            if is_protected_window(w, self._own_pid) or w.hwnd in seen_handles:
+                continue
+            seen_handles.add(w.hwnd)
+            self._live_windows.append(w)
         assign_order_indices(self._live_windows)
 
         while self._list_layout.count():
@@ -551,8 +557,11 @@ class CaptureDialog(SoftDialog):
         self._row_pos.clear()
         self._row_widgets.clear()
         # 사라진 창의 옮김은 버린다 (핸들이 다른 창에 다시 쓰일 수 있다)
-        live_handles = {w.hwnd for w in self._live_windows}
-        self._placements = {h: pl for h, pl in self._placements.items() if h in live_handles}
+        # 새로고침 사이 다른 프로그램이 같은 핸들을 다시 쓰면(프로세스 번호가 다르면) 이전 자리를 넘겨받지 않는다
+        live_pids = {w.hwnd: w.pid for w in self._live_windows}
+        self._placements = {
+            h: pl for h, pl in self._placements.items() if live_pids.get(h) == pl.pid
+        }
 
         if not self._live_windows:
             empty = plain_label(
@@ -687,7 +696,7 @@ class CaptureDialog(SoftDialog):
 
     def _place_window(self, win: LiveWindow, monitor_index: int, rect: NormRect, label: str = "") -> None:
         rect = rect.clamped()
-        self._placements[win.hwnd] = Placement(monitor_index, rect, label or self._zone_label_for(rect))
+        self._placements[win.hwnd] = Placement(monitor_index, rect, label or self._zone_label_for(rect), win.pid)
         chk = next((c for c, w in self._row_checks if w.hwnd == win.hwnd), None)
         if chk is not None and not chk.isChecked():
             chk.setChecked(True)  # 자리를 정했으면 저장할 창이다 (체크 변화가 미리보기를 다시 그린다)

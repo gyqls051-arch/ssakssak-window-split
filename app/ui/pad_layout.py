@@ -206,3 +206,9 @@ def rect_touches_any(x: int, y: int, w: int, h: int, areas: list[Area], min_visi
         if ox >= min(min_visible, w) and oy >= min(min_visible, h):
             return True
     return False
+
+
+def rect_fully_inside(x: int, y: int, w: int, h: int, area: Area) -> bool:
+    """창이 작업 영역 안에 통째로 들어 있는가."""
+    left, top, aw, ah = area
+    return x >= left and y >= top and x + w <= left + aw and y + h <= top + ah

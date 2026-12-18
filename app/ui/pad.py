@@ -24,11 +24,13 @@ from app.models import (
     WorkspaceSlot,
 )
 from app.ui.pad_layout import (
+    PAD_MODE_GRID,
     PAD_MODE_PAGED,
     PadLayoutInfo,
     compute_pad_layout,
     expand_from_chip,
     pick_work_area,
+    rect_fully_inside,
     rect_touches_any,
     snap_to_nearest_edge,
 )
@@ -805,7 +807,8 @@ class VirtualPadWindow(QWidget):
         self.update()
         if fold:
             return
-        if self.width() >= 200 and self.height() >= 200:
+        if self._layout_info.mode == PAD_MODE_GRID and max(self.width(), self.height()) >= 200:
+            # 칸이 다 보이는 넉넉한 크기(한 줄 640×120 포함)만 '펼친 크기'로 기억
             self._last_unfolded_size = QSize(self.width(), self.height())
         self._place_keys()
 
@@ -879,13 +882,7 @@ class VirtualPadWindow(QWidget):
 
     def unfold(self) -> None:
         """접힘 상태에서 직전(또는 기본) 크기로 펼친다."""
-        size = self._last_unfolded_size
-        if size is None or size.width() < 150 or size.height() < 150:
-            cfg_size = self._config.pad_size
-            if cfg_size and cfg_size[0] >= 150 and cfg_size[1] >= 150:
-                size = QSize(cfg_size[0], cfg_size[1])
-            else:
-                size = QSize(406, 441)
+        size = self._last_unfolded_size or self._default_expanded_size()
         max_w, max_h = self._current_max_size()
         self.resize(
             max(PAD_MIN_WIDTH, min(max_w, size.width())),
@@ -925,8 +922,9 @@ class VirtualPadWindow(QWidget):
         return snap_to_nearest_edge(x, y, PAD_CHIP_WIDTH, PAD_CHIP_HEIGHT, area, PAD_CHIP_MARGIN)
 
     def _default_expanded_size(self) -> QSize:
+        """저장된 패드 크기가 쓸 만하면(접힘 크기가 아니면) 그것, 아니면 기본 크기."""
         size = self._config.pad_size
-        if size and size[0] >= 150 and size[1] >= 150:
+        if size and not compute_pad_layout(size[0], size[1]).is_fold:
             return QSize(size[0], size[1])
         return QSize(PAD_DEFAULT_WIDTH, PAD_DEFAULT_HEIGHT)
 
@@ -935,7 +933,7 @@ class VirtualPadWindow(QWidget):
         if self._collapsed:
             return
         size = self.size()
-        if size.width() < 150 or size.height() < 150:  # 이미 아주 작게 줄여 둔 패드
+        if self._layout_info is None or self._layout_info.is_fold:  # 이미 아이콘 하나로 줄여 둔 패드
             size = self._last_unfolded_size or self._default_expanded_size()
         self._expanded_size = QSize(size)
         center = self.frameGeometry().center()
@@ -986,11 +984,21 @@ class VirtualPadWindow(QWidget):
         areas = self._work_areas()
         if not self._collapsed or not areas:
             return None
+        cx, cy = self.x() + PAD_CHIP_WIDTH // 2, self.y() + PAD_CHIP_HEIGHT // 2
         if rect_touches_any(self.x(), self.y(), PAD_CHIP_WIDTH, PAD_CHIP_HEIGHT, areas):
-            return None
+            # 일부라도 보이면 그 영역 안으로 통째로 밀어 넣는다 (24×24만 보인 채 방치되지 않게)
+            area = pick_work_area(cx, cy, areas)
+            if area is None or rect_fully_inside(self.x(), self.y(), PAD_CHIP_WIDTH, PAD_CHIP_HEIGHT, area):
+                return None
+            x, y = snap_to_nearest_edge(self.x(), self.y(), PAD_CHIP_WIDTH, PAD_CHIP_HEIGHT, area, PAD_CHIP_MARGIN)
+            self.move(x, y)
+            self.mini_position_changed.emit(x, y)
+            return QPoint(x, y)
         primary = QGuiApplication.primaryScreen()
         g = primary.availableGeometry() if primary is not None else None
-        area = (g.left(), g.top(), g.width(), g.height()) if g is not None else areas[0]
+        # 알려진 작업 영역 목록 안에서 고른다 (주 모니터 영역이 목록에 있으면 그것, 아니면 첫 영역)
+        prim = (g.left(), g.top(), g.width(), g.height()) if g is not None else None
+        area = prim if prim in areas else areas[0]
         x = area[0] + area[2] - PAD_CHIP_WIDTH - PAD_CHIP_MARGIN
         y = area[1] + area[3] - PAD_CHIP_HEIGHT - PAD_CHIP_MARGIN
         self.move(x, y)
