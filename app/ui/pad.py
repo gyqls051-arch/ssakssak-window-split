@@ -494,7 +494,8 @@ class VirtualPadWindow(QWidget):
         # 작게 접은 상태에서 칸 대신 보이는 알약 (고정 크기)
         self._chip = _MiniChip(self)
         self._chip.setAccessibleName("패드 펼치기")
-        self._chip.clicked.connect(self.expand)
+        # clicked(bool)의 checked(False)가 expand(notify)로 들어가 저장 신호가 꺼지지 않게 감싼다 (2026-12-19 실기 확인)
+        self._chip.clicked.connect(lambda: self.expand())
         self._chip.hide()
 
         initial_size = config.pad_size or [406, 441]
@@ -858,7 +859,7 @@ class VirtualPadWindow(QWidget):
     def add_pad_actions(self, menu: QMenu) -> None:
         """패드에는 단추 줄이 없으므로 패드 기능은 모두 이 메뉴에 둔다."""
         if self._collapsed:
-            menu.addAction("패드 펼치기").triggered.connect(self.expand)
+            menu.addAction("패드 펼치기").triggered.connect(lambda: self.expand())  # triggered(bool) 가 notify 로 새지 않게
             menu.addSeparator()
             menu.addAction("설정").triggered.connect(lambda: self.open_settings_requested.emit())
             menu.addAction("트레이로 숨기기").triggered.connect(lambda: self.hide_requested.emit())
