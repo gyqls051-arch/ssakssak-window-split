@@ -332,6 +332,7 @@ class SettingsWindow(KeyboardFocusWindow, QMainWindow):
     config_changed = Signal()
     window_state_changed = Signal()  # 창 위치·크기·페이지만 바뀜 (화면을 다시 그리지 않음)
     capture_slot_requested = Signal(int)
+    slot_clear_requested = Signal(int)
     switch_slot_requested = Signal(int)
     hotkeys_reload_requested = Signal()
     theme_changed = Signal(str)
@@ -1374,59 +1375,8 @@ class SettingsWindow(KeyboardFocusWindow, QMainWindow):
             )
 
     def _confirm_clear_slot(self) -> None:
-        slot = self._config.get_slot(self._selected_slot_id)
-        topo = self._topo
-        slot_label = slot.name or f"작업공간 {slot.slot_id}"
-        dlg = ConfirmDialog(
-            title=f"{slot.slot_id}번 작업공간 비우기",
-            message=(
-                f"{slot.slot_id}번 작업공간('{slot_label}')에서 어떤 배치를 삭제할까요?\n\n"
-                f"기본은 현재 화면 구성({topo})의 배치만 삭제합니다. "
-                "다른 모니터 구성용으로 저장한 배치는 그대로 남습니다."
-            ),
-            confirm_label="현재 구성만 비우기",
-            cancel_label="취소",
-            destructive=True,
-            theme=self._theme,
-            parent=self,
-            alternative_label="모든 화면 구성 비우기",
-        )
-        if dlg.exec() != QDialog.DialogCode.Accepted:
-            return
-
-        if dlg.alternative_chosen:
-            confirm_all = ConfirmDialog(
-                title=f"{slot.slot_id}번 작업공간 전체 삭제 확인",
-                message=(
-                    f"정말 {slot.slot_id}번 작업공간의 모든 모니터 구성 배치를 삭제할까요?\n"
-                    "이 동작은 다른 화면 구성용 배치까지 모두 지우며 되돌릴 수 없습니다."
-                ),
-                confirm_label="모든 구성 삭제",
-                cancel_label="취소",
-                destructive=True,
-                theme=self._theme,
-                parent=self,
-            )
-            if confirm_all.exec() != QDialog.DialogCode.Accepted:
-                return
-            removed_count = len(slot.layouts_by_topology)
-            slot.layouts_by_topology.clear()
-            slot.name = ""
-            self.config_changed.emit()
-            self._refresh_slot_view()
-            self.show_toast(f"{slot.slot_id}번 작업공간의 모든 화면 구성 배치({removed_count}개)를 비웠습니다.")
-            return
-
-        had_current = topo in slot.layouts_by_topology
-        slot.layouts_by_topology.pop(topo, None)
-        if not slot.layouts_by_topology:
-            slot.name = ""
-        self.config_changed.emit()
-        self._refresh_slot_view()
-        if had_current:
-            self.show_toast(f"{slot.slot_id}번 작업공간의 현재 화면 구성 배치만 비웠습니다.")
-        else:
-            self.show_toast(f"{slot.slot_id}번 작업공간에는 현재 화면 구성 배치가 없습니다.")
+        """비우기는 컨트롤러 한 곳에서 처리한다 (패드와 같은 규칙). 지금 모니터 구성은 그쪽이 다시 읽는다."""
+        self.slot_clear_requested.emit(self._selected_slot_id)
 
     def _save_policy_settings(self) -> None:
         if self._syncing:
