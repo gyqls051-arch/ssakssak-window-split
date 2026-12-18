@@ -1,7 +1,7 @@
 ; Inno Setup script for 싹싹창분할 (SsakKimchi Window Split) — onedir 배포본
 #define MyAppName "싹싹창분할"
 #define MyAppEnName "SsakKimchi Window Split"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.1.0"
 #define MyAppPublisher "싹싹김치"
 #define MyAppURL "https://www.ssakkimchi.com"
 #define MyAppExeName "SsakKimchiWindowSplit.exe"
