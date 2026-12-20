@@ -97,6 +97,24 @@ Filename: "{app}\{#MyAppExeName}"; Flags: nowait; Check: RelaunchAfterUpdate(Fal
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--minimized"; Flags: nowait; Check: RelaunchAfterUpdate(True)
 
 [Code]
+{ 앱 안 업데이트로 떠 있는 설치 프로그램은 앱이 아직 끝나지 않았을 수 있다(앱은 설치 프로그램이 뜬 것을 확인한 뒤에 끝난다).
+  AppMutex 검사는 조용한 설치에서 곧바로 '취소'로 끝나므로, 그 검사 전에 앱이 끝나기를 최대 60초 기다린다. 직접 설치할 때는 기다리지 않는다. }
+function InitializeSetup(): Boolean;
+var
+  Waited: Integer;
+begin
+  Result := True;
+  if ExpandConstant('{param:RELAUNCH|}') <> '' then
+  begin
+    Waited := 0;
+    while CheckForMutexes('{#MyAppMutex}') and (Waited < 60000) do
+    begin
+      Sleep(250);
+      Waited := Waited + 250;
+    end;
+  end;
+end;
+
 function RelaunchAfterUpdate(Minimized: Boolean): Boolean;
 var
   Mode: String;
