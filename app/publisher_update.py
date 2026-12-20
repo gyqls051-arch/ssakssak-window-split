@@ -37,9 +37,13 @@ from typing import Callable
 from urllib.parse import urlsplit
 
 try:  # 앱 패키지 안에서는 상대 경로로, 이 두 파일만 옮겨 쓸 때는 같은 폴더에서 가져온다
-    from .update_product import ASSET_NAME, CHANNEL_URL, PRODUCT, PUBLIC_KEY, REPOSITORY  # noqa: F401
+    from .update_product import (  # noqa: F401
+        ASSET_NAME, CHANNEL_URL, INSTALL_MARKER, PRODUCT, PUBLIC_KEY, RELAUNCH_FLAG, REPOSITORY, SETUP_ARGS,
+    )
 except ImportError:  # pragma: no cover
-    from update_product import ASSET_NAME, CHANNEL_URL, PRODUCT, PUBLIC_KEY, REPOSITORY  # noqa: F401
+    from update_product import (  # noqa: F401
+        ASSET_NAME, CHANNEL_URL, INSTALL_MARKER, PRODUCT, PUBLIC_KEY, RELAUNCH_FLAG, REPOSITORY, SETUP_ARGS,
+    )
 
 MANIFEST_LIMIT = 16384
 MIN_SIZE = 5 * 1024 * 1024
@@ -54,7 +58,6 @@ OFFICIAL_HOSTS = frozenset({
     "objects.githubusercontent.com",
     "release-assets.githubusercontent.com",
 })
-SETUP_ARGS = ("/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS")
 
 FRIENDLY = {
     "no_key": "이 버전은 앱 안 업데이트를 쓰지 않아요.",
@@ -310,6 +313,33 @@ def read_state(root) -> dict:
         return {}
 
 
+def installed_version(app_dir) -> str | None:
+    """설치 프로그램이 끝에 남긴 완료 표시의 버전(없거나 읽을 수 없으면 None). 반쯤 설치된 폴더에는 이 표시가 없다."""
+    try:
+        text = (Path(app_dir) / INSTALL_MARKER).read_text(encoding="ascii", errors="replace").strip()
+    except OSError:
+        return None
+    return text if re.fullmatch(r"\d{1,4}\.\d{1,4}\.\d{1,4}", text) else None
+
+
+def update_outcome(state: dict, current: str, marker: str | None) -> str:
+    """지난 업데이트 시도의 결과: 'none'(시도 없음 · 직접 설치) · 'done' · 'superseded'(그 뒤 더 새 버전을 직접 설치함) · 'unfinished'.
+
+    성공은 '지금 버전이 시도한 버전과 같다'가 아니라 '설치 프로그램이 끝에 남긴 완료 표시가 지금 버전과 같다'로만 판정한다.
+    EXE 는 설치 순서 앞쪽에서 바뀌므로 버전 숫자만 맞는 반쯤 설치된 앱이 있을 수 있다."""
+    target = state.get("installing")
+    if not target:
+        return "none"
+    if marker is None or marker != current:
+        return "unfinished"
+    try:
+        if current == target:
+            return "done"
+        return "superseded" if version_tuple(current) > version_tuple(target) else "unfinished"
+    except ValueError:
+        return "unfinished"
+
+
 def drop_old_downloads(root) -> None:
     """업데이트가 끝난 뒤 받아 둔 설치 파일 폴더를 지운다(앱이 새 버전으로 켜졌을 때만 부른다)."""
     root = Path(root)
@@ -401,6 +431,8 @@ class PublisherUpdater:
                         raise UpdateError("disk_full", str(exc)) from exc
                     if on_progress is not None:
                         on_progress(total, release.size)
+                if total < release.size:  # 서버가 깨끗이 끝낸 것처럼 연결을 닫았지만 덜 받았다 = 인터넷이 끊긴 것이라 다시 시도하게 한다
+                    raise UpdateError("offline", f"Download ended early: {total} of {release.size}")
                 output.flush()
                 os.fsync(output.fileno())
             verify_file(target, release)
@@ -434,12 +466,31 @@ class PublisherUpdater:
         for directory in sorted(owned, key=lambda p: p.stat().st_mtime, reverse=True)[2:]:
             shutil.rmtree(directory, ignore_errors=True)
 
-    def launch_installer(self, setup, release: VerifiedRelease, *, relaunch="normal", popen=subprocess.Popen, confirm_seconds=None):
+    def pending_setup(self, version: str):
+        """끝나지 않은 업데이트를 이어갈 받아 둔 설치 파일과 그 서명 목록을 (경로, VerifiedRelease) 로 돌려준다(없으면 None)."""
+        if not self.root.is_dir() or is_reparse(self.root):
+            return None
+        folders = [d for d in self.root.glob("verified-*") if d.is_dir() and not is_reparse(d)]
+        for directory in sorted(folders, key=lambda p: p.stat().st_mtime, reverse=True):
+            try:
+                raw = (directory / "manifest.json").read_bytes()
+                body = json.loads(raw)["payload"]
+                release = verify_manifest(raw, "0.0.0", public_key=self.public_key, now=body["issued"])
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+            setup = directory / release.name
+            if release.version == version and setup.is_file() and not is_reparse(setup):
+                return setup, release
+        return None
+
+    def launch_installer(self, setup, release: VerifiedRelease, *, relaunch="normal", popen=subprocess.Popen, confirm_seconds=None,
+                         extra_args=(), resume=False):
         """받아 둔 설치 파일을 쓰기 막은 채 열어 두고, 서명·크기·SHA256 을 확인한 뒤 실행한다. 실행이 확인되면 프로세스를 돌려준다.
 
         실패하면 UpdateError 이고 앱은 그대로 남는다(설치 파일도 지우지 않는다). 파일 교체·앱 다시 켜기는 설치 프로그램이 한다.
         """
-        release = verify_manifest(release.raw, self.current, minimum=self.state().get("highest"), public_key=self.public_key)
+        # resume: 끝나지 않은 같은 버전을 다시 설치하는 경우라 '지금 버전보다 높다'는 조건만 뺀다(서명·만료·되돌리기 거부는 그대로)
+        release = verify_manifest(release.raw, "0.0.0" if resume else self.current, minimum=self.state().get("highest"), public_key=self.public_key)
         setup = Path(setup)
         if is_reparse(setup.parent) or is_reparse(self.root):
             raise UpdateError("unsafe_install", "Reparse update folder")
@@ -453,8 +504,10 @@ class PublisherUpdater:
                 state = self.state()
                 state["installing"] = release.version
                 atomic_json(self.root / "state.json", state)
-            args = [str(setup), *SETUP_ARGS, f"/RELAUNCH={'minimized' if relaunch == 'minimized' else 'normal'}",
-                    "/LOG=" + str(setup.parent / "setup.log")]
+            args = [str(setup), *SETUP_ARGS, *extra_args]
+            if RELAUNCH_FLAG:
+                args.append(RELAUNCH_FLAG.format("minimized" if relaunch == "minimized" else "normal"))
+            args.append("/LOG=" + str(setup.parent / "setup.log"))
             try:
                 process = popen(args, close_fds=True)
             except OSError as exc:

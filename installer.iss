@@ -81,6 +81,9 @@ Source: "FREEWARE_LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "LICENSES\*"; DestDir: "{app}\LICENSES"; Flags: ignoreversion recursesubdirs createallsubdirs
 
+[UninstallDelete]
+Type: files; Name: "{app}\install-complete.txt"
+
 [Registry]
 ; 앱 제거 시 사용자가 등록한 Windows 자동 실행 항목도 함께 정리
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "{#MyRunValue}"; Flags: dontcreatekey uninsdeletevalue
@@ -156,26 +159,34 @@ begin
   end;
 end;
 
+{ 완료 표시(install-complete.txt, 안의 글자는 버전): 설치를 시작할 때 지우고, 모든 파일을 놓고 옛 파일 정리까지 마친 맨 끝에만 쓴다.
+  도중에 멈춘 설치에는 이 표시가 없으므로 앱은 버전 숫자만 맞아도 '업데이트했어요'라고 하지 않고 받은 설치 파일도 지우지 않는다. }
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   Keep: TStringList;
   ListPath: String;
 begin
+  if CurStep = ssInstall then
+  begin
+    DeleteFile(ExpandConstant('{app}\install-complete.txt'));
+    Exit;
+  end;
   if CurStep <> ssPostInstall then
     Exit;
   ListPath := ExpandConstant('{app}\keep-list.txt');
-  if not FileExists(ListPath) then
-    Exit;
-  Keep := TStringList.Create;
-  try
-    Keep.Sorted := True;
-    Keep.Duplicates := dupIgnore;
-    Keep.CaseSensitive := False;
-    Keep.LoadFromFile(ListPath);
-    if Keep.Count < 50 then
-      Exit;
-    SweepStale(ExpandConstant('{app}\_internal'), '', Keep);
-  finally
-    Keep.Free;
+  if FileExists(ListPath) then
+  begin
+    Keep := TStringList.Create;
+    try
+      Keep.Sorted := True;
+      Keep.Duplicates := dupIgnore;
+      Keep.CaseSensitive := False;
+      Keep.LoadFromFile(ListPath);
+      if Keep.Count >= 50 then
+        SweepStale(ExpandConstant('{app}\_internal'), '', Keep);
+    finally
+      Keep.Free;
+    end;
   end;
+  SaveStringToFile(ExpandConstant('{app}\install-complete.txt'), '{#MyAppVersion}', False);
 end;

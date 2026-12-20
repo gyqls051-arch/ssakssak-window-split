@@ -14,7 +14,7 @@ from PySide6.QtGui import QGuiApplication
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication, QDialog
 
-from app import APP_NAME, APP_USER_MODEL_ID, APP_VERSION, IPC_SERVER_NAME, MUTEX_NAME, VERSION_INFO_URL
+from app import APP_NAME, APP_USER_MODEL_ID, APP_VERSION, IPC_SERVER_NAME, MUTEX_NAME, RELEASES_URL, VERSION_INFO_URL
 from app import publisher_update as pu
 from app import update_product
 from app.autostart import set_autostart_enabled
@@ -46,6 +46,7 @@ from app.ui.dialogs import (
     ExitPromoDialog,
     SwitchProgressDialog,
     UpdateDialog,
+    open_safe_external_url,
 )
 from app.ui.icons import make_app_icon
 from app.ui.pad import VirtualPadWindow
@@ -189,6 +190,8 @@ class SsakWindowSplitController(QObject):
         self._partial_notice = load_res.backup_path if load_res.partially_recovered else ""
         self._update_prefs_path = default_config_dir() / "update_prefs.json"
         self._update_prefs = load_alert_prefs(self._update_prefs_path)
+        self._unfinished_update = ""  # 끝나지 않은 앱 안 업데이트의 버전(받아 둔 설치 파일로 다시 설치할 수 있다)
+        self._update_flow_hold = None  # 다시 설치하기로 연 설치 파일의 쓰기 잠금을 앱이 끝날 때까지 쥐는 자리
         self._update_flow: UpdateFlow | None = None  # 앱 안 업데이트(설치판 + 공개키가 있을 때만 만든다)
         # 새 버전 → (서명된 목록이 그 버전을 가리키는지, 본 시각). True 면 앱 안 업데이트, False 면 처음부터 다운로드 페이지 열기.
         # 결과는 오래 기억하지 않는다(SIGNED_RESULT_SECONDS): 서명 목록이 조금 늦게 올라오는 정상 배포 순서를 막지 않게.
@@ -1155,8 +1158,17 @@ class SsakWindowSplitController(QObject):
             callback()
 
     def show_pending_update(self) -> None:
-        """말풍선·트레이 메뉴에서 업데이트 창을 연다."""
-        if self._pending_update is None or self._quitting or self._active_modal is not None:
+        """말풍선·트레이 메뉴에서 업데이트 창을 연다. 서명 확인 결과가 없거나 오래됐으면 누를 때 다시 확인한 뒤 연다."""
+        if self._quitting or self._active_modal is not None:
+            return
+        if self._unfinished_update:
+            self._show_resume_dialog()
+            return
+        if self._pending_update is None:
+            return
+        latest = str(self._pending_update.get("latest") or "")
+        if latest and in_app_update_available() and self._signed_result(latest) is None:
+            self._probe_signed(latest, self.show_pending_update)
             return
         self._show_update_dialog(dict(self._pending_update))
 
@@ -1181,31 +1193,81 @@ class SsakWindowSplitController(QObject):
                 self._active_modal = None
 
     def _announce_update_outcome(self) -> None:
-        """설치 프로그램이 앱을 다시 켠 뒤(또는 사용자가 다시 켠 뒤) 지난 업데이트 결과를 한 번만 알린다.
+        """지난 앱 안 업데이트 시도의 결과를 한 번 알린다. 앱은 설치 프로그램을 띄우기 직전 state.json 에 'installing: 버전' 만 적어 둔다.
 
-        앱은 설치 프로그램을 띄우기 직전에 state.json 에 'installing: 버전' 만 적어 둔다. 지금 버전이 그 버전이면 성공이고,
-        아니면 설치가 끝나지 않은 것이다(받은 설치 파일은 지우지 않았으니 다시 실행하면 정상으로 돌아온다)."""
+        성공 판정은 버전 숫자가 아니라 설치 프로그램이 맨 끝에 남기는 완료 표시(install-complete.txt)가 지금 버전과 같은지로만 한다.
+        표시가 없거나 다르면 받은 설치 파일을 남기고 '다시 설치하기'를 보여 준다. 직접 새로 설치했거나 시도 기록이 없으면 아무것도 하지 않는다."""
         if not getattr(sys, "frozen", False):
             return  # 개발·시험 실행은 사용자 설정 폴더의 업데이트 기록을 읽지도 지우지도 않는다
         root = update_cache_dir()
         state = pu.read_state(root)
-        installing = state.get("installing")
-        if not installing:
+        outcome = pu.update_outcome(state, APP_VERSION, pu.installed_version(Path(sys.executable).parent))
+        if outcome == "none":
             return
         try:
-            if installing == APP_VERSION:
-                self._notify_toast(f"{APP_NAME}을 v{APP_VERSION}으로 업데이트했어요. 작업공간과 설정은 그대로예요.")
-            else:
+            if outcome == "unfinished":
+                self._unfinished_update = str(state["installing"])
+                self._tray.set_update_available(self._unfinished_update, in_app=True)
                 self._notify_toast(
-                    f"업데이트를 마치지 못했어요. 지금은 이전 버전(v{APP_VERSION})이에요. 다운로드 페이지에서 설치 파일을 받아 다시 실행해 주세요.",
+                    f"업데이트(v{self._unfinished_update})가 끝나지 않았어요. 받아 둔 설치 파일로 다시 설치할 수 있어요.",
                     is_warning=True,
                 )
+                if self._start_minimized:
+                    self._tray.show_balloon(f"{APP_NAME} 업데이트 안내", "업데이트가 끝나지 않았어요. 누르면 다시 설치할 수 있어요.", is_warning=True, is_update=True)
+                else:
+                    QTimer.singleShot(0, self.show_pending_update)
+                return  # 받은 설치 파일과 시도 기록은 그대로 둔다(끝난 뒤에야 지운다)
+            if outcome == "done":
+                self._notify_toast(f"{APP_NAME}을 v{APP_VERSION}으로 업데이트했어요. 작업공간과 설정은 그대로예요.")
             state.pop("installing", None)
             pu.atomic_json(root / "state.json", state)
-            if installing == APP_VERSION:
-                pu.drop_old_downloads(root)  # 끝난 업데이트의 설치 파일만 지운다. 못 마친 것은 남겨 둔다
+            pu.drop_old_downloads(root)  # 끝난 업데이트(또는 더 새 버전을 직접 설치해 필요 없어진 것)의 설치 파일만 지운다
         except OSError:
             pass
+
+    def _show_resume_dialog(self) -> None:
+        """끝나지 않은 업데이트를, 받아 둔 설치 파일로 다시 설치한다(같은 확인·같은 실행 길이다)."""
+        version = self._unfinished_update
+        dlg = ConfirmDialog(
+            "업데이트가 끝나지 않았어요",
+            f"v{version} 설치가 도중에 멈췄어요. 받아 둔 설치 파일로 다시 설치할 수 있어요. "
+            "설치하는 동안 앱이 닫혔다가 다시 열려요. 작업공간과 설정은 그대로예요.",
+            "다시 설치하기",
+            cancel_label="나중에 하기",
+            theme=self._theme,
+            parent=self._settings if self._settings_visible() else None,
+            alternative_label="다운로드 페이지 열기",
+        )
+        self._active_modal = dlg
+        try:
+            accepted = dlg.exec() == QDialog.DialogCode.Accepted
+        finally:
+            if self._active_modal is dlg:
+                self._active_modal = None
+        if dlg.alternative_chosen:
+            open_safe_external_url(RELEASES_URL)
+            return
+        if accepted:
+            self._resume_update(version)
+
+    def _resume_update(self, version: str) -> None:
+        updater = default_updater()
+        found = updater.pending_setup(version)
+        problem = ""
+        if found is None:
+            problem = "받아 둔 설치 파일을 찾지 못했어요. 다운로드 페이지에서 설치 파일을 받아 실행해 주세요."
+        elif not self._save_for_update():
+            return  # 저장하지 못했다는 안내는 _save_for_update 가 이미 했다
+        else:
+            try:
+                updater.launch_installer(found[0], found[1], resume=True, relaunch="minimized" if not self._pad.isVisible() else "normal")
+            except pu.UpdateError as exc:
+                problem = pu.FRIENDLY.get(exc.code, pu.FRIENDLY["unknown"]) + " 다운로드 페이지에서 설치 파일을 받아 실행해 주세요."
+            else:
+                self._update_flow_hold = updater  # 설치 파일 쓰기 잠금을 앱이 끝날 때까지 쥔다
+                QTimer.singleShot(0, self._quit_for_update)
+                return
+        self._notify_toast(problem, is_warning=True)
 
     def _on_update_result(self, result: dict, manual: bool, safety_only: bool, *, scheduled: bool = False) -> None:
         if self._quitting:
