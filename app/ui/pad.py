@@ -749,9 +749,13 @@ class VirtualPadWindow(QWidget):
 
     def hideEvent(self, event) -> None:  # noqa: N802 - Qt override
         self._toast.hide()
-        if self.focusWidget() is self._close_btn:
-            self._close_btn.clearFocus()  # 다시 열었을 때 Enter 로 바로 꺼지지 않게
+        self._release_close_focus()
         super().hideEvent(event)
+
+    def _release_close_focus(self) -> None:
+        """패드가 숨거나 접히거나 펴질 때 끄기에 있던 초점을 푼다. 이어 누른 Enter 로 꺼지지 않게."""
+        if self.focusWidget() is self._close_btn:
+            self._close_btn.clearFocus()
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
         key = event.key()
@@ -1220,6 +1224,7 @@ class VirtualPadWindow(QWidget):
         """패드를 작은 알약으로 접는다. pos 가 없으면 기억해 둔 자리, 없으면 패드가 있던 쪽 가장자리."""
         if self._collapsed:
             return
+        self._release_close_focus()  # 끄기는 알약에도 그대로 보여 초점이 저절로 풀리지 않는다
         size = self.wanted_size()
         if self._layout_info is None or self._layout_info.is_fold:  # 이미 아이콘 하나로 줄여 둔 패드
             size = self._last_unfolded_size or self._default_expanded_size()
@@ -1248,6 +1253,7 @@ class VirtualPadWindow(QWidget):
         """접은 알약을 있던 자리에서 펼친다 (화면 밖으로 나가지 않게)."""
         if not self._collapsed:
             return
+        self._release_close_focus()
         areas = self._work_areas()
         chip = self.geometry()
         self._collapsed = False
