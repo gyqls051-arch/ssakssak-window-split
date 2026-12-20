@@ -1161,13 +1161,16 @@ class SsakWindowSplitController(QObject):
         """말풍선·트레이 메뉴에서 업데이트 창을 연다. 서명 확인 결과가 없거나 오래됐으면 누를 때 다시 확인한 뒤 연다."""
         if self._quitting or self._active_modal is not None:
             return
-        if self._unfinished_update:
+        latest = str((self._pending_update or {}).get("latest") or "")
+        if self._unfinished_update and not self._newer_than_unfinished(latest):
             self._show_resume_dialog()
             return
         if self._pending_update is None:
             return
-        latest = str(self._pending_update.get("latest") or "")
         if latest and in_app_update_available() and self._signed_result(latest) is None:
+            if latest in self._probing:
+                return  # 확인 중에 또 눌러도 창이 겹쳐 열리지 않게 한다
+            self._notify_toast("새 버전을 확인하는 중이에요. 잠시만 기다려 주세요.")
             self._probe_signed(latest, self.show_pending_update)
             return
         self._show_update_dialog(dict(self._pending_update))
@@ -1197,8 +1200,8 @@ class SsakWindowSplitController(QObject):
 
         성공 판정은 버전 숫자가 아니라 설치 프로그램이 맨 끝에 남기는 완료 표시(install-complete.txt)가 지금 버전과 같은지로만 한다.
         표시가 없거나 다르면 받은 설치 파일을 남기고 '다시 설치하기'를 보여 준다. 직접 새로 설치했거나 시도 기록이 없으면 아무것도 하지 않는다."""
-        if not getattr(sys, "frozen", False):
-            return  # 개발·시험 실행은 사용자 설정 폴더의 업데이트 기록을 읽지도 지우지도 않는다
+        if not getattr(sys, "frozen", False) or update_product.install_kind() != "installed":
+            return  # 개발·시험 실행과 무설치판·시험용 빌드는 사용자 설정 폴더의 업데이트 기록을 읽지도 지우지도 않는다
         root = update_cache_dir()
         state = pu.read_state(root)
         outcome = pu.update_outcome(state, APP_VERSION, pu.installed_version(Path(sys.executable).parent))
@@ -1224,6 +1227,13 @@ class SsakWindowSplitController(QObject):
             pu.drop_old_downloads(root)  # 끝난 업데이트(또는 더 새 버전을 직접 설치해 필요 없어진 것)의 설치 파일만 지운다
         except OSError:
             pass
+
+    def _newer_than_unfinished(self, latest: str) -> bool:
+        """끝나지 않은 업데이트보다 더 새 버전이 나왔는가(그러면 옛 버전을 다시 설치하지 않고 새 버전 안내를 먼저 연다)."""
+        try:
+            return bool(latest) and pu.version_tuple(latest) > pu.version_tuple(self._unfinished_update)
+        except ValueError:
+            return False
 
     def _show_resume_dialog(self) -> None:
         """끝나지 않은 업데이트를, 받아 둔 설치 파일로 다시 설치한다(같은 확인·같은 실행 길이다)."""

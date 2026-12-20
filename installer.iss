@@ -95,9 +95,8 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; AppUserMo
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{#MyAppName} 지금 실행"; Flags: nowait postinstall skipifsilent
-; 앱 안 업데이트: 앱이 /RELAUNCH=normal|minimized 를 넘겨 설치 프로그램을 띄운다. 설치가 끝나면 설치 프로그램이 앱을 다시 켠다.
-Filename: "{app}\{#MyAppExeName}"; Flags: nowait; Check: RelaunchAfterUpdate(False)
-Filename: "{app}\{#MyAppExeName}"; Parameters: "--minimized"; Flags: nowait; Check: RelaunchAfterUpdate(True)
+; 앱 안 업데이트(/RELAUNCH=normal|minimized)의 앱 다시 켜기는 [Run] 이 아니라 [Code] 의 RelaunchApp 이 한다:
+; Inno 는 [Run] 을 ssPostInstall(옛 파일 정리 · 완료 표시)보다 먼저 하므로, 완료 표시를 쓴 바로 다음에 켜야 새 앱이 표시 없이 켜지는 틈이 없다.
 
 [Code]
 { 앱 안 업데이트로 떠 있는 설치 프로그램은 앱이 아직 끝나지 않았을 수 있다(앱은 설치 프로그램이 뜬 것을 확인한 뒤에 끝난다).
@@ -118,15 +117,20 @@ begin
   end;
 end;
 
-function RelaunchAfterUpdate(Minimized: Boolean): Boolean;
+{ 앱 안 업데이트일 때만(/RELAUNCH 가 있을 때) 앱을 다시 켠다. 반드시 완료 표시를 쓴 뒤에 부른다. }
+procedure RelaunchApp();
 var
-  Mode: String;
+  Mode, Args: String;
+  ResultCode: Integer;
 begin
   Mode := ExpandConstant('{param:RELAUNCH|}');
-  if Minimized then
-    Result := (Mode = 'minimized')
-  else
-    Result := (Mode = 'normal');
+  if (Mode <> 'normal') and (Mode <> 'minimized') then
+    Exit;
+  Args := '';
+  if Mode = 'minimized' then
+    Args := '--minimized';
+  Log('RelaunchApp: starting the app (mode ' + Mode + ')');
+  Exec(ExpandConstant('{app}\{#MyAppExeName}'), Args, '', SW_SHOWNORMAL, ewNoWait, ResultCode);
 end;
 
 { 새 파일을 다 놓은 뒤, keep-list.txt 에 없는 _internal 안 옛 파일만 지운다. 목록이 없거나 너무 짧으면 아무것도 지우지 않는다. }
@@ -189,4 +193,6 @@ begin
     end;
   end;
   SaveStringToFile(ExpandConstant('{app}\install-complete.txt'), '{#MyAppVersion}', False);
+  Log('InstallMarker: install-complete.txt written ({#MyAppVersion})');
+  RelaunchApp();
 end;

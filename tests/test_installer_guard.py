@@ -178,8 +178,11 @@ def test_installer_does_not_delete_the_old_internal_folder_before_copying():
 
 def test_installer_relaunches_the_app_after_an_in_app_update_and_keeps_the_start_menu_name():
     text = _iss_text()
-    assert "{param:RELAUNCH|}" in text and "RelaunchAfterUpdate(False)" in text and "RelaunchAfterUpdate(True)" in text
-    assert re.search(r'Parameters: "--minimized";[^\n]*Check: RelaunchAfterUpdate\(True\)', text)
+    assert "{param:RELAUNCH|}" in text and "'--minimized'" in text
+    run = text.split("[Run]", 1)[1].split("[Code]", 1)[0]
+    assert "Check:" not in run and "--minimized" not in run  # [Run] 은 Inno 가 완료 표시보다 먼저 돌리므로 다시 켜기는 [Code] 가 한다
+    step = text.split("procedure CurStepChanged", 1)[1]
+    assert step.index("SaveStringToFile") < step.index("RelaunchApp();")  # 완료 표시를 쓴 다음에 앱을 켠다
     assert 'Name: "{autoprograms}\\{#MyAppName}"' in text  # 시작 메뉴 이름은 그대로
     assert "skipifsilent" in text  # 사용자가 직접 설치할 때의 '지금 실행'은 그대로
 
@@ -214,7 +217,7 @@ def test_build_and_release_make_the_keep_list_before_compiling_the_installer():
 def test_in_app_update_installer_waits_for_the_app_to_leave_before_the_mutex_check():
     """실제 조용한 설치 시험(FIX-2): 앱이 아직 떠 있으면 AppMutex 검사가 곧바로 취소로 끝났다. 앱 안 업데이트일 때만 최대 60초 기다린다."""
     text = _iss_text()
-    body = text.split("function InitializeSetup", 1)[1].split("end;", 1)[0] + text.split("function InitializeSetup", 1)[1].split("function RelaunchAfterUpdate", 1)[0]
+    body = text.split("function InitializeSetup", 1)[1].split("end;", 1)[0] + text.split("function InitializeSetup", 1)[1].split("procedure RelaunchApp", 1)[0]
     assert "AppMutex={#MyAppMutex}" in text and "CheckForMutexes('{#MyAppMutex}')" in body
     assert "{param:RELAUNCH|}" in body and "60000" in body
 

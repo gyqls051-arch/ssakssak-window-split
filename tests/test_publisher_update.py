@@ -919,3 +919,16 @@ def test_extra_installer_args_come_from_the_caller_and_the_flag_format_from_the_
     up._held.close()
     assert "/SUPPRESSMSGBOXES" in seen[0] and update_product.RELAUNCH_FLAG.format("normal") in seen[0]
     assert set(update_product.SETUP_ARGS) <= set(seen[0])
+
+
+def test_failed_resume_keeps_the_unfinished_record(tmp_path, key, monkeypatch):
+    """검토 재현(REVIEW-4): 다시 설치하기 실행이 실패하면 시도 기록이 지워져 다음 시작에 안내가 사라졌다."""
+    up, release, setup, _ = prepared(tmp_path, key, monkeypatch)
+    pu.atomic_json(tmp_path / "publisher" / "state.json", {"highest": "1.2.0", "installing": "1.2.0"})
+
+    def boom(*a, **k):
+        raise OSError("blocked")
+
+    with pytest.raises(pu.UpdateError):
+        up.launch_installer(setup, release, resume=True, popen=boom, confirm_seconds=0.05)
+    assert up.state()["installing"] == "1.2.0"
