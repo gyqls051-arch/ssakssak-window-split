@@ -10,7 +10,7 @@ TRIAL = FLAVOR == "trial"
 
 APP_NAME = "싹싹창분할" + (" (시험용)" if TRIAL else "")
 APP_EN_NAME = "SsakKimchi Window Split"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.1.1"
 
 # GitHub Releases 배포 리포지토리
 GITHUB_OWNER = "gyqls051-arch"
