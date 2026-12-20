@@ -251,3 +251,12 @@ def test_setup_arguments_live_in_the_product_file_and_keep_the_error_window_visi
     shared = (ROOT / "app" / "publisher_update.py").read_text(encoding="utf-8")
     for literal in ("/SILENT", "/SUPPRESSMSGBOXES", "/CLOSEAPPLICATIONS", "/RELAUNCH"):
         assert literal not in shared, literal
+
+def test_install_path_guard_checks_reparse_points_and_foreign_folders():
+    assert '#include "installer_path_guard.iss"' in _iss_text()
+    guard = (ROOT / 'installer_path_guard.iss').read_text(encoding='utf-8-sig')
+    for fn in ('PathChainHasReparse', 'TreeHasReparse', 'IsSystemDir', 'InstalledByUs', 'CheckInstallDir', 'NextButtonClick', 'PrepareToInstall'):
+        assert f'function {fn}' in guard, fn
+    for token in ('GetFileAttributesW', 'FILE_ATTRIBUTE_REPARSE_POINT', 'PathSame(', 'DirHasEntries', 'CheckInstallDir('):
+        assert token in guard, token
+    assert guard.count('CheckInstallDir(') >= 3  # 정의 + NextButtonClick + PrepareToInstall
