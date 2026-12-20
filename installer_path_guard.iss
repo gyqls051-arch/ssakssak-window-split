@@ -161,6 +161,7 @@ begin
 end;
 
 function PrepareTransitionBackup(const AppDir: String): String; forward;
+function RemoveLegacyUninstallArtifacts(const AppDir: String): String; forward;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
@@ -175,4 +176,6 @@ begin
     Exit;
   end;
   Result := PrepareTransitionBackup(AppDir);
+  if Result = '' then
+    Result := RemoveLegacyUninstallArtifacts(AppDir);
 end;
