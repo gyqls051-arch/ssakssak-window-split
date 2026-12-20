@@ -5,11 +5,11 @@
 
 ## 준비 (오너 PC, 처음 한 번)
 1. `pip install -r requirements.txt` — 이 PC 의 기본 파이썬에는 `cryptography` 가 없어 첫 `keygen` 이 멈춘다.
-2. GitHub CLI 설치와 로그인: `gh auth login` (서명 도구가 `gh attestation verify` 를 쓴다).
+2. GitHub CLI **2.102.0 이상** 설치와 로그인: `gh auth login` (서명 도구가 버전을 확인하고 `gh attestation verify` 를 쓴다. 그보다 오래된 `gh` 면 서명하지 않는다).
 
 ## 파일 나누기 (다른 앱으로 옮길 때)
 - `app/update_product.py` — **이 앱만의 값**(제품 · 저장소 · 설치 파일 이름 · 서명 목록 주소 · 공개키 · 설치판 판별): 제품 이름 · 저장소 · 설치 파일 이름 · 앱 실행 파일 이름 · 서명 목록 주소 · 공개키. 다른 앱에 옮길 때는 이 파일만 새로 쓴다.
-- `app/publisher_update.py` — 공용 규칙(서명 확인 · 내려받기 · 설치 파일 실행 · 진행 상태). **파일 하나**이고 표준 라이브러리와 `cryptography` 만 쓴다. 앱 화면(Qt) · PyInstaller · Inno 제거 프로그램 · `app` 패키지에 기대지 않고, 앱 이름이나 저장소 글자도 들어 있지 않다(시험이 지킨다). 다른 파이썬 앱은 이 파일을 그대로 복사해 쓴다. 단 **앱의 설치 프로그램이 같은 약속을 지켜야 한다**: ① 설치 인자(`SETUP_ARGS`·`RELAUNCH_FLAG`)를 `update_product.py` 에 맞게 쓴다 ② 설치 파일 이름은 버전이 붙지 않은 고정 이름(`ASSET_NAME`) ③ Inno 스크립트에 이 앱 `installer.iss` 의 `InitializeSetup` 대기(앱 종료 기다림) · `/RELAUNCH` 처리(`[Run]` 의 `Check:`) · 옛 파일 정리(`keep-list.txt`) · 완료 표시(`install-complete.txt`)를 옮긴다. 단일 EXE 앱이나 자체 설치 프로그램을 쓰는 앱은 이 부분을 자기 방식으로 다시 구현해야 한다.
+- `app/publisher_update.py` — 공용 규칙(서명 확인 · 내려받기 · 설치 파일 실행 · 진행 상태). **파일 하나**이고 표준 라이브러리와 `cryptography` 만 쓴다. 앱 화면(Qt) · PyInstaller · Inno 제거 프로그램 · `app` 패키지에 기대지 않고, 앱 이름이나 저장소 글자도 들어 있지 않다(시험이 지킨다). 다른 파이썬 앱은 이 파일을 그대로 복사해 쓴다. 단 **앱의 설치 프로그램이 같은 약속을 지켜야 한다**: ① 설치 인자(`SETUP_ARGS`·`RELAUNCH_FLAG`)를 `update_product.py` 에 맞게 쓴다 ② 설치 파일 이름은 버전이 붙지 않은 고정 이름(`ASSET_NAME`) ③ Inno 스크립트에 이 앱 `installer.iss` 의 `InitializeSetup` 대기(앱 종료 기다림) · `/RELAUNCH` 처리(`[Run]` 의 `Check:`) · 알 수 없는 파일 보존(이전 파일 삭제 없음) · 완료 표시(`install-complete.txt`)를 옮긴다. 단일 EXE 앱이나 자체 설치 프로그램을 쓰는 앱은 이 부분을 자기 방식으로 다시 구현해야 한다.
 - `app/update_flow.py` · `app/ui/dialogs.py` — 화면 연결(Qt). `scripts/publisher_sign.py` — 오너 PC 서명 도구(제품 이름은 `update_product.py` 에서 읽는다).
 
 ## 믿는 것 / 확인하는 것
@@ -27,7 +27,7 @@
 2. 받기를 마치면 "설치하고 다시 켜기"가 나온다. 누르면 **설정(자동 저장 · 입력 중이던 이름 · 설정 파일)을 먼저 저장**한다. 하나라도 저장하지 못하면 여기서 멈추고 앱은 그대로 켜져 있다(받은 파일은 남아 다시 눌러 볼 수 있다).
 3. 설치 파일을 **쓰기를 막은 채 열어 두고** 서명 · 크기 · SHA256 을 한 번 더 확인한 뒤 `Setup /SILENT /NORESTART /CLOSEAPPLICATIONS /RELAUNCH=… /LOG=…` 로 실행한다(인자는 `app/update_product.py` 의 `SETUP_ARGS`). **`/SUPPRESSMSGBOXES` 는 쓰지 않는다**: 설치 도중 파일이 잠기면 설치 프로그램이 "다시 시도 / 중단" 창을 보여 주고 사용자가 고른다. 설치 프로그램이 실제로 살아 있는 것이 확인된 **뒤에만** 앱을 끝낸다. 실행하지 못하면 앱은 그대로 두고 "다운로드 페이지 열기"를 보여 준다.
 4. 설치 프로그램은 앱이 끝나기를 최대 60초 기다린 뒤(`AppMutex` 검사 전) 시작한다. 60초가 지나도 앱이 남아 있으면 평소처럼 "앱을 닫아 주세요" 창이 보인다.
-5. 설치 프로그램이 시작할 때 **완료 표시**(`install-complete.txt`)를 지우고, 파일을 놓고(옛 `_internal` 을 먼저 지우지 않는다), 새 판 `keep-list.txt` 에 없는 옛 파일만 치운 **맨 끝에만** 완료 표시(안에 버전 글자)를 쓴 뒤 앱을 다시 켠다.
+5. 설치 프로그램이 시작할 때 **완료 표시**(`install-complete.txt`)를 지우고, 파일을 놓고(옛 `_internal` 을 먼저 지우지 않고 알 수 없는 파일도 보존한다), **맨 끝에만** 완료 표시(안에 버전 글자)를 쓴 뒤 앱을 다시 켠다.
 6. 앱은 다음 시작에서 **완료 표시가 지금 버전과 같을 때만** "업데이트했어요"를 알리고 받은 설치 파일을 지운다. 표시가 없거나 다르면 받은 설치 파일을 남기고 "업데이트가 끝나지 않았어요 — 다시 설치하기"를 보여 준다(트레이 메뉴 "새 버전으로 업데이트"로도 열린다). 업데이트 기록이 없는 사람(직접 새로 설치 · 옛 판에서 직접 올라옴)이나 그 뒤 더 새 판을 직접 설치한 사람에게는 아무 안내도 없다.
 - 작업공간 · 설정 · 패드 위치는 `%APPDATA%\SsakKimchi\WindowSplit` 에 있어 설치가 건드리지 않는다.
 - **복구는 한 가지**: 설치가 도중에 끊기거나(전원 · 잠긴 파일) 앱이 다시 켜지지 않으면 설치 파일을 다시 실행한다. 앱이 켜지면 "다시 설치하기"가 받아 둔 설치 파일(`…\updates\publisher\verified-*\`)을 같은 확인을 거쳐 다시 실행한다. 앱이 켜지지 않으면 다운로드 페이지의 설치 파일을 실행한다. 설치가 중간에 멈추면 **옛 파일과 새 파일이 섞인 채 남을 수 있다**(Inno 가 되돌리지 않는다는 것을 시험으로 확인했다) — 그래서 완료 표시가 없으면 성공으로 보지 않는다.
@@ -56,7 +56,7 @@ python scripts/publisher_sign.py keygen --patch app/update_product.py
    ```powershell
    python scripts/publisher_sign.py sign --version 1.2.0 --size <바이트> --sha256 <소문자64자리> --source <태그의커밋40자리> --setup .\SsakKimchiWindowSplit-Setup.exe
    ```
-   `--setup` 은 필수다. 서명 도구가 (1) 받아 둔 파일이 넣은 값과 같은지, (2) `gh attestation verify` 로 이 파일이 **우리 저장소의 그 태그 커밋에서 `release.yml` 이 만든 것인지**(소스 커밋 · 워크플로 · 자체 호스팅 러너 아님)를 확인한 뒤에만 서명한다. `gh` 가 설치되고 로그인되어 있어야 한다. 결과: `updates/stable.json`, 만료는 서명한 날부터 1년.
+   `--setup` 은 필수다. 서명 도구가 먼저 `gh --version` 으로 **2.102.0 이상**인지 확인하고, (1) 받아 둔 파일이 넣은 값과 같은지, (2) `gh attestation verify` 로 이 파일이 **우리 저장소의 그 태그 커밋에서 `release.yml` 이 만든 것인지**(소스 커밋 · 워크플로 · 자체 호스팅 러너 아님)를 확인한 뒤에만 서명한다. `gh` 가 설치되고 로그인되어 있어야 한다. 결과: `updates/stable.json`, 만료는 서명한 날부터 1년.
 5. `updates/stable.json` 을 열어 확인하고 **직접** 커밋해서 올린다(자동으로 올리지 않는다). 올리기 전의 사용자는 "다운로드 페이지 열기"를 본다.
 6. 새 릴리스를 낼 때마다 새로 서명하므로 만료는 늘 1년 앞이다. 새 릴리스 없이 1년이 지나면 그 사이 앱 안 업데이트는 꺼지고 다운로드 페이지로 안내된다(오류 화면 없음). 급하면 같은 설치 파일을 같은 순서로 다시 서명해 올려도 된다.
 

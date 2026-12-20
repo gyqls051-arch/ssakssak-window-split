@@ -205,14 +205,16 @@ def test_oversized_manifest_is_rejected(key):
         pu.verify_manifest(b"{" + b" " * pu.MANIFEST_LIMIT + b"}", "1.1.0", public_key=pub(key), now=NOW)
 
 
-def test_empty_key_disables_the_feature_without_touching_the_network(tmp_path):
+def test_empty_key_disables_the_feature_without_touching_the_network(tmp_path, monkeypatch):
     net = Net({})
     up = pu.PublisherUpdater("1.1.0", tmp_path / "p", open_url=net, public_key="")
     assert up.enabled() is False
     with pytest.raises(pu.UpdateError) as exc:
         up.check()
     assert exc.value.code == "no_key" and net.opened == []
-    assert pu.PUBLIC_KEY == ""  # 진짜 열쇠를 넣기 전까지는 꺼져 있어야 한다
+    assert pu.PUBLIC_KEY == "" or (len(pu.PUBLIC_KEY) == 64 and set(pu.PUBLIC_KEY) <= set("0123456789abcdef"))
+    monkeypatch.setattr(pu, "PUBLIC_KEY", "")
+    assert pu.PublisherUpdater("1.1.0", tmp_path / "p2", open_url=Net({})).enabled() is False
 
 
 # ------------------------------------------------------------ 확인·내려받기

@@ -48,6 +48,8 @@ def temp_key(tmp_path, monkeypatch):
     path = tmp_path / "keys" / "test.key.dpapi"
     monkeypatch.delenv("LOCALAPPDATA", raising=False)
     assert ps.main(["keygen", "--key-file", str(path)]) == 0
+    # 시험용 임시 열쇠를 앱 공개키로 주입한다(운영/시험 공개키가 채워진 상태도 같은 시험으로 확인).
+    monkeypatch.setattr(ps.pu, "PUBLIC_KEY", ps.public_hex(ps.load_key(path)))
     return path
 
 
@@ -212,16 +214,26 @@ def test_sign_refuses_a_key_that_does_not_match_the_public_key_in_the_app(tmp_pa
 
 
 class _Done:
-    def __init__(self, code=0, err=""):
-        self.returncode, self.stderr, self.stdout = code, err, ""
+    def __init__(self, code=0, err="", out=""):
+        self.returncode, self.stderr, self.stdout = code, err, out
+
+
+def _gh_runner(records, version="gh version 2.102.0 (2026-01-01)", attestation=None):
+    def runner(cmd, **kwargs):
+        records.append(cmd)
+        if cmd[:2] == ["gh", "--version"]:
+            return _Done(out=version)
+        return attestation(cmd, **kwargs) if attestation else _Done()
+    return runner
 
 
 def test_attestation_check_pins_repository_tag_commit_and_workflow(tmp_path):
     """서명 전에 gh 로 확인하는 것: 이 파일이 우리 저장소 · 그 태그 · 그 커밋 · release.yml 에서 나왔는가."""
     seen = []
     setup = setup_file(tmp_path)
-    assert ps.verify_attestation(setup, "1.2.0", SOURCE, runner=lambda cmd, **k: seen.append(cmd) or _Done()) is None
-    cmd = seen[0]
+    assert ps.verify_attestation(setup, "1.2.0", SOURCE, runner=_gh_runner(seen)) is None
+    assert seen[0] == ["gh", "--version"]
+    cmd = seen[1]
     assert cmd[:3] == ["gh", "attestation", "verify"] and cmd[3] == str(setup)
     pairs = {cmd[i]: cmd[i + 1] for i in range(4, len(cmd) - 1) if cmd[i].startswith("--")}
     assert pairs["--repo"] == pu.REPOSITORY and pairs["--source-ref"] == "refs/tags/v1.2.0" and pairs["--source-digest"] == SOURCE
@@ -230,12 +242,29 @@ def test_attestation_check_pins_repository_tag_commit_and_workflow(tmp_path):
 
 def test_attestation_failure_or_missing_gh_blocks_signing(tmp_path):
     setup = setup_file(tmp_path)
-    assert "빌드 증명" in ps.verify_attestation(setup, "1.2.0", SOURCE, runner=lambda cmd, **k: _Done(1, "no matching attestation"))
+    assert "빌드 증명" in ps.verify_attestation(
+        setup, "1.2.0", SOURCE, runner=_gh_runner([], attestation=lambda cmd, **k: _Done(1, "no matching attestation")))
 
     def no_gh(cmd, **k):
         raise FileNotFoundError("gh")
 
     assert "gh" in ps.verify_attestation(setup, "1.2.0", SOURCE, runner=no_gh)
+
+
+@pytest.mark.parametrize("version", ["gh version 2.92.0 (2025-01-01)", "gh version 2.101.9 (2026-01-01)", "unreadable", ""])
+def test_attestation_refuses_old_or_unreadable_gh_before_verifying(tmp_path, version):
+    seen = []
+    setup = setup_file(tmp_path)
+    problem = ps.verify_attestation(setup, "1.2.0", SOURCE, runner=_gh_runner(seen, version=version))
+    assert problem and "2.102.0" in problem
+    assert seen == [["gh", "--version"]]
+
+
+def test_attestation_accepts_the_minimum_gh_version(tmp_path):
+    seen = []
+    setup = setup_file(tmp_path)
+    assert ps.verify_attestation(setup, "1.2.0", SOURCE, runner=_gh_runner(seen, version="gh version 2.102.0")) is None
+    assert len(seen) == 2
 
 
 @needs_windows
@@ -327,7 +356,15 @@ def test_release_workflow_attests_the_setup_with_least_privilege():
     assert workflow.index("actions/attest-build-provenance@") < workflow.index("Create draft GitHub Release")
 
 
-def test_the_shipped_public_key_slot_is_empty_until_the_owner_fills_it():
+def test_shipped_public_key_is_empty_or_a_valid_key_and_injected_key_verifies(monkeypatch):
     from app import update_product
 
-    assert update_product.PUBLIC_KEY == "" and pu.PUBLIC_KEY == ""
+    key = update_product.PUBLIC_KEY
+    assert pu.PUBLIC_KEY == key
+    assert key == "" or re.fullmatch("[0-9a-f]{64}", key)
+    test_key, test_pub = ps.new_keypair()
+    monkeypatch.setattr(pu, "PUBLIC_KEY", test_pub)
+    manifest = ps.make_manifest("1.2.0", 4096, "a" * 64, SOURCE, test_key, now=1_800_000_000)
+    assert pu.verify_manifest(manifest, "1.1.0", now=1_800_000_100).version == "1.2.0"
+    with pytest.raises(pu.VerifyError):
+        pu.verify_manifest(manifest, "1.1.0", public_key=ps.new_keypair()[1], now=1_800_000_100)

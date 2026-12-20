@@ -69,8 +69,8 @@ Name: "desktopicon"; Description: "바탕 화면에 바로 가기 만들기"; Gr
 Name: "desktopicon"; Description: "바탕 화면에 바로 가기 만들기"; GroupDescription: "추가 아이콘:"
 #endif
 
-; 옛 _internal 을 설치 전에 지우지 않는다(2026-12-20): 새 파일을 다 놓은 뒤, 새 판 keep-list.txt 에 없는 옛 파일만 [Code] 가 정리한다.
-; 도중에 실패해도 옛 파일이 남아 있고, 같은 설치 파일을 다시 실행하면 정상으로 돌아온다. keep-list.txt 는 scripts/make_keep_list.py 가 만든다.
+; 설치 폴더에서 실행 중인 파일을 미리 지우지 않는다. keep-list.txt 는 빌드 결과 점검용이며,
+; 이전 파일의 소유권을 증명하지 않아 설치 중 삭제 판단에 쓰지 않는다(사용자 파일 보존).
 #if !FileExists("dist\SsakKimchiWindowSplit\keep-list.txt")
   #error dist\SsakKimchiWindowSplit\keep-list.txt 가 없습니다. python scripts/make_keep_list.py 를 먼저 돌리세요.
 #endif
@@ -96,7 +96,7 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; AppUserMo
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{#MyAppName} 지금 실행"; Flags: nowait postinstall skipifsilent
 ; 앱 안 업데이트(/RELAUNCH=normal|minimized)의 앱 다시 켜기는 [Run] 이 아니라 [Code] 의 RelaunchApp 이 한다:
-; Inno 는 [Run] 을 ssPostInstall(옛 파일 정리 · 완료 표시)보다 먼저 하므로, 완료 표시를 쓴 바로 다음에 켜야 새 앱이 표시 없이 켜지는 틈이 없다.
+; Inno 는 [Run] 을 ssPostInstall(완료 표시)보다 먼저 하므로, 완료 표시를 쓴 바로 다음에 켜야 새 앱이 표시 없이 켜지는 틈이 없다.
 
 [Code]
 { 앱 안 업데이트로 떠 있는 설치 프로그램은 앱이 아직 끝나지 않았을 수 있다(앱은 설치 프로그램이 뜬 것을 확인한 뒤에 끝난다).
@@ -133,42 +133,8 @@ begin
   Exec(ExpandConstant('{app}\{#MyAppExeName}'), Args, '', SW_SHOWNORMAL, ewNoWait, ResultCode);
 end;
 
-{ 새 파일을 다 놓은 뒤, keep-list.txt 에 없는 _internal 안 옛 파일만 지운다. 목록이 없거나 너무 짧으면 아무것도 지우지 않는다. }
-procedure SweepStale(const Dir, Prefix: String; Keep: TStringList);
-var
-  FindRec: TFindRec;
-  Name, Rel: String;
-begin
-  if not FindFirst(Dir + '\*', FindRec) then
-    Exit;
-  try
-    repeat
-      if (FindRec.Name = '.') or (FindRec.Name = '..') then
-        Continue;
-      Name := FindRec.Name;
-      Rel := Lowercase(Prefix + Name);
-      if FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY <> 0 then
-      begin
-        if FindRec.Attributes and FILE_ATTRIBUTE_REPARSE_POINT = 0 then
-        begin
-          SweepStale(Dir + '\' + Name, Rel + '\', Keep);
-          RemoveDir(Dir + '\' + Name);  { 비어 있을 때만 지워진다 }
-        end;
-      end
-      else if Keep.IndexOf(Rel) < 0 then
-        DeleteFile(Dir + '\' + Name);
-    until not FindNext(FindRec);
-  finally
-    FindClose(FindRec);
-  end;
-end;
-
-{ 완료 표시(install-complete.txt, 안의 글자는 버전): 설치를 시작할 때 지우고, 모든 파일을 놓고 옛 파일 정리까지 마친 맨 끝에만 쓴다.
-  도중에 멈춘 설치에는 이 표시가 없으므로 앱은 버전 숫자만 맞아도 '업데이트했어요'라고 하지 않고 받은 설치 파일도 지우지 않는다. }
+{ 과거 저장 위치와 사용자 파일을 구분할 신뢰 가능한 이전 해시 목록이 없어 설치 폴더의 알 수 없는 파일은 보존한다. }
 procedure CurStepChanged(CurStep: TSetupStep);
-var
-  Keep: TStringList;
-  ListPath: String;
 begin
   if CurStep = ssInstall then
   begin
@@ -177,21 +143,6 @@ begin
   end;
   if CurStep <> ssPostInstall then
     Exit;
-  ListPath := ExpandConstant('{app}\keep-list.txt');
-  if FileExists(ListPath) then
-  begin
-    Keep := TStringList.Create;
-    try
-      Keep.Sorted := True;
-      Keep.Duplicates := dupIgnore;
-      Keep.CaseSensitive := False;
-      Keep.LoadFromFile(ListPath);
-      if Keep.Count >= 50 then
-        SweepStale(ExpandConstant('{app}\_internal'), '', Keep);
-    finally
-      Keep.Free;
-    end;
-  end;
   SaveStringToFile(ExpandConstant('{app}\install-complete.txt'), '{#MyAppVersion}', False);
   Log('InstallMarker: install-complete.txt written ({#MyAppVersion})');
   RelaunchApp();
