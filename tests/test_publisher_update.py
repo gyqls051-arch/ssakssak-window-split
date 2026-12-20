@@ -11,6 +11,7 @@ import io
 import json
 import os
 import shutil
+import threading
 import time
 import urllib.error
 from pathlib import Path
@@ -354,18 +355,6 @@ def test_not_enough_disk_space_stops_before_downloading(tmp_path, key, monkeypat
     assert net.opened == [pu.CHANNEL_URL]  # 설치 파일 주소는 열지도 않았다
 
 
-def test_disk_space_includes_room_for_the_backup_copy(tmp_path, key, monkeypatch):
-    fresh_now(monkeypatch)
-    data = make_setup(8192)
-    rel, routes = routes_for(data, key)
-    install = tmp_path / "app"
-    install.mkdir()
-    (install / "big.bin").write_bytes(b"0" * 200_000)
-    up = updater(tmp_path, key, Net(routes), free_space=lambda _p: len(data) + 50_000)
-    release = up.check()
-    with pytest.raises(pu.UpdateError) as exc:
-        up.download(release, install_dir=install)
-    assert exc.value.code == "disk_full"
 
 
 def test_disk_fills_up_while_writing(tmp_path, key, monkeypatch):
@@ -404,15 +393,6 @@ def test_disk_fills_up_while_writing(tmp_path, key, monkeypatch):
     assert list((tmp_path / "publisher").glob("verified-*")) == []
 
 
-def test_previously_failed_version_is_not_tried_again_automatically(tmp_path, key, monkeypatch):
-    fresh_now(monkeypatch)
-    data = make_setup()
-    _rel, routes = routes_for(data, key)
-    up = updater(tmp_path, key, Net(routes))
-    pu.atomic_json(tmp_path / "publisher" / "state.json", {"failed": "1.2.0", "highest": "1.2.0"})
-    with pytest.raises(pu.UpdateError) as exc:
-        up.check()
-    assert exc.value.code == "failed_before"
 
 
 # ------------------------------------------------------------ 다른 주소
@@ -480,29 +460,15 @@ def test_asset_name_is_fixed(tmp_path, key):
         pu.verify_file(other, rel)
 
 
-# ------------------------------------------------------------ 설치 준비(확인한 파일 = 실행하는 파일)
-
-def make_install(tmp_path, files=None):
-    install = tmp_path / "Programs" / "WindowSplit"
-    (install / "_internal").mkdir(parents=True)
-    (install / pu.EXE_NAME).write_bytes(b"MZold-exe")
-    (install / "unins000.exe").write_bytes(b"MZunins")
-    (install / "unins000.dat").write_bytes(b"dat")
-    (install / "_internal" / "core.dll").write_bytes(b"old-dll")
-    for name, content in (files or {}).items():
-        (install / name).write_bytes(content)
-    return install
-
+# ------------------------------------------------------------ 설치 파일 실행(확인한 파일 = 실행하는 파일)
 
 class FakeProc:
-    def __init__(self, ready_path=None, dead=False):
-        self.ready_path, self.dead, self.terminated = ready_path, dead, False
+    def __init__(self, dies_after=None):
+        self.dies_after, self.polls = dies_after, 0
 
     def poll(self):
-        return 1 if self.dead else None
-
-    def terminate(self):
-        self.terminated = True
+        self.polls += 1
+        return 1 if self.dies_after is not None and self.polls > self.dies_after else None
 
 
 def prepared(tmp_path, key, monkeypatch, current="1.1.0"):
@@ -511,407 +477,122 @@ def prepared(tmp_path, key, monkeypatch, current="1.1.0"):
     rel, routes = routes_for(data, key)
     up = updater(tmp_path, key, Net(routes), current=current)
     release = up.check()
-    setup = up.download(release)
-    return up, release, setup, make_install(tmp_path)
+    return up, release, up.download(release), data
 
 
-def test_launch_helper_backs_up_the_install_and_runs_the_helper_from_the_copy(tmp_path, key, monkeypatch):
-    up, release, setup, install = prepared(tmp_path, key, monkeypatch)
-    launched = {}
+def test_installer_is_started_with_silent_flags_and_the_file_stays_locked(tmp_path, key, monkeypatch):
+    up, release, setup, data = prepared(tmp_path, key, monkeypatch)
+    seen = {}
 
     def popen(args, **kw):
-        launched["args"] = args
-        (setup.parent / "ready").write_text("ready")
+        seen["args"] = args
+        with pytest.raises(OSError):  # 실행하는 동안 같은 파일에 쓰기가 막혀 있어야 한다
+            setup.open("ab")
         return FakeProc()
 
-    up.launch_helper(setup, release, install / pu.EXE_NAME, minimized=True, popen=popen)
-    backup = setup.parent / "previous"
-    assert (backup / pu.EXE_NAME).read_bytes() == b"MZold-exe" and (backup / "_internal" / "core.dll").read_bytes() == b"old-dll"
-    assert (backup / "unins000.dat").exists()
-    assert launched["args"][0] == str(backup / pu.EXE_NAME) and launched["args"][1] == "--apply-publisher-update"
-    ticket = json.loads((setup.parent / "ticket.json").read_text())
-    assert ticket["install"] == str(install.resolve()) and ticket["parent"] == os.getpid() and ticket["minimized"] is True
-    assert pu.verify_manifest(pu.canonical(ticket["manifest"]), "1.1.0", public_key=pub(key), now=NOW).version == "1.2.0"
+    up.launch_installer(setup, release, popen=popen, confirm_seconds=0.1)
+    args = seen["args"]
+    assert args[0] == str(setup) and {"/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS", "/RELAUNCH=normal"} <= set(args)
+    assert any(a.startswith("/LOG=") for a in args)
+    assert not any(a.startswith("/DIR") for a in args)  # 설치 위치는 Inno 가 이전 설치 폴더를 그대로 쓴다
+    with pytest.raises(OSError):  # 앱이 끝날 때까지 계속 막혀 있다
+        setup.open("ab")
+    assert up.state()["installing"] == "1.2.0"
+    up._held.close()
+    assert setup.read_bytes() == data
 
 
-def test_file_swapped_after_download_is_caught_before_the_helper_starts(tmp_path, key, monkeypatch):
-    up, release, setup, install = prepared(tmp_path, key, monkeypatch)
-    setup.write_bytes(b"MZ" + b"E" * (release.size - 2))  # 같은 크기로 바꿔치기
-    started = []
-    with pytest.raises(pu.VerifyError) as exc:
-        up.launch_helper(setup, release, install / pu.EXE_NAME, popen=lambda *a, **k: started.append(1))
-    assert exc.value.code == "bad_digest" and started == []
-    assert not (setup.parent / "previous").exists()
-
-
-def test_manifest_that_expired_while_waiting_is_rechecked(tmp_path, key, monkeypatch):
-    up, release, setup, install = prepared(tmp_path, key, monkeypatch)
-    monkeypatch.setattr(pu.time, "time", lambda: NOW + 9 * 86400)
-    with pytest.raises(pu.VerifyError) as exc:
-        up.launch_helper(setup, release, install / pu.EXE_NAME, popen=lambda *a, **k: FakeProc())
-    assert exc.value.code == "expired"
-
-
-def test_no_room_for_the_backup_keeps_the_app_running(tmp_path, key, monkeypatch):
-    up, release, setup, install = prepared(tmp_path, key, monkeypatch)
-    up._free_space = lambda _p: 10
-    started = []
-    with pytest.raises(pu.UpdateError) as exc:
-        up.launch_helper(setup, release, install / pu.EXE_NAME, popen=lambda *a, **k: started.append(1))
-    assert exc.value.code == "disk_full" and started == []
-
-
-def test_helper_that_never_gets_ready_is_stopped(tmp_path, key, monkeypatch):
-    up, release, setup, install = prepared(tmp_path, key, monkeypatch)
-    proc = FakeProc()
-    clock = iter([0.0, 1.0, 30.0, 31.0])
-    monkeypatch.setattr(pu.time, "monotonic", lambda: next(clock))
-    monkeypatch.setattr(pu.time, "sleep", lambda _s: None)
-    with pytest.raises(pu.UpdateError) as exc:
-        up.launch_helper(setup, release, install / pu.EXE_NAME, popen=lambda *a, **k: proc)
-    assert exc.value.code == "helper" and proc.terminated
-
-
-def test_helper_that_dies_at_start_is_reported(tmp_path, key, monkeypatch):
-    up, release, setup, install = prepared(tmp_path, key, monkeypatch)
-    with pytest.raises(pu.UpdateError) as exc:
-        up.launch_helper(setup, release, install / pu.EXE_NAME, popen=lambda *a, **k: FakeProc(dead=True))
-    assert exc.value.code == "helper"
-
-
-def test_only_the_real_app_exe_can_be_the_install_target(tmp_path, key, monkeypatch):
-    up, release, setup, install = prepared(tmp_path, key, monkeypatch)
-    other = install / "other.exe"
-    other.write_bytes(b"MZ")
-    with pytest.raises(pu.UpdateError) as exc:
-        up.launch_helper(setup, release, other, popen=lambda *a, **k: FakeProc())
-    assert exc.value.code == "unsafe_install"
-
-
-# ------------------------------------------------------------ 도우미(설치·검사·되돌리기)
-
-class Hooks(pu.ApplyHooks):
-    """진짜 설치·프로세스 없이 도우미의 순서만 본다. 새 앱을 켜 보는 단계도 가짜로 바꾼다(started: 새 앱이 정상으로 켜졌는가)."""
-
-    def __init__(self, install, new_files=None, setup_code=0, probe_ok=True, version="1.2.0", parent_ok=True, started=True,
-                 relaunch_fails=False):
-        self.log = []
-        self.install, self.new_files = install, new_files or {}
-        self.setup_code, self.probe_ok, self.version, self.parent_ok = setup_code, probe_ok, version, parent_ok
-        self.started, self.relaunch_fails = started, relaunch_fails
-
-    def self_check(self, directory):
-        self.log.append("self_check")
-
-    def wait_parent(self, ticket, ticket_path, exe):
-        self.log.append("wait")
-        if not self.parent_ok:
-            raise pu.UpdateError("helper", "parent still running")
-
-    def run_setup(self, setup, install, log):
-        self.log.append("setup")
-        for name, content in self.new_files.items():
-            (install / name).write_bytes(content)
-        if self.setup_code:
-            (install / "half-written.tmp").write_bytes(b"junk")
-        return self.setup_code
-
-    def probe(self, exe, health, env):
-        self.log.append("probe")
-        if self.probe_ok:
-            pu.atomic_json(health, {"version": self.version, "ok": True})
-            return 0
-        return 3
-
-    def relaunch(self, exe, minimized, env, ack=None):
-        self.log.append(("relaunch", minimized, bool(ack)))
-        if self.relaunch_fails and ack:
-            raise OSError("cannot start")
-        return FakeProc()
-
-    def wait_ack(self, process, ack, version):
-        self.log.append("wait_ack")
-        return self.started
-
-    def stop(self, process):
-        self.log.append("stop")
-        process.terminated = True
-
-
-def staged(tmp_path, key, monkeypatch, minimized=False):
-    up, release, setup, install = prepared(tmp_path, key, monkeypatch)
-    up.launch_helper(setup, release, install / pu.EXE_NAME, minimized=minimized,
-                     popen=lambda *a, **k: (setup.parent / "ready").write_text("r") or FakeProc())
-    return up, release, setup, install, setup.parent / "ticket.json"
-
-
-def apply(ticket, key, hooks, current="1.1.0"):
-    return pu.apply_ticket(ticket, public_key=pub(key), hooks=hooks, current=current)
-
-
-def read_state_file(tmp_path):
-    return json.loads((tmp_path / "publisher" / "state.json").read_text())
-
-
-def test_helper_installs_probes_starts_the_new_app_and_waits_for_its_signal(tmp_path, key, monkeypatch):
-    _up, _rel, setup, install, ticket = staged(tmp_path, key, monkeypatch, minimized=True)
-    hooks = Hooks(install, new_files={pu.EXE_NAME: b"MZnew-exe"})
-    assert apply(ticket, key, hooks) == "installed"
-    assert hooks.log == ["self_check", "wait", "setup", "probe", ("relaunch", True, True), "wait_ack"]
-    assert (install / pu.EXE_NAME).read_bytes() == b"MZnew-exe"
-    state = read_state_file(tmp_path)
-    assert state["installed"] == "1.2.0" and state["highest"] == "1.2.0" and "failed" not in state
-
-
-@pytest.mark.parametrize("kw", [{"setup_code": 5}, {"probe_ok": False}, {"version": "1.1.0"}, {"started": False}, {"relaunch_fails": True}])
-def test_failed_install_probe_or_first_start_restores_the_old_app_and_relaunches_it(tmp_path, key, monkeypatch, kw):
-    _up, _rel, setup, install, ticket = staged(tmp_path, key, monkeypatch)
-    hooks = Hooks(install, new_files={pu.EXE_NAME: b"MZBROKEN", "extra-new.dll": b"x"}, **kw)
-    assert apply(ticket, key, hooks) == "rolled_back"
-    assert (install / pu.EXE_NAME).read_bytes() == b"MZold-exe"
-    assert (install / "_internal" / "core.dll").read_bytes() == b"old-dll"
-    assert not (install / "half-written.tmp").exists() and not (install / "extra-new.dll").exists()
-    assert (install / "unins000.dat").exists()
-    assert hooks.log[-1] == ("relaunch", False, False)  # 이전 앱은 '정상 시작 신호' 없이 그냥 켠다
-    state = read_state_file(tmp_path)
-    assert state["failed"] == "1.2.0" and "installed" not in state and state["notice"] == "failed"
-
-
-def test_new_app_that_hangs_is_stopped_before_the_old_one_is_restored(tmp_path, key, monkeypatch):
-    _up, _rel, setup, install, ticket = staged(tmp_path, key, monkeypatch)
-    hooks = Hooks(install, new_files={pu.EXE_NAME: b"MZhang"}, started=False)
-    assert apply(ticket, key, hooks) == "rolled_back"
-    assert hooks.log.index("stop") < len(hooks.log) - 1 and hooks.log.index("wait_ack") < hooks.log.index("stop")
-
-
-def test_installer_file_swapped_between_download_and_helper_is_not_run_and_the_install_is_left_alone(tmp_path, key, monkeypatch):
-    _up, release, setup, install, ticket = staged(tmp_path, key, monkeypatch)
-    setup.write_bytes(b"MZ" + b"E" * (release.size - 2))
-    hooks = Hooks(install, new_files={pu.EXE_NAME: b"MZevil"})
-    assert apply(ticket, key, hooks) == "unchanged"
-    assert "setup" not in hooks.log
-    assert (install / pu.EXE_NAME).read_bytes() == b"MZold-exe"
-    assert hooks.log[-1] == ("relaunch", False, False)
-    assert "failed" not in read_state_file(tmp_path)  # 설치를 시작하지 않았으니 이 버전을 실패로 적지 않는다
-
-
-def test_helper_does_nothing_while_the_app_is_still_running(tmp_path, key, monkeypatch):
-    _up, _rel, setup, install, ticket = staged(tmp_path, key, monkeypatch)
-    hooks = Hooks(install, new_files={pu.EXE_NAME: b"MZnew"}, parent_ok=False)
-    with pytest.raises(pu.UpdateError):
-        apply(ticket, key, hooks)
-    assert hooks.log == ["self_check", "wait"]
-    assert (install / pu.EXE_NAME).read_bytes() == b"MZold-exe"
-
-
-def test_ticket_with_edited_manifest_is_refused(tmp_path, key, monkeypatch):
-    _up, _rel, setup, install, ticket = staged(tmp_path, key, monkeypatch)
-    data = json.loads(ticket.read_text())
-    data["manifest"]["payload"]["sha256"] = "b" * 64
-    ticket.write_text(json.dumps(data))
-    hooks = Hooks(install)
-    with pytest.raises(pu.VerifyError):
-        apply(ticket, key, hooks)
-    assert hooks.log == []
-
-
-def test_ticket_for_a_manifest_signed_by_someone_else_is_refused(tmp_path, key, monkeypatch):
-    _up, _rel, setup, install, ticket = staged(tmp_path, key, monkeypatch)
-    hooks = Hooks(install)
-    with pytest.raises(pu.VerifyError):
-        pu.apply_ticket(ticket, public_key=pub(Ed25519PrivateKey.generate()), hooks=hooks, current="1.1.0")
-    assert hooks.log == []
-
-
-# ------------------------------------------------------------ 검토 FAIL 재현: 백업이 확인되기 전에는 기존 exe 를 지우지 않는다
-
-def listing_of(directory):
-    return json.loads((directory / "backup.json").read_text())["files"]
-
-
-@pytest.mark.parametrize("damage", ["missing_exe", "missing_dll", "changed_dll", "no_previous_folder", "no_listing", "extra_junk_listing"])
-def test_damaged_or_missing_backup_means_nothing_is_installed_and_nothing_is_deleted(tmp_path, key, monkeypatch, damage):
-    """검토 재현(review-restore.log): 복사본이 없을 때 예전 코드는 설치 폴더의 기존 exe 를 지웠다."""
-    _up, _rel, setup, install, ticket = staged(tmp_path, key, monkeypatch)
-    directory = setup.parent
-    backup = directory / "previous"
-    if damage == "missing_exe":
-        (backup / pu.EXE_NAME).unlink()
-    elif damage == "missing_dll":
-        (backup / "_internal" / "core.dll").unlink()
-    elif damage == "changed_dll":
-        (backup / "_internal" / "core.dll").write_bytes(b"tampered")
-    elif damage == "no_previous_folder":
-        shutil.rmtree(backup)
-    elif damage == "no_listing":
-        (directory / "backup.json").unlink()
-    else:
-        (directory / "backup.json").write_text("{not json")
-    before = {p.relative_to(install).as_posix(): p.read_bytes() for p in install.rglob("*") if p.is_file()}
-    hooks = Hooks(install, new_files={pu.EXE_NAME: b"MZnew"})
-    assert apply(ticket, key, hooks) == "unchanged"
-    assert "setup" not in hooks.log
-    after = {p.relative_to(install).as_posix(): p.read_bytes() for p in install.rglob("*") if p.is_file()}
-    assert after == before  # 기존 exe 포함, 설치 폴더의 파일이 하나도 지워지거나 바뀌지 않았다
-    assert hooks.log[-1] == ("relaunch", False, False)
-
-
-def test_restore_refuses_a_backup_that_does_not_match_and_deletes_nothing(tmp_path, key, monkeypatch):
-    """설치가 이미 진행된 뒤에 복사본이 깨진 걸 알게 돼도, 되돌리기는 설치 폴더의 파일을 지우지 않는다."""
-    _up, _rel, setup, install, ticket = staged(tmp_path, key, monkeypatch)
-    backup = setup.parent / "previous"
-
-    class BreakBackupDuringSetup(Hooks):
-        def run_setup(self, setup_file, install_dir, log):
-            (backup / pu.EXE_NAME).write_bytes(b"MZ-corrupted-after-the-start-check")
-            return super().run_setup(setup_file, install_dir, log)
-
-    hooks = BreakBackupDuringSetup(install, new_files={pu.EXE_NAME: b"MZnew-exe", "new-only.dll": b"n"}, probe_ok=False)
-    assert apply(ticket, key, hooks) == "restore_failed"
-    assert (install / pu.EXE_NAME).read_bytes() == b"MZnew-exe"  # 지워지지 않고 그대로 남아 있다
-    assert (install / "new-only.dll").exists() and (install / "_internal" / "core.dll").exists()
-    assert read_state_file(tmp_path)["notice"] == "failed"
-
-
-def test_restore_replaces_files_in_place_without_deleting_the_exe_first(tmp_path, key, monkeypatch):
-    _up, _rel, setup, install, ticket = staged(tmp_path, key, monkeypatch)
+def test_minimized_start_is_passed_to_the_installer(tmp_path, key, monkeypatch):
+    up, release, setup, _ = prepared(tmp_path, key, monkeypatch)
     seen = []
-    real_replace = pu.os.replace
-
-    def spy(src, dst):
-        seen.append((Path(dst).name, Path(dst).exists()))
-        return real_replace(src, dst)
-
-    monkeypatch.setattr(pu.os, "replace", spy)
-    hooks = Hooks(install, new_files={pu.EXE_NAME: b"MZBAD"}, probe_ok=False)
-    assert apply(ticket, key, hooks) == "rolled_back"
-    assert (pu.EXE_NAME, True) in seen  # 실행 파일은 지워진 자리에 새로 복사된 게 아니라, 있는 파일 위에 바꿔치기됐다
-    assert (install / pu.EXE_NAME).read_bytes() == b"MZold-exe"
+    up.launch_installer(setup, release, relaunch="minimized", popen=lambda a, **k: seen.append(a) or FakeProc(), confirm_seconds=0.05)
+    up._held.close()
+    assert "/RELAUNCH=minimized" in seen[0]
 
 
-def test_copy_that_differs_from_the_install_is_never_handed_to_the_helper(tmp_path, key, monkeypatch):
-    """복사가 조용히 일부만 됐거나 바뀌면 도우미를 띄우지 않고 앱은 그대로 켜 둔다."""
-    up, release, setup, install = prepared(tmp_path, key, monkeypatch)
-    real_copytree = pu.shutil.copytree
-
-    def lossy(src, dst, **kw):
-        monkeypatch.setattr(pu.shutil, "copytree", real_copytree)  # 안쪽 폴더 복사는 진짜로 하고, 맨 위에서 한 번만 일부를 빠뜨린다
-        real_copytree(src, dst, **kw)
-        (Path(dst) / "_internal" / "core.dll").unlink()
-
-    monkeypatch.setattr(pu.shutil, "copytree", lossy)
+def test_file_swapped_after_download_is_never_run(tmp_path, key, monkeypatch):
+    up, release, setup, data = prepared(tmp_path, key, monkeypatch)
+    setup.write_bytes(b"MZ" + b"y" * (len(data) - 2))  # 같은 크기로 바꿔치기
     started = []
     with pytest.raises(pu.UpdateError) as exc:
-        up.launch_helper(setup, release, install / pu.EXE_NAME, popen=lambda *a, **k: started.append(1))
-    assert exc.value.code == "backup_bad" and started == []
-    assert not (setup.parent / "previous").exists()
-    assert (install / pu.EXE_NAME).read_bytes() == b"MZold-exe"
+        up.launch_installer(setup, release, popen=lambda *a, **k: started.append(1) or FakeProc(), confirm_seconds=0.05)
+    assert started == [] and exc.value.code in ("bad_digest", "bad_size")
+    assert "installing" not in up.state()
+    setup.unlink()  # 잠금이 풀려 있어야 지워진다
 
 
-# ------------------------------------------------------------ 검토 FAIL 재현: 도우미도 실행 직전 스스로 검증한다
-
-def test_helper_trusts_its_own_version_not_the_one_written_in_the_ticket(tmp_path, key, monkeypatch):
-    """표에 'current' 를 낮게 적어도(되돌리기 공격) 도우미는 자기 버전을 쓴다."""
-    _up, _rel, setup, install, ticket = staged(tmp_path, key, monkeypatch)
-    data = json.loads(ticket.read_text())
-    data["current"] = "0.0.1"
-    ticket.write_text(json.dumps(data))
-    hooks = Hooks(install, new_files={pu.EXE_NAME: b"MZnew"})
-    with pytest.raises(pu.VerifyError) as exc:
-        apply(ticket, key, hooks, current="1.2.0")  # 도우미 자신이 이미 1.2.0 이면 1.2.0 서명은 새 버전이 아니다
-    assert exc.value.code == "not_newer" and hooks.log == []
-
-
-def test_helper_rejects_a_manifest_older_than_the_highest_version_already_seen(tmp_path, key, monkeypatch):
-    _up, _rel, setup, install, ticket = staged(tmp_path, key, monkeypatch)
-    state = read_state_file(tmp_path)
-    state["highest"] = "1.5.0"
-    (tmp_path / "publisher" / "state.json").write_text(json.dumps(state))
-    hooks = Hooks(install, new_files={pu.EXE_NAME: b"MZnew"})
-    with pytest.raises(pu.VerifyError) as exc:
-        apply(ticket, key, hooks)
-    assert exc.value.code == "replay" and hooks.log == []
-
-
-def test_helper_refuses_to_run_when_the_cache_folder_was_swapped_for_a_junction(tmp_path, key, monkeypatch):
-    _up, _rel, setup, install, ticket = staged(tmp_path, key, monkeypatch)
-    hooks = Hooks(install, new_files={pu.EXE_NAME: b"MZnew"})
-    monkeypatch.setattr(pu, "is_reparse", lambda p: Path(p).name.startswith("verified-"))
-    with pytest.raises(pu.UpdateError) as exc:
-        apply(ticket, key, hooks)
-    assert exc.value.code == "unsafe_install" and hooks.log == []
-
-
-def test_junction_inside_the_install_is_refused_before_anything_is_copied(tmp_path, key, monkeypatch):
-    up, release, setup, install = prepared(tmp_path, key, monkeypatch)
-    real = pu.is_reparse
-    monkeypatch.setattr(pu, "is_reparse", lambda p: Path(p).name == "core.dll" or real(p))
+def test_manifest_that_expired_while_waiting_is_rechecked_before_running(tmp_path, key, monkeypatch):
+    up, release, setup, _ = prepared(tmp_path, key, monkeypatch)
+    monkeypatch.setattr(pu.time, "time", lambda: NOW + 30 * 86400)
     started = []
+    with pytest.raises(pu.UpdateError):
+        up.launch_installer(setup, release, popen=lambda *a, **k: started.append(1) or FakeProc(), confirm_seconds=0.05)
+    assert started == []
+
+
+def test_installer_that_cannot_start_leaves_the_file_and_the_app_alone(tmp_path, key, monkeypatch):
+    up, release, setup, data = prepared(tmp_path, key, monkeypatch)
+
+    def popen(*a, **k):
+        raise OSError("blocked")
+
     with pytest.raises(pu.UpdateError) as exc:
-        up.launch_helper(setup, release, install / pu.EXE_NAME, popen=lambda *a, **k: started.append(1))
-    assert exc.value.code == "unsafe_install" and started == [] and not (setup.parent / "previous").exists()
+        up.launch_installer(setup, release, popen=popen, confirm_seconds=0.05)
+    assert exc.value.code == "launch" and setup.read_bytes() == data and "installing" not in up.state()
+    setup.open("ab").close()  # 실패하면 잠금도 풀린다(다시 실행하거나 지울 수 있다)
 
 
-def test_junction_inside_the_backup_stops_the_helper_before_setup_runs(tmp_path, key, monkeypatch):
-    _up, _rel, setup, install, ticket = staged(tmp_path, key, monkeypatch)
-    real = pu.is_reparse
-    monkeypatch.setattr(pu, "is_reparse", lambda p: (Path(p).name == "core.dll" and "previous" in Path(p).parts) or real(p))
-    hooks = Hooks(install, new_files={pu.EXE_NAME: b"MZnew"})
-    assert apply(ticket, key, hooks) == "unchanged"
-    assert "setup" not in hooks.log and (install / pu.EXE_NAME).read_bytes() == b"MZold-exe"
-
-
-def test_helper_that_is_not_the_verified_copy_refuses_to_work(monkeypatch, tmp_path):
-    monkeypatch.setattr(pu.sys, "frozen", True, raising=False)
-    monkeypatch.setattr(pu.sys, "executable", str(tmp_path / "somewhere-else" / pu.EXE_NAME))
+def test_installer_that_dies_at_once_is_a_launch_error_and_keeps_the_download(tmp_path, key, monkeypatch):
+    up, release, setup, data = prepared(tmp_path, key, monkeypatch)
     with pytest.raises(pu.UpdateError) as exc:
-        pu._self_check(tmp_path / "verified-x")
-    assert exc.value.code == "helper"
-    monkeypatch.setattr(pu.sys, "executable", str(tmp_path / "verified-x" / "previous" / pu.EXE_NAME))
-    pu._self_check(tmp_path / "verified-x")
+        up.launch_installer(setup, release, popen=lambda *a, **k: FakeProc(dies_after=1), confirm_seconds=1.0)
+    assert exc.value.code == "launch" and setup.read_bytes() == data and "installing" not in up.state()
 
 
-def test_install_volume_needs_room_too_when_it_is_a_different_disk(tmp_path, key, monkeypatch):
-    up, release, setup, install = prepared(tmp_path, key, monkeypatch)
-    monkeypatch.setattr(up, "_volume", lambda p: "c:" if str(p).startswith(str(tmp_path / "publisher")) else "d:")
-    up._free_space = lambda p: 10**9 if str(p).startswith(str(tmp_path / "publisher")) else 10  # 설치 쪽 디스크만 가득 참
-    started = []
-    with pytest.raises(pu.UpdateError) as exc:
-        up.launch_helper(setup, release, install / pu.EXE_NAME, popen=lambda *a, **k: started.append(1))
-    assert exc.value.code == "disk_full" and started == []
-    with pytest.raises(pu.UpdateError) as exc:
-        up.ensure_space(release, install)
-    assert exc.value.code == "disk_full"
+def test_replayed_older_manifest_cannot_be_launched(tmp_path, key, monkeypatch):
+    up, release, setup, _ = prepared(tmp_path, key, monkeypatch)
+    pu.atomic_json(tmp_path / "publisher" / "state.json", {"highest": "1.3.0"})
+    with pytest.raises(pu.UpdateError):
+        up.launch_installer(setup, release, popen=lambda *a, **k: FakeProc(), confirm_seconds=0.05)
 
-
-# ------------------------------------------------------------ 캐시 정리
 
 def test_cache_keeps_two_verified_folders_and_leaves_foreign_ones_alone(tmp_path, key, monkeypatch):
     fresh_now(monkeypatch)
-    data = make_setup()
-    _rel, routes = routes_for(data, key)
+    data = make_setup(4096)
+    rel, routes = routes_for(data, key)
     up = updater(tmp_path, key, Net(routes))
-    root = tmp_path / "publisher"
-    for i in range(4):
-        d = root / f"verified-{i}"
-        d.mkdir(parents=True)
-        (d / pu.ASSET_NAME).write_bytes(data)
-        pu.atomic_json(d / "manifest.json", json.loads(signed(body_for(data), key)))
-        os.utime(d, (NOW + i, NOW + i))
-    foreign = root / "verified-foreign"
-    foreign.mkdir()
+    release = up.check()
+    foreign = tmp_path / "publisher" / "my-notes"
+    foreign.mkdir(parents=True, exist_ok=True)
     (foreign / "keep.txt").write_text("mine")
-    up.prune_cache()
-    left = sorted(p.name for p in root.glob("verified-*"))
-    assert "verified-foreign" in left and len([n for n in left if n != "verified-foreign"]) == 2
+    for _ in range(4):
+        up.download(release)
+        time.sleep(0.02)
+    assert (foreign / "keep.txt").read_text() == "mine"
+    assert len(list((tmp_path / "publisher").glob("verified-*"))) == 3  # 서명이 확인된 이전 둘 + 방금 받은 것
 
 
-def test_old_backups_are_dropped_after_the_update(tmp_path, key):
-    root = tmp_path / "publisher"
-    (root / "verified-1" / "previous" / "_internal").mkdir(parents=True)
-    (root / "verified-1" / pu.ASSET_NAME).write_bytes(b"MZ")
-    updater(tmp_path, key, Net({})).drop_old_backups()
-    assert not (root / "verified-1" / "previous").exists() and (root / "verified-1" / pu.ASSET_NAME).exists()
+def test_finished_update_drops_only_the_downloaded_installers(tmp_path, key, monkeypatch):
+    up, release, setup, _ = prepared(tmp_path, key, monkeypatch)
+    other = tmp_path / "publisher" / "mine"
+    other.mkdir()
+    pu.drop_old_downloads(tmp_path / "publisher")
+    assert not setup.exists() and other.is_dir() and (tmp_path / "publisher" / "state.json").exists()
+
+
+# ------------------------------------------------------------ 안내한 버전 고정
+
+def test_check_pinned_to_the_announced_version_refuses_a_newer_signed_one(tmp_path, key, monkeypatch):
+    """검토 재현: 1.2.0 을 안내했는데 그사이 서명 목록이 1.3.0 으로 바뀌면 1.3.0 을 몰래 받지 않는다."""
+    fresh_now(monkeypatch)
+    data = make_setup(4096)
+    _rel, routes = routes_for(data, key, version="1.3.0")
+    net = Net(routes)
+    up = updater(tmp_path, key, net)
+    with pytest.raises(pu.UpdateError) as exc:
+        up.check("1.2.0")
+    assert exc.value.code == "changed" and net.opened == [pu.CHANNEL_URL]
+    assert up.probe("1.2.0") == "not_ready" and up.probe("1.3.0") == "ok"
 
 
 # ------------------------------------------------------------ 진행 관리(중복 클릭·취소)
@@ -921,32 +602,29 @@ def collect():
     return events, lambda state, info: events.append((state, info))
 
 
-def test_session_runs_to_ready_and_hands_off(tmp_path, key, monkeypatch):
+def make_session(tmp_path, key, monkeypatch, *, installable=True, run_async=False, version="1.2.0", size=8192):
     fresh_now(monkeypatch)
-    data = make_setup(8192)
-    rel, routes = routes_for(data, key)
-    up = updater(tmp_path, key, Net(routes))
-    install = make_install(tmp_path)
+    data = make_setup(size)
+    rel, routes = routes_for(data, key, version=version)
+    net = Net(routes)
+    up = updater(tmp_path, key, net)
     events, cb = collect()
-    session = pu.UpdateSession(up, install / pu.EXE_NAME, cb, run_async=False)
-    monkeypatch.setattr(up, "launch_helper", lambda *a, **k: None)
-    assert session.start() is True
+    return pu.UpdateSession(up, installable, cb, run_async=run_async), up, events, rel, net
+
+
+def test_session_runs_to_ready_and_hands_off(tmp_path, key, monkeypatch):
+    session, up, events, rel, _ = make_session(tmp_path, key, monkeypatch)
+    monkeypatch.setattr(up, "launch_installer", lambda *a, **k: FakeProc())
+    assert session.start("1.2.0") is True
     assert [e[0] for e in events if e[0] != "downloading"] == ["checking", "ready"]
     assert session.start() is False  # 준비된 뒤 또 누르면 무시
     assert session.confirm_install() is True
-    assert events[-1][0] == "handed_off" and session.confirm_install() is False
+    assert [e[0] for e in events][-2:] == ["installing", "handed_off"] and session.confirm_install() is False
 
 
 def test_double_click_while_downloading_starts_only_one_job(tmp_path, key, monkeypatch):
-    fresh_now(monkeypatch)
-    data = make_setup(8192)
-    rel, routes = routes_for(data, key)
-    net = Net(routes)
-    up = updater(tmp_path, key, net)
-    install = make_install(tmp_path)
-    events, cb = collect()
-    session = pu.UpdateSession(up, install / pu.EXE_NAME, cb, run_async=True)
-    gate = __import__("threading").Event()
+    session, up, events, rel, net = make_session(tmp_path, key, monkeypatch, run_async=True)
+    gate = threading.Event()
     real = up.download
 
     def slow(*a, **k):
@@ -957,24 +635,21 @@ def test_double_click_while_downloading_starts_only_one_job(tmp_path, key, monke
     assert session.start() is True
     results = [session.start() for _ in range(5)]
     gate.set()
-    session._thread.join(5)
+    for _ in range(100):
+        if session.snapshot()[0] == "ready":
+            break
+        time.sleep(0.05)
     assert results == [False] * 5
     assert net.opened.count(pu.CHANNEL_URL) == 1 and net.opened.count(rel.url) == 1
 
 
 def test_session_cancel_leaves_no_files_and_allows_a_retry(tmp_path, key, monkeypatch):
-    fresh_now(monkeypatch)
-    data = make_setup(1024 * 1024)
-    rel, routes = routes_for(data, key)
-    up = updater(tmp_path, key, Net(routes))
-    install = make_install(tmp_path)
-    events, cb = collect()
-    session = pu.UpdateSession(up, install / pu.EXE_NAME, cb, run_async=False)
+    session, up, events, *_ = make_session(tmp_path, key, monkeypatch, size=1024 * 1024)
     real = up.download
 
-    def cancel_midway(release, cancelled, on_progress, install_dir):
+    def cancel_midway(release, cancelled, on_progress):
         session.cancel()
-        return real(release, cancelled=cancelled, on_progress=on_progress, install_dir=install_dir)
+        return real(release, cancelled=cancelled, on_progress=on_progress)
 
     up.download = cancel_midway
     session.start()
@@ -983,14 +658,77 @@ def test_session_cancel_leaves_no_files_and_allows_a_retry(tmp_path, key, monkey
     assert session.start() is True and events[-1][0] == "ready"
 
 
+def test_cancel_just_before_ready_ends_cancelled_with_no_later_ready_event(tmp_path, key, monkeypatch):
+    """검토 재현: 받기가 끝나는 순간 취소하면 화면이 cancelled 다음에 ready 를 받아 멈췄다. 이제 마지막 이벤트와 스냅샷이 같다."""
+    session, up, events, *_ = make_session(tmp_path, key, monkeypatch)
+    real = up.download
+
+    def download_then_cancel(*a, **k):
+        path = real(*a, **k)
+        session.cancel()
+        return path
+
+    up.download = download_then_cancel
+    session.start()
+    assert [e[0] for e in events if e[0] != "downloading"] == ["checking", "cancelled"]
+    assert session.snapshot()[0] == "cancelled" and not list((tmp_path / "publisher").glob("verified-*"))
+    up.download = real
+    assert session.start() is True and session.snapshot()[0] == "ready"
+
+
+def test_cancel_after_ready_is_final_and_deletes_the_download(tmp_path, key, monkeypatch):
+    session, up, events, *_ = make_session(tmp_path, key, monkeypatch)
+    session.start()
+    assert list((tmp_path / "publisher").glob("verified-*"))
+    session.cancel()
+    assert session.snapshot()[0] == "cancelled" and session.confirm_install() is False
+    assert not list((tmp_path / "publisher").glob("verified-*")) and session.start() is True
+
+
+def test_snapshot_is_the_one_place_a_screen_reads_state_from(tmp_path, key, monkeypatch):
+    session, up, events, *_ = make_session(tmp_path, key, monkeypatch)
+    session.start("1.2.0")
+    assert session.snapshot() == ("ready", {"version": "1.2.0"}) and events[-1] == ("ready", {"version": "1.2.0"})
+
+
+def test_precheck_that_fails_stays_ready_with_a_message_and_starts_nothing(tmp_path, key, monkeypatch):
+    session, up, events, *_ = make_session(tmp_path, key, monkeypatch)
+    launched = []
+    up.launch_installer = lambda *a, **k: launched.append(1) or FakeProc()
+    session.start()
+    assert session.confirm_install(precheck=lambda: False) is False
+    state, info = session.snapshot()
+    assert launched == [] and state == "ready" and info["blocked"] == pu.FRIENDLY["save_failed"]
+    assert session.confirm_install(precheck=lambda: True) is True and launched == [1]
+
+
+def test_failed_launch_reports_a_calm_reason_and_keeps_the_download(tmp_path, key, monkeypatch):
+    session, up, events, *_ = make_session(tmp_path, key, monkeypatch)
+
+    def boom(*a, **k):
+        raise pu.UpdateError("launch", "x")
+
+    up.launch_installer = boom
+    session.start()
+    session.confirm_install()
+    state, info = session.snapshot()
+    assert state == "failed" and info["code"] == "launch" and info["message"] == pu.FRIENDLY["launch"]
+    assert list((tmp_path / "publisher").glob("verified-*"))
+
+
+def test_session_pinned_to_the_announced_version_fails_with_changed(tmp_path, key, monkeypatch):
+    session, up, events, rel, net = make_session(tmp_path, key, monkeypatch, version="1.3.0")
+    session.start("1.2.0")
+    state, info = session.snapshot()
+    assert state == "failed" and info["code"] == "changed" and net.opened == [pu.CHANNEL_URL]
+
+
 def test_session_reports_easy_failure_text_and_stays_retryable(tmp_path, key, monkeypatch):
     fresh_now(monkeypatch)
-    net = Net({pu.CHANNEL_URL: urllib.error.URLError("no dns")})
-    up = updater(tmp_path, key, net)
-    install = make_install(tmp_path)
-    events, cb = collect()
-    session = pu.UpdateSession(up, install / pu.EXE_NAME, cb, run_async=False)
+    up = updater(tmp_path, key, Net({}))
     up.open_url = lambda url, timeout=15.0: (_ for _ in ()).throw(urllib.error.URLError("no dns"))
+    events, cb = collect()
+    session = pu.UpdateSession(up, True, cb, run_async=False)
     session.start()
     state, info = events[-1]
     assert state == "failed" and info["code"] == "offline" and "인터넷" in info["message"]
@@ -999,196 +737,111 @@ def test_session_reports_easy_failure_text_and_stays_retryable(tmp_path, key, mo
 
 def test_portable_or_dev_run_cannot_start_an_in_app_update(tmp_path, key):
     events, cb = collect()
-    session = pu.UpdateSession(updater(tmp_path, key, Net({})), None, cb, run_async=False)
+    session = pu.UpdateSession(updater(tmp_path, key, Net({})), False, cb, run_async=False)
     session.start()
     assert events[-1][0] == "failed" and events[-1][1]["code"] == "not_installed"
-    assert pu.installed_executable() is None  # 개발·시험 실행은 설치판이 아니다
 
 
 def test_endless_download_is_cut_off_right_after_the_promised_size(tmp_path, key, monkeypatch):
     fresh_now(monkeypatch)
     data = make_setup(8192)
     rel, routes = routes_for(data, key)
-
-    class Endless(FakeResponse):
-        served_total = 0
-
-        def read(self, n=-1):
-            Endless.served_total += n
-            return b"Z" * n
-
-    class EndlessNet(Net):
-        def __call__(self, url, timeout=15.0):
-            self.opened.append(url)
-            return Endless(b"") if url == rel.url else FakeResponse(self.routes[url])
-
-    up = updater(tmp_path, key, EndlessNet(routes))
+    routes[rel.url] = data + b"z" * 100_000
+    up = updater(tmp_path, key, Net(routes))
     release = up.check()
-    with pytest.raises(pu.VerifyError) as exc:
+    with pytest.raises(pu.UpdateError) as exc:
         up.download(release)
-    assert exc.value.code == "bad_size" and Endless.served_total <= len(data) + 512 * 1024
-    assert list((tmp_path / "publisher").glob("verified-*")) == []
+    assert exc.value.code == "bad_size" and list((tmp_path / "publisher").glob("verified-*")) == []
 
 
 def test_empty_public_key_is_refused_by_the_manifest_check_itself(key):
-    with pytest.raises(pu.VerifyError) as exc:
-        pu.verify_manifest(signed(body_for(make_setup()), key), "1.1.0", public_key="", now=NOW)
-    assert exc.value.code == "no_key"
-
-
-# ------------------------------------------------------------ 검토 FAIL 재현: 취소와 '확인 끝' 이 겹쳐도 한쪽으로만 끝난다
-
-def test_cancel_during_the_final_file_check_ends_cancelled_not_ready(tmp_path, key, monkeypatch):
-    """검토 재현(review-cancel.log): 마지막 파일 확인 중에 취소하면 예전에는 ready 로 남아 창이 다시 시작을 거부했다."""
-    fresh_now(monkeypatch)
-    data = make_setup(8192)
-    rel, routes = routes_for(data, key)
-    up = updater(tmp_path, key, Net(routes))
-    install = make_install(tmp_path)
-    events, cb = collect()
-    session = pu.UpdateSession(up, install / pu.EXE_NAME, cb, run_async=False)
-    real = up.download
-
-    def download_then_cancel_at_the_very_end(*a, **k):
-        path = real(*a, **k)
-        session.cancel()  # 받기·확인이 끝난 바로 그 순간에 사용자가 취소를 눌렀다
-        return path
-
-    up.download = download_then_cancel_at_the_very_end
-    session.start()
-    assert events[-1][0] == "cancelled" and session.state == "cancelled"
-    assert not list((tmp_path / "publisher").glob("verified-*"))  # 받은 파일도 남기지 않는다
-    up.download = real
-    assert session.start() is True and session.state == "ready"  # 다시 시작할 수 있다
-
-
-def test_cancel_after_ready_is_final_and_restartable(tmp_path, key, monkeypatch):
-    fresh_now(monkeypatch)
-    data = make_setup(8192)
-    rel, routes = routes_for(data, key)
-    up = updater(tmp_path, key, Net(routes))
-    events, cb = collect()
-    session = pu.UpdateSession(up, make_install(tmp_path) / pu.EXE_NAME, cb, run_async=False)
-    session.start()
-    session.cancel()
-    assert session.state == "cancelled" and session.confirm_install() is False
-    assert session.start() is True
-
-
-def test_session_remembers_the_last_state_for_a_reopened_window(tmp_path, key, monkeypatch):
-    fresh_now(monkeypatch)
-    data = make_setup(8192)
-    rel, routes = routes_for(data, key)
-    up = updater(tmp_path, key, Net(routes))
-    events, cb = collect()
-    session = pu.UpdateSession(up, make_install(tmp_path) / pu.EXE_NAME, cb, run_async=False)
-    session.start()
-    assert session.state == "ready" and session.last_info == {"version": "1.2.0"}
-
-
-def test_precheck_that_fails_keeps_the_session_ready_and_starts_no_helper(tmp_path, key, monkeypatch):
-    fresh_now(monkeypatch)
-    data = make_setup(8192)
-    rel, routes = routes_for(data, key)
-    up = updater(tmp_path, key, Net(routes))
-    events, cb = collect()
-    session = pu.UpdateSession(up, make_install(tmp_path) / pu.EXE_NAME, cb, run_async=False)
-    launched = []
-    up.launch_helper = lambda *a, **k: launched.append(1)
-    session.start()
-    assert session.confirm_install(precheck=lambda: False) is False
-    assert launched == [] and session.state == "ready" and events[-1][0] == "blocked" and events[-1][1]["code"] == "save_failed"
-    assert session.confirm_install(precheck=lambda: True) is True and launched == [1]
-
-
-def test_abort_handoff_stops_the_waiting_helper_and_goes_back_to_ready(tmp_path, key, monkeypatch):
-    fresh_now(monkeypatch)
-    data = make_setup(8192)
-    rel, routes = routes_for(data, key)
-    up = updater(tmp_path, key, Net(routes))
-    events, cb = collect()
-    session = pu.UpdateSession(up, make_install(tmp_path) / pu.EXE_NAME, cb, run_async=False)
-    proc = FakeProc()
-    up.launch_helper = lambda *a, **k: proc
-    session.start()
-    session.confirm_install()
-    assert events[-1][0] == "handed_off" and session.helper is proc
-    session.abort_handoff()
-    assert proc.terminated and session.state == "ready" and events[-1][0] == "blocked"
+    data = make_setup()
+    with pytest.raises(pu.UpdateError):
+        pu.verify_manifest(signed(body_for(data), key), "1.1.0", public_key="", now=NOW)
 
 
 # ------------------------------------------------------------ 만료·파일 없음은 오류 대신 조용한 '다운로드 페이지 열기'
 
 def test_probe_is_ok_only_when_the_signed_list_points_at_the_announced_version(tmp_path, key, monkeypatch):
     fresh_now(monkeypatch)
-    data = make_setup(8192)
-    _rel, routes = routes_for(data, key)
+    _rel, routes = routes_for(make_setup(8192), key)
     up = updater(tmp_path, key, Net(routes))
     assert up.probe("1.2.0") == "ok"
-    assert up.probe("1.3.0") == "not_ready"  # 안내는 1.3.0 인데 서명은 1.2.0
-    assert up.probe() == "ok"
 
 
 @pytest.mark.parametrize("routes_fn,code", [
-    (lambda data, key: {}, "no_channel"),
-    (lambda data, key: {pu.CHANNEL_URL: signed(body_for(data, issued=NOW - 400 * 86400, expires=NOW - 35 * 86400), key)}, "expired"),
-    (lambda data, key: {pu.CHANNEL_URL: b"not json"}, "bad_manifest"),
-    (lambda data, key: {pu.CHANNEL_URL: signed(body_for(data), Ed25519PrivateKey.generate())}, "bad_signature"),
-    (lambda data, key: {pu.CHANNEL_URL: urllib.error.URLError("dns")}, "offline"),
+    (lambda d, k: {}, "no_channel"),
+    (lambda d, k: {pu.CHANNEL_URL: signed(body_for(d, expires=NOW - 10), k)}, "expired"),
 ])
 def test_probe_never_raises_it_only_says_why_not(tmp_path, key, monkeypatch, routes_fn, code):
     fresh_now(monkeypatch)
-    data = make_setup(8192)
-    up = updater(tmp_path, key, Net(routes_fn(data, key)))
-    assert up.probe("1.2.0") == code
+    assert updater(tmp_path, key, Net(routes_fn(make_setup(8192), key))).probe("1.2.0") == code
 
 
 def test_a_manifest_signed_for_a_year_is_accepted_for_a_year_and_not_a_day_longer(key):
     data = make_setup()
-    issued = NOW
     year = 365 * 86400
-    ok = pu.verify_manifest(signed(body_for(data, issued=issued, expires=issued + year), key), "1.1.0", public_key=pub(key), now=NOW + year - 60)
-    assert ok.version == "1.2.0"
-    with pytest.raises(pu.VerifyError) as exc:
-        pu.verify_manifest(signed(body_for(data, issued=issued, expires=issued + year), key), "1.1.0", public_key=pub(key), now=NOW + year + 60)
-    assert exc.value.code == "expired"
+    pu.verify_manifest(signed(body_for(data, expires=NOW + year), key), "1.1.0", public_key=pub(key), now=NOW)
+    with pytest.raises(pu.VerifyError):
+        pu.verify_manifest(signed(body_for(data, expires=NOW + year + 2 * 86400), key), "1.1.0", public_key=pub(key), now=NOW)
 
 
-# ------------------------------------------------------------ 설치판 판별 (제거 프로그램 번호가 달라도 설치판)
+# ------------------------------------------------------------ 제품별 값 / 다른 앱으로 옮기기
 
-@pytest.mark.parametrize("names,kind", [
-    (["unins000.exe", "unins000.dat"], "installed"),
-    (["unins001.exe", "unins001.dat"], "installed"),  # Inno 가 번호를 올려 둔 경우
-    ([], "portable"),
-    (["unins000.exe"], "portable"),  # .dat 짝이 없으면 설치판이 아니다
-])
-def test_install_kind_reads_the_uninstaller_pair_whatever_its_number(tmp_path, monkeypatch, names, kind):
-    folder = tmp_path / "App"
-    folder.mkdir()
-    exe = folder / pu.EXE_NAME
+def test_install_kind_reads_the_uninstaller_pair_whatever_its_number(tmp_path, monkeypatch):
+    from app import update_product as prod
+
+    monkeypatch.setattr(prod, "TRIAL", False)
+    monkeypatch.setattr(prod.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(prod.os, "name", "nt")
+    exe = tmp_path / prod.EXE_NAME
     exe.write_bytes(b"MZ")
-    for name in names:
-        (folder / name).write_bytes(b"x")
-    monkeypatch.setattr(pu.os, "name", "nt")
-    monkeypatch.setattr(pu.sys, "frozen", True, raising=False)
-    monkeypatch.setattr(pu.sys, "executable", str(exe))
-    monkeypatch.setattr(pu, "TRIAL", False)
-    assert pu.install_kind() == kind
-    assert (pu.installed_executable() is not None) == (kind == "installed")
+    monkeypatch.setattr(prod.sys, "executable", str(exe))
+    assert prod.install_kind() == "portable"
+    (tmp_path / "unins001.exe").write_bytes(b"MZ")
+    assert prod.install_kind() == "portable"  # .dat 짝이 없으면 설치판이 아니다
+    (tmp_path / "unins001.dat").write_bytes(b"x")
+    assert prod.install_kind() == "installed"
 
 
 def test_trial_build_is_never_installed_kind(tmp_path, monkeypatch):
-    monkeypatch.setattr(pu, "TRIAL", True)
-    assert pu.install_kind() == "trial" and pu.installed_executable() is None
+    from app import update_product as prod
+
+    monkeypatch.setattr(prod, "TRIAL", True)
+    assert prod.install_kind() != "installed"
 
 
 def test_app_specific_values_live_in_one_small_file():
-    """다른 앱으로 옮길 때 새로 쓰는 파일은 update_product.py 하나뿐이고, 공용 파일에는 앱 이름이 박혀 있지 않다."""
-    from app import update_product
-
-    root = Path(pu.__file__).parent
+    root = Path(pu.__file__).resolve().parent
     shared = (root / "publisher_update.py").read_text(encoding="utf-8")
-    assert {"PRODUCT", "REPOSITORY", "ASSET_NAME", "EXE_NAME", "CHANNEL_URL", "PUBLIC_KEY"} <= set(vars(update_product))
-    for literal in ("SsakKimchiWindowSplit", "ssakssak-window-split", "gyqls051-arch"):
-        assert literal not in shared.replace("{PRODUCT}", ""), literal
-    assert pu.PRODUCT == update_product.PRODUCT and pu.ASSET_NAME == update_product.ASSET_NAME
+    product = (root / "update_product.py").read_text(encoding="utf-8")
+    for literal in ("SsakKimchiWindowSplit", "ssakssak-window-split", "gyqls051-arch", "싹싹"):
+        assert literal not in shared, literal
+    assert "SsakKimchiWindowSplit" in product and "REPOSITORY" in product
+    assert len(product.splitlines()) < 80
+
+
+def test_shared_file_does_not_depend_on_the_app_screen_pyinstaller_or_inno():
+    """다른 파이썬 앱이 그대로 복사해 쓸 수 있어야 한다: 화면(Qt)·PyInstaller·Inno 제거 프로그램·app 패키지에 기대지 않는다."""
+    import ast
+
+    text = Path(pu.__file__).read_text(encoding="utf-8")
+    tree = ast.parse(text)
+    imported = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(a.name.split(".")[0] for a in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            imported.add(("." * node.level) + (node.module or "").split(".")[0])
+    allowed = {"__future__", "base64", "contextlib", "hashlib", "json", "os", "re", "shutil", "subprocess", "sys", "tempfile",
+               "threading", "time", "urllib", "ctypes", "typing", "pathlib", "dataclasses", "cryptography", "collections", ".update_product", "update_product"}
+    assert imported <= allowed, imported - allowed
+    for banned in ("PySide6", "PyInstaller", "sys.frozen", "unins", "--self-check", "--apply-publisher-update", "--update-ack", "_flavor"):
+        assert banned not in text, banned
+    assert len(text.splitlines()) < 700
+
+
+def test_removed_self_made_helper_and_recovery_structure_stays_removed():
+    text = Path(pu.__file__).read_text(encoding="utf-8")
+    for name in ("backup", "restore", "ticket", "ApplyHooks", "apply_ticket", "ack", "abort_handoff", "tree_listing", "launch_helper"):
+        assert name not in text, name

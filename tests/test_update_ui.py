@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 from unittest.mock import patch
 
 import pytest
@@ -14,7 +15,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QObject, Signal  # noqa: E402
 from PySide6.QtWidgets import QApplication, QPushButton  # noqa: E402
 
-from app import APP_VERSION, publisher_update as pu  # noqa: E402
+from app import APP_VERSION, publisher_update as pu, update_product  # noqa: E402
 from app.models import AppConfig, MonitorInfo, PixelRect  # noqa: E402
 from app.win32_api import WindowOpResult  # noqa: E402
 from app.ui.dialogs import UpdateDialog  # noqa: E402
@@ -31,6 +32,8 @@ def _app() -> QApplication:
 
 
 class FakeFlow(QObject):
+    """UpdateFlow 와 같은 모양: 화면은 신호에 실린 값이 아니라 state·last_info 를 읽어 그린다. go() 가 둘을 먼저 바꾸고 신호를 보낸다."""
+
     state_changed = Signal(str, dict)
 
     def __init__(self):
@@ -39,24 +42,31 @@ class FakeFlow(QObject):
         self.calls = []
         self.last_info = {}
         self.precheck = None
+        self.accept_install = True
 
     @property
     def busy(self):
         return self.state in ("checking", "downloading", "installing")
 
-    def start(self):
+    def go(self, state, info=None):
+        self.state, self.last_info = state, dict(info or {})
+        self.state_changed.emit(state, dict(self.last_info))
+
+    def start(self, expected=None):
         self.calls.append("start")
+        self.expected = expected
         self.state = "checking"
         return True
 
     def cancel(self):
         self.calls.append("cancel")
         if self.state == "ready":
-            self.state = "cancelled"
-            self.state_changed.emit("cancelled", {})
+            self.go("cancelled")
 
     def confirm_install(self, minimized=False):
         self.calls.append(("confirm", minimized))
+        if not self.accept_install:
+            return False
         self.state = "installing"
         return True
 
@@ -95,14 +105,13 @@ def test_progress_ready_and_install_flow_on_screen():
     dlg = _dialog(flow)
     _buttons(dlg)["업데이트 받기"].click()
     assert flow.calls == ["start"]
-    flow.state_changed.emit("checking", {})
-    flow.state_changed.emit("downloading", {"done": 12 * 1024 * 1024, "total": 28 * 1024 * 1024})
+    flow.go("checking", {})
+    flow.go("downloading", {"done": 12 * 1024 * 1024, "total": 28 * 1024 * 1024})
     assert dlg._bar.isHidden() is False and dlg._bar.value() == 42
     names = _buttons(dlg)
     assert "취소" in names and "업데이트 받기" not in names and "7일 동안 안 보기" not in names
     assert "12MB / 28MB" in dlg._status.text()
-    flow.state = "ready"
-    flow.state_changed.emit("ready", {"version": "1.2.0"})
+    flow.go("ready", {"version": "1.2.0"})
     names = _buttons(dlg)
     assert "설치하고 다시 켜기" in names and "나중에 하기" in names
     assert "그대로" in dlg._status.text() and "다시 열려요" in dlg._status.text()
@@ -125,12 +134,10 @@ def test_cancel_goes_back_to_the_first_view_and_closing_while_downloading_cancel
     flow = FakeFlow()
     dlg = _dialog(flow)
     _buttons(dlg)["업데이트 받기"].click()
-    flow.state_changed.emit("downloading", {"done": 1, "total": 100})
-    flow.state = "downloading"
+    flow.go("downloading", {"done": 1, "total": 100})
     _buttons(dlg)["취소"].click()
     assert flow.calls[-1] == "cancel" and dlg._cancel_btn.isEnabled() is False
-    flow.state = "cancelled"
-    flow.state_changed.emit("cancelled", {})
+    flow.go("cancelled", {})
     assert "업데이트 받기" in _buttons(dlg)
     flow.calls.clear()
     flow.state = "downloading"
@@ -141,12 +148,12 @@ def test_cancel_goes_back_to_the_first_view_and_closing_while_downloading_cancel
 def test_failure_keeps_the_running_version_and_offers_the_page():
     flow = FakeFlow()
     dlg = _dialog(flow)
-    flow.state_changed.emit("failed", {"code": "bad_digest", "message": pu.FRIENDLY["bad_digest"]})
+    flow.go("failed", {"code": "bad_digest", "message": pu.FRIENDLY["bad_digest"]})
     names = _buttons(dlg)
     assert "다운로드 페이지 열기" in names and "다시 시도" not in names  # 파일이 다르면 다시 눌러도 같다
     text = dlg._status.text()
     assert pu.FRIENDLY["bad_digest"] in text and f"({APP_VERSION})은 그대로예요" in text and "SHA256" not in text
-    flow.state_changed.emit("failed", {"code": "offline", "message": pu.FRIENDLY["offline"]})
+    flow.go("failed", {"code": "offline", "message": pu.FRIENDLY["offline"]})
     assert "다시 시도" in _buttons(dlg)
 
 
@@ -154,7 +161,7 @@ def test_page_button_after_failure_opens_only_the_official_release_page():
     opened = []
     flow = FakeFlow()
     dlg = _dialog(flow)
-    flow.state_changed.emit("failed", {"code": "offline", "message": "x"})
+    flow.go("failed", {"code": "offline", "message": "x"})
     with patch("app.ui.dialogs.QDesktopServices.openUrl", side_effect=lambda url: opened.append(url.toString()) or True):
         _buttons(dlg)["다운로드 페이지 열기"].click()
     assert opened == ["https://github.com/gyqls051-arch/ssakssak-window-split/releases/latest"]
@@ -224,11 +231,11 @@ def controller(tmp_path, monkeypatch):
 
 def test_no_flow_without_key_or_install(controller, monkeypatch):
     monkeypatch.setattr(pu, "PUBLIC_KEY", "")
-    controller._signed_ok["1.2.0"] = True
+    controller._signed_ok["1.2.0"] = (True, time.time())
     assert controller._update_flow_for_dialog("1.2.0") is None
     monkeypatch.setattr(pu, "PUBLIC_KEY", "ab" * 32)
     assert controller._update_flow_for_dialog("1.2.0") is None  # 개발 실행은 설치판이 아니다
-    monkeypatch.setattr(pu, "installed_executable", lambda: "C:/x/SsakKimchiWindowSplit.exe")
+    monkeypatch.setattr(update_product, "install_kind", lambda: "installed")
     assert controller._update_flow_for_dialog("1.2.0") is not None
     assert controller._update_flow_for_dialog("1.3.0") is None  # 서명된 목록이 이 버전을 가리킨다고 확인되지 않았다
 
@@ -319,20 +326,12 @@ def test_balloon_click_and_menu_item_open_the_update_window(controller):
         assert shown == [1, 1]
 
 
-def test_hand_off_saves_everything_and_quits_without_the_exit_promo(controller):
+def test_quit_for_update_only_closes_the_app_and_does_not_save_again(controller):
     saved, promo = [], []
     controller._safe_save_config = lambda manual=False: saved.append(1) or True
     controller._show_promo_dialog = lambda: promo.append(1)
     controller._quit_for_update()
-    assert saved and promo == [] and controller._quitting is True
-
-
-def test_hand_off_does_not_write_while_saving_is_locked(controller):
-    saved = []
-    controller._save_locked = True
-    controller._safe_save_config = lambda manual=False: saved.append(1) or True
-    controller._quit_for_update()
-    assert saved == [] and controller._quitting is True
+    assert saved == [] and promo == [] and controller._quitting is True  # 저장은 설치 프로그램을 띄우기 전에 끝났다
 
 
 def test_result_note_after_update_is_shown_once_and_cleared(controller, tmp_path, monkeypatch):
@@ -343,67 +342,104 @@ def test_result_note_after_update_is_shown_once_and_cleared(controller, tmp_path
 
     root = update_cache_dir()
     assert str(root).startswith(str(tmp_path))
-    (root / "verified-x" / "previous").mkdir(parents=True)
-    pu.atomic_json(root / "state.json", {"highest": APP_VERSION, "installed": APP_VERSION, "notice": "installed"})
+    (root / "verified-x").mkdir(parents=True)
+    (root / "verified-x" / "SsakKimchiWindowSplit-Setup.exe").write_bytes(b"MZ")
+    pu.atomic_json(root / "state.json", {"highest": APP_VERSION, "installing": APP_VERSION})
     controller._announce_update_outcome()
-    assert len(toasts) == 1 and APP_VERSION in toasts[0][0] and "그대로" in toasts[0][0]
-    assert "notice" not in pu.read_state(root) and not (root / "verified-x" / "previous").exists()
+    assert len(toasts) == 1 and APP_VERSION in toasts[0][0] and "그대로" in toasts[0][0] and toasts[0][1] is False
+    assert "installing" not in pu.read_state(root) and not (root / "verified-x").exists()  # 끝난 업데이트의 설치 파일만 지운다
     controller._announce_update_outcome()
     assert len(toasts) == 1
-    pu.atomic_json(root / "state.json", {"highest": "9.9.9", "failed": "9.9.9", "notice": "failed"})
+
+
+def test_unfinished_update_is_announced_once_and_keeps_the_downloaded_setup(controller, monkeypatch):
+    """설치가 끝나지 않아 이전 버전으로 켜졌다면, 받아 둔 설치 파일을 지우지 않고 다시 실행하라고 알린다."""
+    toasts = []
+    controller._notify_toast = lambda m, is_warning=False: toasts.append((m, is_warning))
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    from app.update_flow import update_cache_dir
+
+    root = update_cache_dir()
+    (root / "verified-x").mkdir(parents=True)
+    pu.atomic_json(root / "state.json", {"highest": "9.9.9", "installing": "9.9.9"})
     controller._announce_update_outcome()
-    assert toasts[-1][1] is True and "이전 버전" in toasts[-1][0]
-    assert pu.read_state(root)["failed"] == "9.9.9"  # 실패 기록은 남겨 같은 버전을 되풀이하지 않는다
+    assert toasts[-1][1] is True and "이전 버전" in toasts[-1][0] and "다시 실행" in toasts[-1][0]
+    assert (root / "verified-x").exists() and "installing" not in pu.read_state(root)
+    controller._announce_update_outcome()
+    assert len(toasts) == 1
 
 
-# ---------------------------------------------------------------- 검토 FAIL 재현 (FIX-1)
+# ---------------------------------------------------------------- 검토 FAIL 재현 (FIX-1 · FIX-2)
 
 def _installed_with_key(monkeypatch):
     monkeypatch.setattr(pu, "PUBLIC_KEY", "ab" * 32)
-    monkeypatch.setattr(pu, "installed_executable", lambda: "C:/x/SsakKimchiWindowSplit.exe")
+    monkeypatch.setattr(update_product, "install_kind", lambda: "installed")
 
 
-def test_save_failure_stops_the_update_and_keeps_the_app_running(controller, monkeypatch):
-    """검토 재현(review-config.log): 설정 저장에 실패해도 예전 코드는 앱을 닫았다."""
-    toasts, helper = [], []
-    controller._notify_toast = lambda m, is_warning=False: toasts.append((m, is_warning))
-    controller._safe_save_config = lambda manual=False: False
-    controller._show_save_error = lambda exc: None
+def _ready_flow(controller, monkeypatch):
     _installed_with_key(monkeypatch)
-    controller._signed_ok["1.2.0"] = True
-    controller._update_flow = None
+    controller._signed_ok["1.2.0"] = (True, time.time())
     flow = controller._update_flow_for_dialog("1.2.0")
-    assert flow is not None and flow.precheck is not None
-    aborted = []
-    flow.session.abort_handoff = lambda code="save_failed": aborted.append(code)
-    controller._quit_for_update()
-    assert controller._quitting is False  # 앱은 그대로 켜져 있다
-    assert aborted == ["save_failed"] and toasts and toasts[-1][1] is True and "업데이트를 멈췄어요" in toasts[-1][0]
-    assert helper == []
-
-
-def test_confirm_install_does_not_hand_off_when_the_settings_cannot_be_saved(controller, monkeypatch):
-    _installed_with_key(monkeypatch)
-    controller._signed_ok["1.2.0"] = True
-    flow = controller._update_flow_for_dialog("1.2.0")
-    launched, events = [], []
-    flow.updater.launch_helper = lambda *a, **k: launched.append(1)
-    flow.state_changed.connect(lambda s, i: events.append((s, i.get("code"))))
+    started = []
+    flow.updater.launch_installer = lambda *a, **k: started.append(1) or object()
     flow.session.state = "ready"
     flow.session.release = pu.VerifiedRelease("1.2.0", 6 * 1024 * 1024, "a" * 64, b"{}", 0)
     flow.session.setup = object()
+    return flow, started
+
+
+def test_save_failure_stops_the_update_before_the_installer_starts(controller, monkeypatch):
+    """검토 재현: 설정 저장에 실패해도 예전 코드는 앱을 닫았다. 이제 설치 프로그램도 띄우지 않는다."""
+    toasts = []
+    controller._notify_toast = lambda m, is_warning=False: toasts.append((m, is_warning))
     controller._safe_save_config = lambda manual=False: False
     controller._show_save_error = lambda exc: None
+    flow, started = _ready_flow(controller, monkeypatch)
     assert flow.confirm_install() is False
-    assert launched == [] and flow.state == "ready"  # 도우미를 띄우지 않았고, 받은 파일은 그대로라 다시 해 볼 수 있다
-    assert events[-1] == ("blocked", "save_failed")
+    state, info = flow.session.snapshot()
+    assert started == [] and state == "ready" and info["blocked"] == pu.FRIENDLY["save_failed"]  # 받은 파일은 그대로라 다시 해 볼 수 있다
+    assert controller._quitting is False and toasts and toasts[-1][1] is True and "업데이트를 멈췄어요" in toasts[-1][0]
 
 
-def test_hand_off_still_quits_when_the_save_works(controller, monkeypatch):
+def test_slot_name_edit_commit_failure_also_stops_the_update(controller, monkeypatch):
+    """검토 재현(REVIEW-2): 입력 중이던 슬롯 이름을 저장하다 실패했는데도 앱이 종료됐다."""
+    controller._notify_toast = lambda *a, **k: None
+    controller._safe_save_config = lambda manual=False: True
+    flow, started = _ready_flow(controller, monkeypatch)
+
+    class FailingSettings:
+        def commit_pending_edits(self):
+            return False
+
+    controller._settings = FailingSettings()
+    assert flow.confirm_install() is False
+    assert started == [] and controller._quitting is False and flow.state == "ready"
+
+
+def test_save_that_works_hands_the_verified_installer_off_and_quits(controller, monkeypatch):
     saved = []
     controller._safe_save_config = lambda manual=False: saved.append(manual) or True
-    controller._quit_for_update()
-    assert saved and controller._quitting is True
+    flow, started = _ready_flow(controller, monkeypatch)
+    assert flow.confirm_install() is True
+    from PySide6.QtCore import QCoreApplication
+    for _ in range(50):
+        QCoreApplication.processEvents()
+        if controller._quitting:
+            break
+        time.sleep(0.02)
+    assert saved and started == [1] and controller._quitting is True
+
+
+def test_changed_announcement_drops_the_old_notice_and_asks_again(controller, monkeypatch):
+    """검토 재현: 1.2.0 안내 뒤 서명 목록이 1.3.0 으로 바뀌면 그 안내를 버리고 새 안내를 다시 불러온다."""
+    flow, _started = _ready_flow(controller, monkeypatch)
+    controller._pending_update = dict(NEW)
+    controller._check_mock.reset_mock()
+    controller._on_update_flow_state("failed", {"code": "changed", "message": pu.FRIENDLY["changed"]})
+    from PySide6.QtCore import QCoreApplication
+    QCoreApplication.processEvents()
+    assert controller._pending_update is None and not controller._signed_ok
+    assert controller._check_mock.call_count == 1
 
 
 def test_scheduled_daily_check_never_closes_the_app_for_an_unsigned_killswitch(controller):
@@ -459,7 +495,7 @@ def test_real_probe_runs_off_the_screen_thread_and_continues_when_done(controlle
         while not shown and _t.time() < deadline:
             QCoreApplication.processEvents()
             _t.sleep(0.01)
-    assert len(shown) == 1 and shown[0]._flow is None and controller._signed_ok["1.2.0"] is False
+    assert len(shown) == 1 and shown[0]._flow is None and controller._signed_ok["1.2.0"][0] is False
 
 
 def test_expired_or_missing_signed_list_goes_straight_to_the_download_page_without_an_error(controller, monkeypatch):
@@ -492,42 +528,20 @@ def test_valid_signed_list_turns_the_in_app_button_on(controller, monkeypatch):
     assert shown and shown[0]._flow is not None and "업데이트 받기" in _buttons(shown[0])
 
 
-def test_internet_trouble_in_the_probe_is_remembered_only_until_the_next_daily_check(controller):
-    controller._bridge.signed_probed.emit("1.2.0", "offline")
+def test_negative_signed_result_is_forgotten_after_a_short_time(controller, monkeypatch):
+    """검토 재현: '서명 목록 없음' 결과를 앱을 다시 켤 때까지 기억해, 조금 늦게 올라온 서명 목록을 못 봤다."""
+    controller._bridge.signed_probed.emit("1.2.0", "no_channel")
     from PySide6.QtCore import QCoreApplication
     QCoreApplication.processEvents()
-    assert controller._signed_ok["1.2.0"] is False and "1.2.0" in controller._signed_transient
-    controller._daily_update_tick(now=controller._last_auto_check + 25 * 3600)
-    assert "1.2.0" not in controller._signed_ok
-
-
-def test_started_signal_is_written_only_to_the_helper_folder(controller, tmp_path, monkeypatch):
-    from app.update_flow import update_cache_dir
-
-    root = update_cache_dir()
-    folder = root / "verified-abc"
-    folder.mkdir(parents=True)
-    controller._update_ack = str(folder / "started.json")
-    controller._write_update_ack()
-    assert pu.read_state(folder) == {} and __import__("json").loads((folder / "started.json").read_text())["version"] == APP_VERSION
-    elsewhere = tmp_path / "other" / "started.json"
-    elsewhere.parent.mkdir()
-    controller._update_ack = str(elsewhere)
-    controller._write_update_ack()
-    assert not elsewhere.exists()
-
-
-def test_old_backup_is_kept_while_the_helper_is_still_waiting_for_the_start_signal(controller, monkeypatch):
-    from app.update_flow import update_cache_dir
-
-    monkeypatch.setattr(sys, "frozen", True, raising=False)
-    root = update_cache_dir()
-    (root / "verified-x" / "previous").mkdir(parents=True)
-    pu.atomic_json(root / "state.json", {"highest": APP_VERSION, "installed": APP_VERSION, "notice": "installed"})
-    controller._notify_toast = lambda *a, **k: None
-    controller._update_ack = str(root / "verified-x" / "started.json")
-    controller._announce_update_outcome()
-    assert (root / "verified-x" / "previous").exists()  # 새 앱이 정상으로 켜졌다는 신호가 가기 전에는 되돌릴 길을 지우지 않는다
+    assert controller._signed_result("1.2.0") is False
+    seen = controller._signed_ok["1.2.0"][1]
+    monkeypatch.setattr("main.time.time", lambda: seen + 601)
+    assert controller._signed_result("1.2.0") is None and "1.2.0" not in controller._signed_ok  # 다시 확인한다
+    controller._bridge.signed_probed.emit("1.2.0", "ok")
+    QCoreApplication.processEvents()
+    now = time.time()
+    monkeypatch.setattr("main.time.time", lambda: now + 601)
+    assert controller._signed_result("1.2.0") is True  # 성공 결과는 더 오래(1시간) 쓴다
 
 
 def test_dialog_reopened_in_the_middle_shows_the_current_progress():
@@ -543,14 +557,51 @@ def test_dialog_reopened_in_the_middle_shows_the_current_progress():
     assert "설치하고 다시 켜기" in _buttons(dlg2)
 
 
-def test_blocked_state_keeps_the_install_button_and_says_why():
+def test_blocked_ready_state_keeps_the_install_button_and_says_why():
     flow = FakeFlow()
     dlg = _dialog(flow)
-    flow.state_changed.emit("ready", {"version": "1.2.0"})
-    flow.state_changed.emit("blocked", {"code": "save_failed", "message": pu.FRIENDLY["save_failed"]})
+    flow.go("ready", {"version": "1.2.0"})
+    flow.go("ready", {"version": "1.2.0", "blocked": pu.FRIENDLY["save_failed"]})
     names = _buttons(dlg)
     assert "설치하고 다시 켜기" in names and pu.FRIENDLY["save_failed"] in dlg._status.text()
     assert names["설치하고 다시 켜기"].isEnabled()
+
+
+def test_rejected_install_click_gets_its_button_back():
+    """검토 재현: 거절된 눌림(저장 실패 등)은 단추를 눌린 채로 두어 다시 누를 수 없었다."""
+    flow = FakeFlow()
+    dlg = _dialog(flow)
+    flow.go("ready", {"version": "1.2.0"})
+    flow.accept_install = False
+    _buttons(dlg)["설치하고 다시 켜기"].click()
+    assert dlg._install_btn.isEnabled() is True and "설치하고 다시 켜기" in _buttons(dlg)
+
+
+def test_update_starts_pinned_to_the_announced_version():
+    flow = FakeFlow()
+    dlg = _dialog(flow)
+    _buttons(dlg)["업데이트 받기"].click()
+    assert flow.expected == "1.2.0"
+
+
+def test_cancel_then_late_ready_event_draws_the_last_state_not_the_event():
+    """검토 재현: 취소 직후 늦게 온 ready 이벤트가 화면을 되돌려 멈추게 했다. 화면은 지금 상태만 그린다."""
+    flow = FakeFlow()
+    dlg = _dialog(flow)
+    flow.go("cancelled")
+    flow.state_changed.emit("ready", {"version": "1.2.0"})  # 이벤트만 늦게 도착(상태는 이미 cancelled)
+    names = _buttons(dlg)
+    assert "업데이트 받기" in names and "설치하고 다시 켜기" not in names
+
+
+def test_changed_and_launch_failures_offer_the_page():
+    flow = FakeFlow()
+    dlg = _dialog(flow)
+    flow.go("failed", {"code": "launch", "message": pu.FRIENDLY["launch"]})
+    names = _buttons(dlg)
+    assert "다운로드 페이지 열기" in names and pu.FRIENDLY["launch"] in dlg._status.text()
+    flow.go("failed", {"code": "changed", "message": pu.FRIENDLY["changed"]})
+    assert pu.FRIENDLY["changed"] in dlg._status.text()
 
 
 def test_portable_zip_page_explains_the_zip_way():

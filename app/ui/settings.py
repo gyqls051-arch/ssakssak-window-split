@@ -870,11 +870,12 @@ class SettingsWindow(KeyboardFocusWindow, QMainWindow):
             return
         super().keyPressEvent(event)
 
-    def commit_pending_edits(self) -> None:
-        """Enter나 초점 이동 전에 적어 둔 슬롯 이름을 지금 슬롯에 저장한다."""
+    def commit_pending_edits(self) -> bool:
+        """Enter나 초점 이동 전에 적어 둔 슬롯 이름을 지금 슬롯에 저장한다. 저장하지 못했으면 False (종료 전에 확인하는 쪽이 쓴다)."""
         if self._slot_name_edit.isModified():
             self._slot_name_edit.setModified(False)
-            self._save_slot_meta()
+            return self._save_slot_meta()
+        return True
 
     def select_slot(self, slot_id: int) -> None:
         self.commit_pending_edits()
@@ -1338,13 +1339,13 @@ class SettingsWindow(KeyboardFocusWindow, QMainWindow):
         self._refresh_slot_view()
         return ok
 
-    def _save_slot_meta(self) -> None:
+    def _save_slot_meta(self) -> bool:
         if self._syncing:
-            return
+            return True
         slot = self._config.get_slot(self._selected_slot_id)
         slot.name = self._slot_name_edit.text().strip()
         self._slot_name_edit.setModified(False)
-        self._after_slot_edit()
+        return bool(self._after_slot_edit())
 
     def _update_rule_title(self, row_idx: int, text: str) -> None:
         if self._syncing:

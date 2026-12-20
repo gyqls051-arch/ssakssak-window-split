@@ -97,9 +97,9 @@ def test_signing_never_reads_or_downloads_the_installer_by_itself():
         assert forbidden not in text, forbidden
 
 
-@pytest.mark.parametrize("missing", ["--size", "--sha256", "--source", "--version"])
+@pytest.mark.parametrize("missing", ["--size", "--sha256", "--source", "--version", "--setup"])
 def test_sign_command_will_not_run_without_the_owner_checked_values(tmp_path, missing):
-    argv = ["sign", "--version", "1.2.0", "--size", "4096", "--sha256", "a" * 64, "--source", SOURCE, "--out", str(tmp_path / "s.json")]
+    argv = ["sign", "--version", "1.2.0", "--size", "4096", "--sha256", "a" * 64, "--source", SOURCE, "--setup", "x.exe", "--out", str(tmp_path / "s.json")]
     index = argv.index(missing)
     del argv[index:index + 2]
     with pytest.raises(SystemExit) as exc:
@@ -159,6 +159,7 @@ def test_sign_command_writes_a_channel_file_the_app_accepts(tmp_path, monkeypatc
     setup = setup_file(tmp_path)
     size, digest = values(setup)
     monkeypatch.setattr(ps, "tag_commit", lambda version, repo=ps.ROOT: SOURCE)
+    monkeypatch.setattr(ps, "verify_attestation", lambda *a, **k: None)
     out = tmp_path / "updates" / "stable.json"
     assert ps.main(["sign", "--key-file", str(key_file), "--version", "1.2.0", "--size", str(size), "--sha256", digest,
                     "--source", SOURCE, "--setup", str(setup), "--out", str(out)]) == 0
@@ -172,6 +173,7 @@ def test_sign_command_writes_a_channel_file_the_app_accepts(tmp_path, monkeypatc
 def test_sign_refuses_when_the_downloaded_file_differs_from_the_values_given(tmp_path, monkeypatch):
     key_file = temp_key(tmp_path, monkeypatch)
     monkeypatch.setattr(ps, "tag_commit", lambda version, repo=ps.ROOT: SOURCE)
+    monkeypatch.setattr(ps, "verify_attestation", lambda *a, **k: None)
     setup = setup_file(tmp_path)
     size, digest = values(setup)
     out = tmp_path / "s.json"
@@ -188,10 +190,12 @@ def test_sign_refuses_a_source_that_is_not_the_release_tag_commit(tmp_path, monk
     """검토가 짚은 '옮겨진 태그' 방어: 서명하는 커밋은 오너 PC 에 있는 v{버전} 태그의 커밋과 같아야 한다."""
     key_file = temp_key(tmp_path, monkeypatch)
     monkeypatch.setattr(ps, "tag_commit", lambda version, repo=ps.ROOT: tag)
-    size, digest = values(setup_file(tmp_path))
+    monkeypatch.setattr(ps, "verify_attestation", lambda *a, **k: None)
+    setup = setup_file(tmp_path)
+    size, digest = values(setup)
     out = tmp_path / "s.json"
     assert ps.main(["sign", "--key-file", str(key_file), "--version", "1.2.0", "--size", str(size), "--sha256", digest,
-                    "--source", SOURCE, "--out", str(out)]) == 1 and not out.exists()
+                    "--source", SOURCE, "--setup", str(setup), "--out", str(out)]) == 1 and not out.exists()
 
 
 @needs_windows
@@ -199,10 +203,81 @@ def test_sign_refuses_a_key_that_does_not_match_the_public_key_in_the_app(tmp_pa
     key_file = temp_key(tmp_path, monkeypatch)
     monkeypatch.setattr(ps.pu, "PUBLIC_KEY", ps.new_keypair()[1])  # 앱에는 다른 공개키가 들어 있다
     monkeypatch.setattr(ps, "tag_commit", lambda version, repo=ps.ROOT: SOURCE)
-    size, digest = values(setup_file(tmp_path))
+    monkeypatch.setattr(ps, "verify_attestation", lambda *a, **k: None)
+    setup = setup_file(tmp_path)
+    size, digest = values(setup)
     out = tmp_path / "s.json"
     assert ps.main(["sign", "--key-file", str(key_file), "--version", "1.2.0", "--size", str(size), "--sha256", digest,
-                    "--source", SOURCE, "--out", str(out)]) == 1 and not out.exists()
+                    "--source", SOURCE, "--setup", str(setup), "--out", str(out)]) == 1 and not out.exists()
+
+
+class _Done:
+    def __init__(self, code=0, err=""):
+        self.returncode, self.stderr, self.stdout = code, err, ""
+
+
+def test_attestation_check_pins_repository_tag_commit_and_workflow(tmp_path):
+    """서명 전에 gh 로 확인하는 것: 이 파일이 우리 저장소 · 그 태그 · 그 커밋 · release.yml 에서 나왔는가."""
+    seen = []
+    setup = setup_file(tmp_path)
+    assert ps.verify_attestation(setup, "1.2.0", SOURCE, runner=lambda cmd, **k: seen.append(cmd) or _Done()) is None
+    cmd = seen[0]
+    assert cmd[:3] == ["gh", "attestation", "verify"] and cmd[3] == str(setup)
+    pairs = {cmd[i]: cmd[i + 1] for i in range(4, len(cmd) - 1) if cmd[i].startswith("--")}
+    assert pairs["--repo"] == pu.REPOSITORY and pairs["--source-ref"] == "refs/tags/v1.2.0" and pairs["--source-digest"] == SOURCE
+    assert pairs["--signer-workflow"] == f"{pu.REPOSITORY}/.github/workflows/release.yml"
+
+
+def test_attestation_failure_or_missing_gh_blocks_signing(tmp_path):
+    setup = setup_file(tmp_path)
+    assert "빌드 증명" in ps.verify_attestation(setup, "1.2.0", SOURCE, runner=lambda cmd, **k: _Done(1, "no matching attestation"))
+
+    def no_gh(cmd, **k):
+        raise FileNotFoundError("gh")
+
+    assert "gh" in ps.verify_attestation(setup, "1.2.0", SOURCE, runner=no_gh)
+
+
+@needs_windows
+def test_sign_refuses_when_the_attestation_does_not_check_out(tmp_path, monkeypatch):
+    key_file = temp_key(tmp_path, monkeypatch)
+    monkeypatch.setattr(ps, "tag_commit", lambda version, repo=ps.ROOT: SOURCE)
+    monkeypatch.setattr(ps, "verify_attestation", lambda *a, **k: "GitHub 빌드 증명 확인에 실패했습니다: x")
+    setup = setup_file(tmp_path)
+    size, digest = values(setup)
+    out = tmp_path / "s.json"
+    assert ps.main(["sign", "--key-file", str(key_file), "--version", "1.2.0", "--size", str(size), "--sha256", digest,
+                    "--source", SOURCE, "--setup", str(setup), "--out", str(out)]) == 1 and not out.exists()
+
+
+@needs_windows
+def test_keygen_leaves_no_empty_file_when_protecting_fails_and_can_be_retried(tmp_path, monkeypatch):
+    """검토 재현(REVIEW-2): 암호화 전에 빈 파일을 만들어, 실패하면 0바이트 파일이 재시도를 막았다."""
+    path = tmp_path / "keys" / "t.dpapi"
+    monkeypatch.delenv("LOCALAPPDATA", raising=False)
+    real = ps.protect_key
+
+    def broken(key):
+        raise OSError("DPAPI 처리에 실패했습니다")
+
+    monkeypatch.setattr(ps, "protect_key", broken)
+    with pytest.raises(OSError):
+        ps.main(["keygen", "--key-file", str(path)])
+    assert not path.exists() and not list(path.parent.glob("*"))
+    monkeypatch.setattr(ps, "protect_key", real)
+    assert ps.main(["keygen", "--key-file", str(path)]) == 0 and path.stat().st_size > 40  # 같은 명령을 다시 쓸 수 있다
+
+
+@needs_windows
+def test_pubkey_command_resumes_a_keygen_whose_patch_step_failed(tmp_path, monkeypatch, capsys):
+    src = tmp_path / "update_product.py"
+    src.write_text('PUBLIC_KEY = ""\n', encoding="utf-8")
+    key_file = temp_key(tmp_path, monkeypatch)
+    pub = ps.public_hex(ps.load_key(key_file))
+    capsys.readouterr()
+    assert ps.main(["pubkey", "--key-file", str(key_file), "--patch", str(src)]) == 0
+    assert f'PUBLIC_KEY = "{pub}"' in src.read_text() and pub in capsys.readouterr().out
+    assert ps.main(["pubkey", "--key-file", str(key_file), "--patch", str(src)]) == 1  # 이미 채워졌으면 건드리지 않는다
 
 
 def test_inspect_only_reports_size_and_hash_and_writes_nothing(tmp_path, capsys):
@@ -231,6 +306,25 @@ def test_docs_do_not_tell_anyone_to_store_the_key_in_github():
     text = (ROOT / "docs" / "AUTOMATIC-UPDATES.md").read_text(encoding="utf-8")
     assert "gh secret" not in text and "SSAK_SPLIT_UPDATE_KEY" not in text
     assert "DPAPI" in text and "1년" in text and "--sha256" in text
+
+
+def test_docs_describe_sha256sums_as_hash_and_filename_only_like_the_workflow_writes_it():
+    """검토 재현(REVIEW-2): 설명서는 SHA256SUMS.txt 에서 크기를 맞춰 보라 했지만 파일에는 해시와 파일 이름뿐이다."""
+    workflow = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    assert '"$h  $(Split-Path -Leaf $f)"' in workflow and "size" not in workflow.split("Generate SHA256SUMS.txt")[1].split("Create draft")[0].lower()
+    text = (ROOT / "docs" / "AUTOMATIC-UPDATES.md").read_text(encoding="utf-8")
+    assert "해시와 파일 이름만" in text and "크기와 SHA256 을 릴리스 페이지의 `SHA256SUMS.txt` 와" not in text
+    assert "attestation" in text and "gh attestation verify" in text
+
+
+def test_release_workflow_attests_the_setup_with_least_privilege():
+    workflow = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    top = workflow.split("concurrency:")[0]
+    assert "permissions:\n  contents: read" in top and "contents: write" not in top  # 기본 권한은 읽기뿐
+    job = workflow.split("jobs:")[1]
+    assert "id-token: write" in job and "attestations: write" in job and "contents: write" in job
+    assert "actions/attest-build-provenance@" in workflow and "subject-path: dist/SsakKimchiWindowSplit-Setup.exe" in workflow
+    assert workflow.index("actions/attest-build-provenance@") < workflow.index("Create draft GitHub Release")
 
 
 def test_the_shipped_public_key_slot_is_empty_until_the_owner_fills_it():

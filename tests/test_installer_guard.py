@@ -99,10 +99,10 @@ def test_trial_flavor_shares_nothing_with_the_real_install(monkeypatch):
 
 def test_trial_build_never_updates_itself_from_the_public_release(monkeypatch):
     load_flavor(monkeypatch, "trial")
-    from app import publisher_update as pu
+    from app import update_product
 
     monkeypatch.setattr(sys, "frozen", True, raising=False)
-    assert pu.installed_executable() is None
+    assert update_product.install_kind() == "trial"  # 시험용 빌드는 설치판으로 취급하지 않아 앱 안 업데이트가 꺼진다
 
 
 def test_flavor_marker_is_not_tracked_and_a_public_build_refuses_a_leftover():
@@ -159,3 +159,53 @@ def test_public_build_cannot_reuse_a_leftover_dist_folder(monkeypatch):
     with pytest.raises(SystemExit) as exc:
         build_setup.main(["--release", "--skip-pyinstaller"])
     assert "skip-pyinstaller" in str(exc.value) and called == []
+
+
+# ---------------------------------------------------------------- 설치 프로그램이 파일 교체를 맡는다 (FIX-2)
+
+def _iss_text():
+    return (ROOT / "installer.iss").read_text(encoding="utf-8")
+
+
+def test_installer_does_not_delete_the_old_internal_folder_before_copying():
+    """검토 재현(REVIEW-2): 설치 전에 _internal 을 지워서 도중에 실패하면 옛 앱도 새 앱도 못 켰다."""
+    text = _iss_text()
+    assert "[InstallDelete]" not in text
+    assert not re.search(r'^\s*Type:\s*filesandordirs;\s*Name:\s*"\{app\}\\_internal"', text, re.M)
+    assert "ssPostInstall" in text and "keep-list.txt" in text  # 정리는 새 파일을 다 놓은 뒤, 새 판 목록에 없는 옛 파일만
+    assert '#if !FileExists("dist\\SsakKimchiWindowSplit\\keep-list.txt")' in text and "#error" in text  # 목록이 없으면 빌드가 실패한다
+
+
+def test_installer_relaunches_the_app_after_an_in_app_update_and_keeps_the_start_menu_name():
+    text = _iss_text()
+    assert "{param:RELAUNCH|}" in text and "RelaunchAfterUpdate(False)" in text and "RelaunchAfterUpdate(True)" in text
+    assert re.search(r'Parameters: "--minimized";[^\n]*Check: RelaunchAfterUpdate\(True\)', text)
+    assert 'Name: "{autoprograms}\\{#MyAppName}"' in text  # 시작 메뉴 이름은 그대로
+    assert "skipifsilent" in text  # 사용자가 직접 설치할 때의 '지금 실행'은 그대로
+
+
+def test_keep_list_script_lists_every_file_under_internal(tmp_path):
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import make_keep_list
+
+    app = tmp_path / "SsakKimchiWindowSplit"
+    (app / "_internal" / "PySide6" / "plugins").mkdir(parents=True)
+    for i in range(make_keep_list.MIN_ENTRIES):
+        (app / "_internal" / f"f{i}.dll").write_bytes(b"x")
+    (app / "_internal" / "PySide6" / "plugins" / "Q.DLL").write_bytes(b"x")
+    out = make_keep_list.make_keep_list(app)
+    lines = out.read_text(encoding="utf-8").splitlines()
+    assert out.name == "keep-list.txt" and "pyside6\\plugins\\q.dll" in lines and "f0.dll" in lines
+    assert len(lines) == make_keep_list.MIN_ENTRIES + 1
+    (app / "_internal" / "f0.dll").unlink()
+    for i in range(1, make_keep_list.MIN_ENTRIES):
+        (app / "_internal" / f"f{i}.dll").unlink()
+    with pytest.raises(SystemExit):  # 거의 빈 결과로는 목록을 만들지 않는다(잘못 만든 목록으로 정리하지 않게)
+        make_keep_list.make_keep_list(app)
+
+
+def test_build_and_release_make_the_keep_list_before_compiling_the_installer():
+    build = (ROOT / "scripts" / "build_setup.py").read_text(encoding="utf-8")
+    assert build.index("make_keep_list.py") < build.index("run(iscc)")
+    workflow = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    assert workflow.index("make_keep_list.py") < workflow.index("ISCC.exe") and workflow.index("Package portable onedir ZIP") < workflow.index("make_keep_list.py")

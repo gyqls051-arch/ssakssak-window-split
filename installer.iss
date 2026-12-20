@@ -69,9 +69,11 @@ Name: "desktopicon"; Description: "바탕 화면에 바로 가기 만들기"; Gr
 Name: "desktopicon"; Description: "바탕 화면에 바로 가기 만들기"; GroupDescription: "추가 아이콘:"
 #endif
 
-[InstallDelete]
-; n13: 업데이트 설치 시 이전 버전 _internal 잔여 DLL 정리
-Type: filesandordirs; Name: "{app}\_internal"
+; 옛 _internal 을 설치 전에 지우지 않는다(2026-12-20): 새 파일을 다 놓은 뒤, 새 판 keep-list.txt 에 없는 옛 파일만 [Code] 가 정리한다.
+; 도중에 실패해도 옛 파일이 남아 있고, 같은 설치 파일을 다시 실행하면 정상으로 돌아온다. keep-list.txt 는 scripts/make_keep_list.py 가 만든다.
+#if !FileExists("dist\SsakKimchiWindowSplit\keep-list.txt")
+  #error dist\SsakKimchiWindowSplit\keep-list.txt 가 없습니다. python scripts/make_keep_list.py 를 먼저 돌리세요.
+#endif
 
 [Files]
 Source: "dist\SsakKimchiWindowSplit\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -90,3 +92,72 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; AppUserMo
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{#MyAppName} 지금 실행"; Flags: nowait postinstall skipifsilent
+; 앱 안 업데이트: 앱이 /RELAUNCH=normal|minimized 를 넘겨 설치 프로그램을 띄운다. 설치가 끝나면 설치 프로그램이 앱을 다시 켠다.
+Filename: "{app}\{#MyAppExeName}"; Flags: nowait; Check: RelaunchAfterUpdate(False)
+Filename: "{app}\{#MyAppExeName}"; Parameters: "--minimized"; Flags: nowait; Check: RelaunchAfterUpdate(True)
+
+[Code]
+function RelaunchAfterUpdate(Minimized: Boolean): Boolean;
+var
+  Mode: String;
+begin
+  Mode := ExpandConstant('{param:RELAUNCH|}');
+  if Minimized then
+    Result := (Mode = 'minimized')
+  else
+    Result := (Mode = 'normal');
+end;
+
+{ 새 파일을 다 놓은 뒤, keep-list.txt 에 없는 _internal 안 옛 파일만 지운다. 목록이 없거나 너무 짧으면 아무것도 지우지 않는다. }
+procedure SweepStale(const Dir, Prefix: String; Keep: TStringList);
+var
+  FindRec: TFindRec;
+  Name, Rel: String;
+begin
+  if not FindFirst(Dir + '\*', FindRec) then
+    Exit;
+  try
+    repeat
+      if (FindRec.Name = '.') or (FindRec.Name = '..') then
+        Continue;
+      Name := FindRec.Name;
+      Rel := Lowercase(Prefix + Name);
+      if FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY <> 0 then
+      begin
+        if FindRec.Attributes and FILE_ATTRIBUTE_REPARSE_POINT = 0 then
+        begin
+          SweepStale(Dir + '\' + Name, Rel + '\', Keep);
+          RemoveDir(Dir + '\' + Name);  { 비어 있을 때만 지워진다 }
+        end;
+      end
+      else if Keep.IndexOf(Rel) < 0 then
+        DeleteFile(Dir + '\' + Name);
+    until not FindNext(FindRec);
+  finally
+    FindClose(FindRec);
+  end;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Keep: TStringList;
+  ListPath: String;
+begin
+  if CurStep <> ssPostInstall then
+    Exit;
+  ListPath := ExpandConstant('{app}\keep-list.txt');
+  if not FileExists(ListPath) then
+    Exit;
+  Keep := TStringList.Create;
+  try
+    Keep.Sorted := True;
+    Keep.Duplicates := dupIgnore;
+    Keep.CaseSensitive := False;
+    Keep.LoadFromFile(ListPath);
+    if Keep.Count < 50 then
+      Exit;
+    SweepStale(ExpandConstant('{app}\_internal'), '', Keep);
+  finally
+    Keep.Free;
+  end;
+end;

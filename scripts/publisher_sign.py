@@ -4,11 +4,15 @@
   - 개인키는 이 Windows 계정에서만 풀 수 있게(DPAPI) 오너 PC 의 파일에만 둔다. 저장소·GitHub 비밀값·환경변수에 두지 않고,
     화면·로그·명령줄에도 내보내지 않는다.
   - GitHub 가 자동으로 서명하지 않는다. 서명은 릴리스마다 오너가 직접 한 번 하고, 유효기간은 1년이다.
-  - 서명 도구는 설치 파일을 스스로 받아 오거나 해시를 대신 구해 주지 않는다. 오너가 릴리스 페이지에서 받아 확인한
-    설치 파일의 크기와 SHA256 을 --size · --sha256 로 직접 넣어야만 서명한다.
+  - 서명 도구는 설치 파일을 스스로 받아 오지 않는다. 오너가 릴리스 페이지에서 받아 확인한 설치 파일을 --setup 으로 주고,
+    크기와 SHA256 을 --size · --sha256 로 직접 넣어야만 서명한다.
+  - 서명 전에 GitHub 빌드 증명(attestation)으로 "이 설치 파일이 우리 저장소의 그 태그 커밋에서 release.yml 이 만든 것"인지 확인한다.
+    (gh 명령이 필요하다: gh attestation verify)
 
-  inspect  받아 둔 설치 파일의 크기·SHA256 을 보여 준다(읽기만 한다. 이 값을 릴리스 페이지의 SHA256SUMS.txt 와 눈으로 맞춰 본다).
+  inspect  받아 둔 설치 파일의 크기·SHA256 을 보여 준다(읽기만 한다). 릴리스 페이지의 SHA256SUMS.txt 에는 해시와 파일 이름만 있고 크기는 없다.
+           크기는 받은 파일 자체에서 읽은 값이다. 해시는 SHA256SUMS.txt 의 해당 줄과 눈으로 맞춰 본다.
   keygen   새 열쇠를 만들어 DPAPI 로 감싸 오너 PC 에 두고 공개키만 보여 준다. --patch 로 app/update_product.py 의 PUBLIC_KEY 를 채운다.
+  pubkey   이미 만든 열쇠 파일에서 공개키를 다시 보여 준다. --patch 로 PUBLIC_KEY 를 채운다(keygen 도중 실패했을 때 이어서 쓴다).
   sign     확인한 크기·SHA256·버전·소스 커밋을 서명한 목록(updates/stable.json)을 만든다. 만료는 1년(365일) 뒤.
   verify   목록이 공개키로 확인되는지 본다(개인키는 필요 없다).
 
@@ -129,12 +133,36 @@ def tag_commit(version: str, repo: Path = ROOT) -> str | None:
     return done.stdout.strip() or None if done.returncode == 0 else None
 
 
+def verify_attestation(setup: Path, version: str, commit: str, runner=subprocess.run) -> str | None:
+    """GitHub 빌드 증명으로 설치 파일이 이 저장소의 v{버전} 태그 커밋에서 release.yml 이 만든 것인지 확인한다. 문제가 있으면 이유 글, 없으면 None."""
+    cmd = ["gh", "attestation", "verify", str(setup), "--repo", pu.REPOSITORY,
+           "--signer-workflow", f"{pu.REPOSITORY}/.github/workflows/release.yml",
+           "--source-ref", f"refs/tags/v{version}", "--source-digest", commit, "--deny-self-hosted-runners"]
+    try:
+        done = runner(cmd, capture_output=True, text=True, check=False, timeout=120)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return "gh 명령을 실행하지 못했습니다(" + type(exc).__name__ + "). GitHub CLI(gh)를 설치하고 로그인한 뒤 다시 하세요."
+    if done.returncode != 0:
+        return "GitHub 빌드 증명 확인에 실패했습니다: " + ((done.stderr or done.stdout or "").strip().splitlines() or ["이유 없음"])[-1]
+    return None
+
+
 def cmd_inspect(args) -> int:
     size, digest = fingerprint(Path(args.setup))
     print(f"크기 {size}")
     print(f"SHA256 {digest}")
-    print("릴리스 페이지의 SHA256SUMS.txt 와 같은지 눈으로 확인한 뒤, 이 두 값을 sign 에 넣으세요.")
+    print("SHA256 은 릴리스 페이지 SHA256SUMS.txt 의 해당 줄(해시 + 파일 이름)과 같은지 눈으로 확인한 뒤, 이 두 값을 sign 에 넣으세요.")
     return 0
+
+
+def _patch_public_key(patch: Path, public: str) -> bool:
+    text = patch.read_text(encoding="utf-8")
+    if not re.search(r'^PUBLIC_KEY = ""$', text, re.M):
+        return False
+    tmp = patch.with_name(patch.name + ".tmp")
+    tmp.write_text(re.sub(r'^PUBLIC_KEY = ""$', f'PUBLIC_KEY = "{public}"', text, count=1, flags=re.M), encoding="utf-8")
+    os.replace(tmp, patch)
+    return True
 
 
 def cmd_keygen(args) -> int:
@@ -142,21 +170,34 @@ def cmd_keygen(args) -> int:
     _refuse_inside_repo(path)
     if path.exists():
         print("열쇠 파일이 이미 있어 새로 만들지 않았습니다: " + str(path), file=sys.stderr)
+        print("공개키만 다시 보려면: python scripts/publisher_sign.py pubkey [--patch app/update_product.py]", file=sys.stderr)
         return 1
     patch = Path(args.patch) if args.patch else None
-    if patch is not None:
-        text = patch.read_text(encoding="utf-8")
-        if not re.search(r'^PUBLIC_KEY = ""$', text, re.M):
-            print("PUBLIC_KEY 가 이미 채워져 있거나 줄을 찾지 못해 아무것도 만들지 않았습니다.", file=sys.stderr)
-            return 1
+    if patch is not None and not re.search(r'^PUBLIC_KEY = ""$', patch.read_text(encoding="utf-8"), re.M):
+        print("PUBLIC_KEY 가 이미 채워져 있거나 줄을 찾지 못해 아무것도 만들지 않았습니다.", file=sys.stderr)
+        return 1
     key, public = new_keypair()
+    protected = protect_key(key)  # 암호화가 성공한 뒤에만 파일을 만든다: 실패해도 빈 파일이 남지 않아 같은 명령을 다시 쓸 수 있다
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("xb") as stream:  # 이미 있으면 덮어쓰지 않고 실패한다
-        stream.write(protect_key(key))
-    if patch is not None:
-        patch.write_text(re.sub(r'^PUBLIC_KEY = ""$', f'PUBLIC_KEY = "{public}"', text, count=1, flags=re.M), encoding="utf-8")
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_bytes(protected)
+    os.replace(tmp, path)
     print("공개키:", public)
     print("개인키는 이 PC 의 이 계정에서만 풀 수 있게 저장했습니다:", path)
+    if patch is not None and not _patch_public_key(patch, public):
+        print("PUBLIC_KEY 를 채우지 못했습니다. 위 공개키를 직접 넣거나 pubkey --patch 를 쓰세요.", file=sys.stderr)
+        return 1
+    return 0
+
+
+def cmd_pubkey(args) -> int:
+    path = Path(args.key_file) if args.key_file else default_key_file()
+    _refuse_inside_repo(path)
+    public = public_hex(load_key(path))
+    print("공개키:", public)
+    if args.patch and not _patch_public_key(Path(args.patch), public):
+        print("PUBLIC_KEY 가 이미 채워져 있거나 줄을 찾지 못해 파일을 바꾸지 않았습니다.", file=sys.stderr)
+        return 1
     return 0
 
 
@@ -167,16 +208,19 @@ def cmd_sign(args) -> int:
     if pu.PUBLIC_KEY and public_hex(key) != pu.PUBLIC_KEY:
         print("이 열쇠는 앱에 들어 있는 공개키와 짝이 아닙니다. 서명하지 않았습니다.", file=sys.stderr)
         return 1
-    if args.setup:  # 선택: 받아 둔 파일이 넣은 값과 같은지 한 번 더 맞춰 본다(값을 대신 정하지는 않는다)
-        if fingerprint(Path(args.setup)) != (args.size, args.sha256):
-            print("받아 둔 설치 파일의 크기·SHA256 이 넣은 값과 다릅니다. 서명하지 않았습니다.", file=sys.stderr)
-            return 1
+    if fingerprint(Path(args.setup)) != (args.size, args.sha256):  # 받아 둔 파일이 넣은 값과 같은지 맞춰 본다(값을 대신 정하지는 않는다)
+        print("받아 둔 설치 파일의 크기·SHA256 이 넣은 값과 다릅니다. 서명하지 않았습니다.", file=sys.stderr)
+        return 1
     found = tag_commit(args.version)
     if found is None:
         print(f"이 저장소에 v{args.version} 태그가 없습니다. 태그를 가져온 뒤 다시 하세요.", file=sys.stderr)
         return 1
     if found != args.source:
         print(f"--source 가 v{args.version} 태그의 커밋({found[:12]})과 다릅니다. 서명하지 않았습니다.", file=sys.stderr)
+        return 1
+    problem = verify_attestation(Path(args.setup), args.version, found, runner=getattr(args, "runner", subprocess.run))
+    if problem:
+        print(problem + " 서명하지 않았습니다.", file=sys.stderr)
         return 1
     manifest = make_manifest(args.version, args.size, args.sha256, args.source, key, days=args.days)
     out = Path(args.out)
@@ -206,12 +250,16 @@ def main(argv=None) -> int:
     k.add_argument("--key-file", help=f"DPAPI 로 감싼 개인키를 둘 경로(기본 {default_key_file()}). 저장소 밖이어야 한다")
     k.add_argument("--patch", help="PUBLIC_KEY 를 채울 파일 (app/update_product.py)")
     k.set_defaults(func=cmd_keygen)
+    pk = sub.add_parser("pubkey")
+    pk.add_argument("--key-file")
+    pk.add_argument("--patch", help="PUBLIC_KEY 를 채울 파일 (app/update_product.py)")
+    pk.set_defaults(func=cmd_pubkey)
     s = sub.add_parser("sign")
     s.add_argument("--version", required=True)
     s.add_argument("--size", required=True, type=int, help="오너가 확인한 설치 파일의 바이트 수")
     s.add_argument("--sha256", required=True, help="오너가 확인한 설치 파일의 SHA256(소문자 64자리)")
     s.add_argument("--source", required=True, help="이 설치 파일을 만든 git 커밋(40자리). v{버전} 태그의 커밋과 같아야 한다")
-    s.add_argument("--setup", help="선택: 받아 둔 설치 파일. 넣은 크기·SHA256 과 같은지만 맞춰 본다")
+    s.add_argument("--setup", required=True, help="받아 둔 설치 파일. 넣은 크기·SHA256 과 같은지 맞추고, GitHub 빌드 증명을 확인한다")
     s.add_argument("--days", type=int, default=LIFETIME_DAYS)
     s.add_argument("--key-file")
     s.add_argument("--out", default="updates/stable.json")

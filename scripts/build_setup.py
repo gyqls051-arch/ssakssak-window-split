@@ -89,6 +89,7 @@ def main(argv=None) -> int:
     finally:
         FLAVOR_FILE.unlink(missing_ok=True)  # 표식이 다음 공개용 빌드에 새어 들어가지 않게 항상 지운다
 
+    run([sys.executable, "scripts/make_keep_list.py"])  # 업데이트 설치가 옛 파일만 정리하는 데 쓰는 목록
     iscc = [find_iscc(), "installer.iss"]
     if not args.release:
         iscc.insert(1, "/DTRIAL=1")
