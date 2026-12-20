@@ -33,10 +33,8 @@ PAD_STRIP_HEIGHT = 120
 PAD_CHIP_WIDTH = 176  # 아이콘 · '패드 펼치기' · 화살표 · 끄기(X) 단추가 모두 들어가는 폭
 PAD_CHIP_HEIGHT = 44
 PAD_CHIP_MARGIN = 8  # 화면 가장자리에서 띄우는 거리
-# 끄기(X) 단추: 윈도우 창의 닫기 단추처럼 오른쪽 위 모서리에 둔다 (패드·알약 공통)
-PAD_CLOSE_WIDTH = 28
-PAD_CLOSE_HEIGHT = 20
-PAD_CLOSE_INSET = 4
+PAD_CHIP_CLOSE = 28  # 알약 오른쪽 끝 끄기(X) 단추의 한 변
+PAD_CHIP_INSET = 8  # 알약 안쪽 여백
 
 SETTINGS_MIN_WIDTH = 400
 SETTINGS_MIN_HEIGHT = 600
@@ -341,10 +339,10 @@ class WorkspaceSlot:
             return topology_key
         if not self.layouts_by_topology:
             return None
-        target_n = _topology_count(topology_key)
+        target_n = topology_monitor_count(topology_key)
         return min(
             self.layouts_by_topology.keys(),
-            key=lambda k: (abs(_topology_count(k) - target_n), k),
+            key=lambda k: (abs(topology_monitor_count(k) - target_n), k),
         )
 
     def rules_for_topology(self, topology_key: str) -> list[WindowRule]:
@@ -801,6 +799,6 @@ class AppConfig:
         return cfg
 
 
-def _topology_count(key: str) -> int:
+def topology_monitor_count(key: str) -> int:
     digits = "".join(ch for ch in key if ch.isdigit())
     return int(digits) if digits else 1

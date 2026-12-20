@@ -3,17 +3,16 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QCursor, QGuiApplication, QKeyEvent, QMouseEvent, QPainter, QPen
+from PySide6.QtGui import QColor, QCursor, QFontMetricsF, QGuiApplication, QKeyEvent, QMouseEvent, QPainter, QPen
 from PySide6.QtWidgets import QApplication, QMenu, QPushButton, QToolTip, QWidget
 
 from app import APP_NAME
 from app.models import (
+    PAD_CHIP_CLOSE,
     PAD_CHIP_HEIGHT,
+    PAD_CHIP_INSET,
     PAD_CHIP_MARGIN,
     PAD_CHIP_WIDTH,
-    PAD_CLOSE_HEIGHT,
-    PAD_CLOSE_INSET,
-    PAD_CLOSE_WIDTH,
     PAD_LAYOUT_STRIP,
     PAD_DEFAULT_HEIGHT,
     PAD_DEFAULT_WIDTH,
@@ -24,12 +23,21 @@ from app.models import (
     PAD_MODE_PINNED,
     PAD_MODE_POPUP,
     AppConfig,
+    WindowRule,
     WorkspaceSlot,
+    topology_monitor_count,
 )
 from app.ui.pad_layout import (
+    BAR_CLOSE,
+    BAR_FOLD,
+    BAR_SETTINGS,
     PAD_MODE_GRID,
     PAD_MODE_PAGED,
+    PadChrome,
     PadLayoutInfo,
+    cell_type_sizes,
+    clamp_into_area,
+    compute_pad_chrome,
     compute_pad_layout,
     expand_from_chip,
     pick_work_area,
@@ -43,6 +51,8 @@ from app.ui.theme import LIGHT_THEME, SCRIM, ThemeTokens, color, mark_color, ui_
 
 
 PAD_HINT = "끌면 이동 · 오른쪽 클릭이나 길게 누르면 메뉴"
+GUIDE_SAVE = "창들을 원하는 대로 놓고 번호를 누르면 저장돼요."
+GUIDE_RESTORE = "다음부터는 번호만 누르면 그대로 돌아와요."
 LONG_PRESS_MS = 600  # 칸을 이만큼 누르고 있으면 메뉴가 열린다
 
 
@@ -57,6 +67,7 @@ class PadKey(QPushButton):
         self._dragging = False
         self._hovered = False
         self._keyboard_focus = False
+        self.setProperty("variant", "pad")  # 크기·모양을 패드가 직접 정하는 단추 (theme.py)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setMouseTracking(True)
 
@@ -207,7 +218,7 @@ class _MiniChip(PadKey):
         icon.moveCenter(QPoint(int(rect.left()) + 8 + 12, int(h / 2)))
         make_app_icon().paint(p, icon)
         arrow = QRect(0, 0, 18, 18)
-        arrow.moveCenter(QPoint(int(rect.right()) - 8 - 9 - (PAD_CLOSE_WIDTH + PAD_CLOSE_INSET + 2), int(h / 2)))  # 오른쪽 끝은 끄기(X) 자리
+        arrow.moveCenter(QPoint(self.width() - PAD_CHIP_INSET - PAD_CHIP_CLOSE - 4 - 9, int(h / 2)))  # 오른쪽 끝은 끄기(X) 자리
         p.save()
         p.translate(arrow.center())
         p.rotate(180.0)  # 위쪽 화살표: 펼친다
@@ -221,20 +232,22 @@ class _MiniChip(PadKey):
         p.drawText(text_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, shown)
 
 
-class _CloseKey(QPushButton):
-    """패드·알약 오른쪽 위의 끄기(X) 단추. 윈도우 창의 닫기 단추처럼 평소엔 글자만, 마우스를 올리면 빨간 바탕."""
+class _BarKey(QPushButton):
+    """머리줄의 설정·작게 접기·끄기 단추. 윈도우 창처럼 평소엔 그림만 보이고, 끄기는 마우스를 올리면 빨간 바탕."""
 
-    def __init__(self, parent: QWidget) -> None:
+    _ICONS = {BAR_SETTINGS: "settings", BAR_FOLD: "min", BAR_CLOSE: "close"}
+
+    def __init__(self, kind: str, label: str, parent: QWidget) -> None:
         super().__init__(parent)
+        self._kind = kind
         self._hovered = False
-        # 앱 전체 단추 서식(최소 높이 36·알약 모양)이 이 작은 단추를 키우지 않게 이 단추만 서식을 덮는다
-        self.setStyleSheet("QPushButton { min-width: 0; min-height: 0; padding: 0; border: none; background: transparent; }")
-        self.setFixedSize(PAD_CLOSE_WIDTH, PAD_CLOSE_HEIGHT)
-        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)  # 실수로 Enter·Space 로 꺼지지 않게 마우스 전용
+        self.setProperty("variant", "pad")  # 크기·모양을 패드가 직접 정하는 단추 (theme.py)
+        # 실수로 Enter·Space 로 꺼지지 않게 마우스 전용. 설정·작게 접기는 오른쪽 클릭 메뉴(메뉴 키)에, 끄기는 트레이에도 있다
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setCursor(Qt.CursorShape.ArrowCursor)
         self.setMouseTracking(True)
-        self.setToolTip(f"{APP_NAME} 끄기")
-        self.setAccessibleName(f"{APP_NAME} 끄기")
+        self.setToolTip(label)
+        self.setAccessibleName(label)
 
     def enterEvent(self, event) -> None:  # noqa: N802 - Qt override
         self._hovered = True
@@ -246,25 +259,63 @@ class _CloseKey(QPushButton):
         self.update()
         super().leaveEvent(event)
 
+    def hideEvent(self, event) -> None:  # noqa: N802 - Qt override
+        self._hovered = False  # 접으며 사라진 단추가 다시 나올 때 눌린 색으로 남지 않게
+        super().hideEvent(event)
+
     def paintEvent(self, _event) -> None:  # noqa: N802 - Qt override
         win = self.window()
         t = win._theme if isinstance(win, VirtualPadWindow) else LIGHT_THEME
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         hot = self._hovered or self.isDown()
+        closing = self._kind == BAR_CLOSE
         if hot:
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(t.pad_close_hover))
-            p.drawRoundedRect(QRectF(self.rect()), 6, 6)
-        ink = QColor(t.pad_close_hover_ink if hot else t.pad_ink)
-        p.setPen(QPen(ink, 1.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-        cx, cy, r = self.width() / 2.0, self.height() / 2.0, 4.5
-        p.drawLine(QPointF(cx - r, cy - r), QPointF(cx + r, cy + r))
-        p.drawLine(QPointF(cx - r, cy + r), QPointF(cx + r, cy - r))
+            p.setBrush(QColor(t.pad_close_hover if closing else t.pad_key_hover))
+            p.drawRoundedRect(QRectF(self.rect()), 8, 8)
+        box = QRect(0, 0, 16, 16)
+        box.moveCenter(self.rect().center())
+        make_icon(self._ICONS[self._kind], t.pad_close_hover_ink if hot and closing else t.pad_ink, 16).paint(p, box)
+
+
+def draw_layout_thumb(
+    p: QPainter, area: QRectF, rules: list[WindowRule], monitors: int, theme: ThemeTokens, align_right: bool = False
+) -> bool:
+    """저장한 창 배치를 줄인 그림. 설정 창의 모니터 그림과 같은 색을 쓴다. 자리가 너무 작으면 그리지 않고 False."""
+    gap = 3.0
+    count = max(1, monitors)
+    h = min(area.height(), (area.width() - gap * (count - 1)) / count / 1.6)
+    if h < 8:
+        return False
+    w = h * 1.6
+    total = w * count + gap * (count - 1)
+    left = area.right() - total if align_right else area.left()
+    top = area.top() if align_right else area.center().y() - h / 2
+    edge = 1.5 if h < 24 else 2.0
+    p.save()
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QColor(theme.monitor))
+    screens = [QRectF(left + i * (w + gap), top, w, h) for i in range(count)]
+    for screen in screens:
+        p.drawRoundedRect(screen, min(5.0, h * 0.16), min(5.0, h * 0.16))
+    for i, rule in enumerate(rules):
+        if not rule.enabled:
+            continue
+        inner = screens[min(rule.monitor_index, count - 1)].adjusted(edge, edge, -edge, -edge)
+        r = rule.rect.clamped()
+        box = QRectF(
+            inner.x() + r.x * inner.width(), inner.y() + r.y * inner.height(), r.w * inner.width(), r.h * inner.height()
+        ).adjusted(0.5, 0.5, -0.5, -0.5)
+        p.setPen(QPen(QColor(theme.monitor), 1.0))
+        p.setBrush(QColor(theme.window_colors[i % len(theme.window_colors)]))
+        p.drawRoundedRect(box, 2.0, 2.0)
+    p.restore()
+    return True
 
 
 class PadSlotButton(PadKey):
-    """작업공간 한 칸: 큰 번호, 이름, 작업공간 색. 칸이 작으면 이름 대신 색 막대를 그린다."""
+    """작업공간 한 칸. 저장한 칸은 번호·배치 그림·이름·단축키, 빈 칸은 번호와 '+ 저장하기'. 칸이 작으면 덜어 낸다."""
 
     capture_requested = Signal(int)
     edit_requested = Signal(int)
@@ -287,6 +338,7 @@ class PadSlotButton(PadKey):
         self._topology_key = topology_key
         self._compact = compact
         self._is_active = is_active
+        self._lead = False  # 저장한 것이 하나도 없을 때 가장 먼저 누를 칸
 
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -331,7 +383,7 @@ class PadSlotButton(PadKey):
         if self._slot.name:
             return self._slot.name
         filled = self._slot.active_rule_count(self._topology_key) > 0
-        return f"작업공간 {self._slot.slot_id}" if filled else "빈 공간"
+        return f"작업공간 {self._slot.slot_id}" if filled else "저장하기"
 
     def focusInEvent(self, event) -> None:
         super().focusInEvent(event)
@@ -409,41 +461,100 @@ class PadSlotButton(PadKey):
         empty = self._slot.active_rule_count(self._topology_key) == 0
         t = self._theme
         if self._is_active:
-            fill, ink = t.point, t.point_ink
+            fill, ink, quiet = t.point, t.point_ink, t.point_ink
+        elif self._lead and empty:
+            fill, ink = (t.accent_hover if self._hovered else t.accent), t.accent_ink
+            quiet = ink
         else:
             fill, ink = (t.pad_key_hover if self._hovered else t.pad_key), t.pad_ink
+            quiet = ink if self._hovered else t.muted
         self.paint_key(p, fill)
+        number_ink = quiet if empty else ink
+        mark = ink if self._is_active else mark_color(self._slot.accent or t.point, fill)
+        if self._compact:
+            self._paint_small(p, empty, number_ink, mark)
+        else:
+            self._paint_full(p, empty, ink, number_ink, quiet, mark)
 
+    def _saved_layout(self) -> tuple[list[WindowRule], int]:
+        key = self._slot.effective_topology_key(self._topology_key)
+        return self._slot.rules_for_topology(self._topology_key), topology_monitor_count(key or self._topology_key)
+
+    def _paint_full(self, p: QPainter, empty: bool, ink: str, number_ink: str, quiet: str, mark: str) -> None:
         w, h = float(self.width()), float(self.height())
-        label = not self._compact
-        num_color = QColor(ink)
-        if empty and not self._is_active and not self._hovered:
-            num_color.setAlpha(165)
-        num = int(min(66.0, w * 0.58, h * (0.49 if label else 0.64)))
-        size = min(18, int(w / 6)) if label else 0
-        # 시안처럼 번호와 이름을 한 덩이로 가운데에 둔다 (이름 줄 높이는 글자의 1.5배)
-        block = num + (2 + size * 1.5 if label else 0)
-        top = (h - block) / 2
-        p.setPen(num_color)
-        p.setFont(ui_font(num, 820, 96.0))
-        p.drawText(
-            QRectF(0, top - num * 0.25, w, num * 1.5), Qt.AlignmentFlag.AlignCenter, str(self._slot.slot_id)
-        )
-        mark = QColor(ink if self._is_active else mark_color(self._slot.accent or t.point, fill))
-        if label:
-            p.setFont(ui_font(size, 710, 96.0))
-            room = w - 12
-            text = p.fontMetrics().elidedText(self.label_text(), Qt.TextElideMode.ElideRight, int(room))
-            p.drawText(QRectF(6, top + num + 2, room, size * 1.5), Qt.AlignmentFlag.AlignCenter, text)
-            if not empty and min(w, h) >= 112:
-                side = min(24.0, w * 0.15)
-                box = QRectF(w - side - 12, 12, side, side)
-                draw_vector_icon(p, self._slot.icon, box, mark, 1.8)
-        elif not empty:
-            bar = QRectF(w * 0.385, h * 0.94 - 4, w * 0.23, 4)
+        pad = max(8.0, min(14.0, min(w, h) * 0.11))
+        number, size = cell_type_sizes(w, h)
+        p.setPen(QColor(number_ink))
+        p.setFont(ui_font(number, 820, 96.0))
+        fm = p.fontMetrics()
+        cap = float(fm.capHeight())
+        text = str(self._slot.slot_id)
+        p.drawText(QPointF(pad - fm.leftBearing(text), pad + cap), text)
+        right_of_number = pad + fm.horizontalAdvance(text) + 8
+
+        # 아랫줄: 이름(저장한 칸) 또는 할 일(빈 칸)
+        p.setFont(ui_font(size, 720, 96.0))
+        fm = p.fontMetrics()
+        baseline = h - pad - 1
+        left = pad
+        if not empty and w >= 100:
+            side = size - 2.0
+            draw_vector_icon(p, self._slot.icon, QRectF(pad, baseline - side + 1, side, side), QColor(mark), 1.6)
+            left += side + 6
+        label, room = self.label_text(), int(w - left - pad + 4)
+        while size > 12 and fm.horizontalAdvance(label) > room:  # 자르기 전에 먼저 조금 줄여 본다
+            size -= 1
+            p.setFont(ui_font(size, 720, 96.0))
+            fm = p.fontMetrics()
+        if not self._slot.name and fm.horizontalAdvance(label) > room:
+            label = label.split(" ")[0]  # 좁은 칸: 번호가 바로 위에 있으므로 '작업공간' 만 남긴다
+        p.setPen(QColor(ink if not empty else quiet))
+        p.drawText(QPointF(left, baseline), fm.elidedText(label, Qt.TextElideMode.ElideRight, room))
+
+        if empty:
+            side = 24 if h >= 92 else 18
+            box = QRect(0, 0, side, side)
+            box.moveCenter(QPoint(round(w - pad - side / 2 + 2), round(pad + cap / 2)))
+            make_icon("plus", quiet, side).paint(p, box)
+            return
+        rules, monitors = self._saved_layout()
+        middle_top = pad + cap + 8
+        middle = QRectF(pad, middle_top, w - pad * 2, baseline - fm.capHeight() - 7 - middle_top)
+        if middle.height() < 14:  # 낮은 칸: 번호 옆에 그린다
+            beside = QRectF(right_of_number, pad, w - pad - right_of_number, cap + 4)
+            draw_layout_thumb(p, beside, rules, monitors, self._theme, True)
+            return
+        draw_layout_thumb(p, middle, rules, monitors, self._theme)
+        p.setFont(ui_font(11, 620, 98.0))
+        fm = p.fontMetrics()
+        hotkey = self._slot.hotkey
+        if hotkey and fm.horizontalAdvance(hotkey) <= w - pad - right_of_number + 2:  # 안 들어가면 자르지 않고 툴팁에만
+            p.setPen(QColor(quiet))
+            p.drawText(QPointF(w - pad - fm.horizontalAdvance(hotkey), pad + fm.capHeight()), hotkey)
+
+    def _paint_small(self, p: QPainter, empty: bool, number_ink: str, mark: str) -> None:
+        w, h = float(self.width()), float(self.height())
+        both = w >= 36 and h >= 52  # 번호 아래에 배치 그림이나 + 가 들어가는 칸
+        number = int(min(40.0, w * 0.56, h * (0.36 if both else 0.62)))
+        p.setPen(QColor(number_ink))
+        p.setFont(ui_font(number, 820, 96.0))
+        number_box = QRectF(0, h * 0.1, w, h * 0.42) if both else QRectF(0, 0, w, h)
+        p.drawText(number_box, Qt.AlignmentFlag.AlignCenter, str(self._slot.slot_id))
+        if both and empty:
+            box = QRect(0, 0, 16, 16)
+            box.moveCenter(QPoint(round(w / 2), round(h * 0.72)))
+            make_icon("plus", number_ink, 16).paint(p, box)
+            return
+        if both:
+            rules, monitors = self._saved_layout()
+            room = w - 10
+            width = min(room, h * 0.3 * 1.6 * monitors + 3 * (monitors - 1))
+            if draw_layout_thumb(p, QRectF((w - width) / 2, h * 0.57, width, h * 0.3), rules, monitors, self._theme):
+                return
+        if not empty:
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(mark)
-            p.drawRoundedRect(bar, 2, 2)
+            p.setBrush(QColor(mark))
+            p.drawRoundedRect(QRectF(w * 0.385, h * 0.94 - 4, w * 0.23, 4), 2, 2)
 
 
 class VirtualPadWindow(QWidget):
@@ -485,6 +596,7 @@ class VirtualPadWindow(QWidget):
         self._resize_start_geom: QRect | None = None
         self._page_offset = 0
         self._layout_info: PadLayoutInfo | None = None
+        self._chrome: PadChrome | None = None
         self._last_unfolded_size: QSize | None = None
         self._collapsed = False
         self._expanded_size: QSize | None = None
@@ -544,8 +656,12 @@ class VirtualPadWindow(QWidget):
         self._chip.clicked.connect(lambda: self.expand())
         self._chip.hide()
 
-        # 끄기(X) 단추: 칸·알약 위에 얹는다 (맨 마지막에 만들어 맨 위)
-        self._close_btn = _CloseKey(self)
+        # 머리줄 단추. 끄기(X)는 알약에서도 쓴다 (맨 마지막에 만들어 맨 위)
+        self._gear_btn = _BarKey(BAR_SETTINGS, "설정", self)
+        self._gear_btn.clicked.connect(lambda: self.open_settings_requested.emit())
+        self._min_btn = _BarKey(BAR_FOLD, "작게 접기", self)
+        self._min_btn.clicked.connect(lambda: self.collapse())
+        self._close_btn = _BarKey(BAR_CLOSE, f"{APP_NAME} 끄기", self)
         self._close_btn.clicked.connect(lambda: self.quit_requested.emit())
 
         initial_size = config.pad_size or [406, 441]
@@ -834,67 +950,113 @@ class VirtualPadWindow(QWidget):
             return
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        radius = max(14.0, min(min(self.width(), self.height()) * 0.08, 32.0))
+        radius = max(14.0, min(min(self.width(), self.height()) * 0.08, 24.0))  # 머리줄 단추가 모서리에 걸리지 않는 크기
         p.setPen(QPen(QColor(self._theme.pad_edge), 1.0))
         p.setBrush(QColor(self._theme.pad_bg))
         p.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), radius, radius)
+        if self._chrome is not None:
+            self._paint_bar(p, self._chrome)
+            if self._chrome.guide is not None:
+                self._paint_guide(p, QRectF(*self._chrome.guide))
+
+    def _paint_bar(self, p: QPainter, chrome: PadChrome) -> None:
+        """머리줄 왼쪽의 아이콘과 앱 이름. 자리가 모자라면 이름, 아이콘 순서로 뺀다."""
+        if chrome.bar is None or chrome.bar[0] > 0:  # 오른쪽에 세운 머리줄에는 단추만 있다
+            return
+        x, y, _w, h = chrome.bar
+        room_end = min(b[0] for b in chrome.buttons.values()) - 6
+        side = 22 if h >= 32 else 18
+        x += 14 if h >= 32 else 10
+        if x + side > room_end:
+            return
+        mid = y + h / 2 + 1
+        make_app_icon().paint(p, QRect(x, round(mid - side / 2), side, side))
+        x += side + 7
+        p.setFont(ui_font(14 if h >= 32 else 13, 780))
+        fm = p.fontMetrics()
+        if x + fm.horizontalAdvance(APP_NAME) > room_end:
+            return
+        p.setPen(QColor(self._theme.pad_ink))
+        base = mid + fm.capHeight() / 2
+        p.drawText(QPointF(x, base), APP_NAME)
+        if chrome.guide is not None or not self._nothing_saved():
+            return
+        # 안내 면이 들어갈 높이가 없는 한 줄 보기에서는 머리줄의 빈 곳에 쓴다
+        x += fm.horizontalAdvance(APP_NAME) + 14
+        p.setFont(ui_font(12, 600))
+        fm = p.fontMetrics()
+        for text in (f"{GUIDE_SAVE} {GUIDE_RESTORE}", GUIDE_SAVE):
+            if x + fm.horizontalAdvance(text) <= room_end:
+                p.setPen(QColor(self._theme.muted))
+                p.drawText(QPointF(x, mid + fm.capHeight() / 2), text)
+                return
+
+    def _paint_guide(self, p: QPainter, box: QRectF) -> None:
+        """저장한 작업공간이 하나도 없을 때만 보이는 두 줄 안내."""
+        t = self._theme
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(t.point_soft))
+        p.drawRoundedRect(box, 16, 16)
+        room = box.width() - 28
+        size = 16
+        while size > 11 and max(
+            QFontMetricsF(ui_font(size, w)).horizontalAdvance(text) for text, w in ((GUIDE_SAVE, 740), (GUIDE_RESTORE, 560))
+        ) > room:
+            size -= 1
+        p.setPen(QColor(t.ink))
+        for text, weight, y in ((GUIDE_SAVE, 740, 0.0), (GUIDE_RESTORE, 560, 0.46)):
+            p.setFont(ui_font(size, weight))
+            line = QRectF(box.x() + 14, box.y() + box.height() * (0.05 + y), room, box.height() * 0.46)
+            p.drawText(line, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)
+
+    def _nothing_saved(self) -> bool:
+        return all(slot.is_empty() for slot in self._config.slots)
 
     def _relayout(self) -> None:
         """현재 창 크기에 맞춰 접힘 여부를 정하고 칸을 다시 놓는다."""
-        if not getattr(self, "_buttons", None) or not hasattr(self, "_fold_btn"):
+        if not getattr(self, "_buttons", None) or not hasattr(self, "_close_btn"):
             return
         if self._collapsed:
             self._key_area.hide()
             self._fold_btn.hide()
             self._chip.setGeometry(self.rect())
             self._chip.show()
-            self._place_close(True)
+            self._place_bar({BAR_CLOSE: (
+                self.width() - PAD_CHIP_INSET - PAD_CHIP_CLOSE, (self.height() - PAD_CHIP_CLOSE) // 2,
+                PAD_CHIP_CLOSE, PAD_CHIP_CLOSE,
+            )})
             self.update()
             return
         self._chip.hide()
-        self._layout_info = compute_pad_layout(self.width(), self.height())
+        guide = self._nothing_saved()
+        self.setAccessibleDescription(f"{GUIDE_SAVE} {GUIDE_RESTORE}" if guide else "")
+        self._chrome = compute_pad_chrome(self.width(), self.height(), guide)
+        self._layout_info = self._chrome.layout
+        for i, btn in enumerate(self._buttons):
+            btn._lead = guide and i == 0
         fold = self._layout_info.is_fold
-        self._key_area.setGeometry(self.rect())
+        self._key_area.setGeometry(*self._chrome.content)
         self._fold_btn.setGeometry(self.rect())
         self._key_area.setVisible(not fold)
         self._fold_btn.setVisible(fold)
         self.update()
+        self._place_bar(self._chrome.buttons)
         if fold:
-            self._place_close(False)
             return
         if self._layout_info.mode == PAD_MODE_GRID and max(self.width(), self.height()) >= 200:
             # 칸이 다 보이는 넉넉한 크기(한 줄 640×120 포함)만 '펼친 크기'로 기억
             self._last_unfolded_size = QSize(self.width(), self.height())
         self._place_keys()
-        self._place_close(True)
 
-    def _close_covers_a_key(self) -> bool:
-        """X 자리가 보이는 칸의 가운데 절반(가로·세로 25~75%)을 가리는가. 좁은 막대에서는 칸이 눌리지 않게 X 를 숨긴다."""
-        spot = QRect(
-            self.width() - PAD_CLOSE_WIDTH - PAD_CLOSE_INSET, PAD_CLOSE_INSET, PAD_CLOSE_WIDTH, PAD_CLOSE_HEIGHT
-        )
-        keys = [b for b in (*self._buttons, self._more_btn) if b.isVisible()]
-        for key in keys:
-            g = key.geometry()
-            core = QRect(
-                g.x() + g.width() // 4, g.y() + g.height() // 4, max(1, g.width() // 2), max(1, g.height() // 2)
-            )
-            if core.intersects(spot):
-                return True
-        return False
-
-    def _place_close(self, visible: bool) -> None:
-        """끄기(X) 단추를 오른쪽 위 모서리에 둔다. 아이콘 하나로 줄어든 64×64급이거나 칸 가운데를 가리게 되면 숨긴다(트레이로 끈다)."""
-        btn = getattr(self, "_close_btn", None)
-        if btn is None:
-            return
-        if visible and not self._collapsed and self._close_covers_a_key():
-            visible = False
-        btn.setVisible(visible)
-        btn.update()  # 테마가 바뀌었을 수 있다
-        if visible:
-            btn.move(self.width() - PAD_CLOSE_WIDTH - PAD_CLOSE_INSET, PAD_CLOSE_INSET)
-            btn.raise_()
+    def _place_bar(self, places: dict[str, tuple[int, int, int, int]]) -> None:
+        """머리줄 단추를 놓는다. 자리가 없는 단추는 숨긴다(오른쪽 클릭 메뉴에는 그대로 있다)."""
+        for kind, btn in ((BAR_SETTINGS, self._gear_btn), (BAR_FOLD, self._min_btn), (BAR_CLOSE, self._close_btn)):
+            place = places.get(kind)
+            btn.setVisible(place is not None)
+            if place is not None:
+                btn.setGeometry(*place)
+                btn.raise_()
+                btn.update()  # 테마가 바뀌었을 수 있다
 
     def _place_keys(self) -> None:
         """칸을 배치한다. 보이지 않는 칸은 반드시 숨긴다."""
@@ -938,7 +1100,7 @@ class VirtualPadWindow(QWidget):
         menu.deleteLater()
 
     def add_pad_actions(self, menu: QMenu) -> None:
-        """패드에는 단추 줄이 없으므로 패드 기능은 모두 이 메뉴에 둔다."""
+        """패드 기능은 모두 이 메뉴에도 있다 (머리줄에는 자주 쓰는 셋만 보인다)."""
         if self._collapsed:
             menu.addAction("패드 펼치기").triggered.connect(lambda: self.expand())  # triggered(bool) 가 notify 로 새지 않게
             menu.addSeparator()
@@ -1079,6 +1241,27 @@ class VirtualPadWindow(QWidget):
         finally:
             self._batching = False
         self.batch_finished.emit()
+
+    def fit_on_screen(self) -> bool:
+        """펼친 패드를 지금 있는 화면 안에 통째로 넣는다(화면보다 크면 줄인다). 바뀌었으면 True."""
+        areas = self._work_areas()
+        if self._collapsed or not areas:
+            return False
+        before = QRect(self.geometry())
+        center = before.center()
+        area = pick_work_area(center.x(), center.y(), areas)
+        w = max(PAD_MIN_WIDTH, min(before.width(), area[2]))
+        h = max(PAD_MIN_HEIGHT, min(before.height(), area[3]))
+        self.setGeometry(*clamp_into_area(before.x(), before.y(), w, h, area), w, h)
+        return self.geometry() != before
+
+    def is_larger_than_screen(self) -> bool:
+        areas = self._work_areas()
+        if self._collapsed or not areas:
+            return False
+        center = self.geometry().center()
+        area = pick_work_area(center.x(), center.y(), areas)
+        return self.width() > area[2] or self.height() > area[3]
 
     def ensure_chip_visible(self) -> QPoint | None:
         """모니터가 빠져 알약이 화면 밖에 남았으면 주 모니터 오른쪽 아래 가장자리로 데려온다."""

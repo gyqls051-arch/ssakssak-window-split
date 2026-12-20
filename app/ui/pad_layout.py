@@ -14,9 +14,10 @@ CELL_MIN = 32  # 셀 한 변의 최소 크기 (px)
 GAP_MIN = 4
 GAP_MAX = 12
 GAP_DIVISOR = 18
+CELL_MIN_TIGHT = 24  # 머리줄이 자리를 나눠 쓰는 작은 패드에서 셀 한 변의 최소 크기
 FOLD_MAX_EDGE = 119  # 어느 레이아웃도 못 놓고 긴 변이 이 값 미만이면 접힘
-LABEL_MIN_CELL_W = 79  # 셀 폭이 이 이상이고
-LABEL_MIN_CELL_H = 60  # 셀 높이가 이 이상이면 슬롯 이름 표시
+LABEL_MIN_CELL_W = 60  # 셀 폭이 이 이상이고 (한 줄 보기 640×120 의 칸도 이름이 보인다)
+LABEL_MIN_CELL_H = 58  # 셀 높이가 이 이상이면 슬롯 이름 표시
 
 PAD_MODE_GRID = "grid"  # 9개 슬롯을 9x1/1x9/3x3 그리드로 모두 표시
 PAD_MODE_PAGED = "paged"  # 좁은 스트립: 일부 슬롯 + '더 보기' 단추
@@ -48,7 +49,9 @@ def compute_gap(width: int, height: int) -> int:
     return min(GAP_MAX, max(GAP_MIN, min(width, height) // GAP_DIVISOR))
 
 
-def compute_pad_layout(width: int, height: int) -> PadLayoutInfo:
+def compute_pad_layout(
+    width: int, height: int, cell_min: int = CELL_MIN, may_fold: bool = True
+) -> PadLayoutInfo:
     """주어진 가용 영역 크기에 대한 최적 패드 레이아웃을 계산한다.
 
     시안 알고리즘:
@@ -66,7 +69,7 @@ def compute_pad_layout(width: int, height: int) -> PadLayoutInfo:
     for cols, rows in GRID_SHAPES:
         cell_w = (w - gap * (cols + 1)) / cols
         cell_h = (h - gap * (rows + 1)) / rows
-        if min(cell_w, cell_h) >= CELL_MIN:
+        if min(cell_w, cell_h) >= cell_min:
             squareness = abs(math.log(cell_w / cell_h)) if cell_w > 0 and cell_h > 0 else 999.0
             options.append((squareness, cols, rows, cell_w, cell_h))
 
@@ -85,7 +88,7 @@ def compute_pad_layout(width: int, height: int) -> PadLayoutInfo:
             visible_slots=9,
         )
 
-    if max(w, h) < FOLD_MAX_EDGE:
+    if may_fold and max(w, h) < FOLD_MAX_EDGE:
         return PadLayoutInfo(
             mode=PAD_MODE_FOLD,
             cols=1,
@@ -113,6 +116,72 @@ def compute_pad_layout(width: int, height: int) -> PadLayoutInfo:
         show_label=False,
         visible_slots=max(1, int(slots) - 1),  # 마지막 칸은 '더 보기' 단추
     )
+
+
+# ── 머리줄 ────────────────────────────────────────────────
+# 머리줄은 창 크기를 키우지 않고 패드 안에 들어간다: 저장된 크기·위치를 그대로 쓸 수 있다.
+BAR_SETTINGS, BAR_FOLD, BAR_CLOSE = "settings", "fold", "close"
+SIDE_BAR_MAX_HEIGHT = 100  # 이보다 낮고 옆으로 긴 패드는 머리줄을 오른쪽 끝에 세로로 세운다
+GUIDE_HEIGHT = 56
+
+Box = tuple[int, int, int, int]  # (x, y, w, h), 패드 안쪽 논리 px
+
+
+@dataclass(frozen=True)
+class PadChrome:
+    """한 창 크기에서 머리줄·안내·번호 칸이 차지하는 자리."""
+
+    bar: Box | None  # None 이면 머리줄 없음(아이콘 하나로 줄인 크기)
+    buttons: dict[str, Box]
+    content: Box  # 번호 칸이 쓰는 영역
+    guide: Box | None
+    layout: PadLayoutInfo
+
+
+def compute_pad_chrome(width: int, height: int, guide: bool = False) -> PadChrome:
+    """머리줄과 첫 안내의 자리를 정하고, 남은 곳에 번호 칸을 놓는다.
+
+    머리줄이 들어가도 예전에 아홉 칸이 다 보이던 크기에서는 여전히 아홉 칸이 다 보인다.
+    """
+    w, h = max(1, int(width)), max(1, int(height))
+    full = compute_pad_layout(w, h)
+    if full.is_fold:
+        return PadChrome(None, {}, (0, 0, w, h), None, full)
+
+    def fit(cw: int, ch: int) -> PadLayoutInfo:
+        tight = CELL_MIN_TIGHT if full.mode == PAD_MODE_GRID else CELL_MIN
+        return compute_pad_layout(cw, ch, tight, may_fold=False)
+
+    if w > h and h < SIDE_BAR_MAX_HEIGHT:
+        bw, bh, inset = 26, 24, 5
+        names = (BAR_CLOSE, BAR_FOLD, BAR_SETTINGS) if h >= 92 else (BAR_CLOSE, BAR_FOLD)
+        step = (h - 2 * inset - bh) // (len(names) - 1)
+        x = w - inset - bw
+        buttons = {name: (x, inset + i * min(step, bh + 6), bw, bh) for i, name in enumerate(names)}
+        content = (0, 0, x, h)
+        return PadChrome((x, 0, w - x, h), buttons, content, None, fit(content[2], content[3]))
+
+    roomy = w >= 200 and h >= 200
+    bar_h, bw, bh, inset = (36, 32, 28, 8) if roomy else (28, 26, 22, 5)
+    names = (BAR_CLOSE, BAR_FOLD, BAR_SETTINGS) if w >= 96 else (BAR_CLOSE, BAR_FOLD)
+    top = (bar_h - bh + 1) // 2 + (1 if roomy else 0)
+    buttons = {name: (w - inset - bw * (i + 1), top, bw, bh) for i, name in enumerate(names)}
+    content_top = bar_h - (6 if roomy else 2)  # 칸 바깥 간격이 머리줄과 겹치는 만큼 아낀다
+    if guide and w >= 300:
+        guide_box = (GAP_MAX, bar_h + 2, w - 2 * GAP_MAX, GUIDE_HEIGHT)
+        below = guide_box[1] + guide_box[3]
+        info = fit(w, h - below)
+        if info.mode == PAD_MODE_GRID and info.show_label:
+            return PadChrome((0, 0, w, bar_h), buttons, (0, below, w, h - below), guide_box, info)
+    content = (0, content_top, w, h - content_top)
+    return PadChrome((0, 0, w, bar_h), buttons, content, None, fit(content[2], content[3]))
+
+
+def cell_type_sizes(cell_w: float, cell_h: float) -> tuple[int, int]:
+    """이름이 보이는 칸의 (번호, 이름) 글자 크기."""
+    number = int(max(20, min(46.0, cell_w * 0.36, cell_h * 0.34)))
+    label = int(max(12, min(17.0, cell_w / 7)))
+    return number, label
 
 
 def clamp_pad_size(width: int, height: int, max_w: int, max_h: int,

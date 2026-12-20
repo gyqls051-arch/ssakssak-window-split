@@ -9,7 +9,7 @@ from pathlib import Path
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
-from PySide6.QtCore import QPointF, Qt
+from PySide6.QtCore import QPoint, QPointF, Qt
 from PySide6.QtGui import QColor
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
@@ -129,5 +129,6 @@ def test_pad_follows_theme(theme) -> None:
     pad.refresh(_config(), theme, TOPO, 1)
     img = pad.grab().toImage()
     assert img.pixelColor(203, 5).name() == theme.pad_bg
-    assert img.pixelColor(pad._buttons[0].geometry().center().x(), pad._buttons[0].y() + 8).name() == theme.point
-    assert img.pixelColor(pad._buttons[4].geometry().center().x(), pad._buttons[4].y() + 8).name() == theme.pad_key
+    for index, expected in ((0, theme.point), (4, theme.pad_key)):
+        key = pad._buttons[index]
+        assert img.pixelColor(key.mapTo(pad, QPoint(key.width() // 2, 8))).name() == expected

@@ -5,8 +5,8 @@ from __future__ import annotations
 import os
 from typing import Callable
 
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QPainter, QPen
+from PySide6.QtCore import QPointF, QRect, QRectF, Qt, Signal
+from PySide6.QtGui import QColor, QPainter, QPen, QRegion
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -46,6 +46,29 @@ from app.ui.dialogs import ConfirmDialog
 from app.ui.icons import color_icon, make_icon
 from app.ui.theme import ThemeTokens, color, plain_label, ui_font
 from app.ui.widgets import ElideLabel, QuietCombo, SoftDialog, describe_rect, icon_button, rule_line
+
+
+VISIBLE_SHARE = 0.05  # 창의 이만큼도 안 보이면 다른 창에 가려진 것으로 본다
+
+
+def windows_seen_on_screen(windows: list[LiveWindow], monitors: list[MonitorInfo]) -> set[int]:
+    """지금 화면에 보이는 창의 핸들. windows 는 맨 앞 창부터(EnumWindows 순서)여야 한다."""
+
+    def area(region: QRegion) -> int:
+        return sum(r.width() * r.height() for r in region)
+
+    free = QRegion()
+    for mon in monitors:
+        free += QRect(*mon.monitor_rect.as_xywh())
+    seen: set[int] = set()
+    for win in windows:
+        if win.show_state == "minimized":
+            continue
+        own = QRegion(QRect(*win.extended_rect.as_xywh()))
+        if not monitors or area(own & free) >= max(1.0, area(own) * VISIBLE_SHARE):
+            seen.add(win.hwnd)
+        free -= own
+    return seen
 
 
 class MonitorPreviewCanvas(QWidget):
@@ -376,6 +399,7 @@ class CaptureDialog(SoftDialog):
         self.monitor_signature = monitor_signature(monitors)  # 같은 대수라도 장치가 바뀐 것을 알아보는 지문
         self.topology = self._topo  # 이 창이 열릴 때의 화면 구성. 저장하는 쪽이 아직 같은 구성인지 확인하는 데 쓴다
         self._live_windows: list[LiveWindow] = []
+        self._seen_handles: set[int] = set()  # 지금 화면에 보이는 창 (처음에 골라 두는 창)
         self._row_checks: list[tuple[QCheckBox, LiveWindow]] = []
         # 미리보기에서 사용자가 옮긴 창의 자리 (창 핸들 기준). 저장할 때 처음 캡처한 자리를 덮어쓴다
         self._placements: dict[int, Placement] = {}
@@ -448,15 +472,11 @@ class CaptureDialog(SoftDialog):
         self._count_lbl = plain_label("저장할 창", role="section")
         opt_row.addWidget(self._count_lbl)
         opt_row.addStretch(1)
-        for text, handler in (
-            ("전체 선택", lambda: self._set_all_checked(True)),
-            ("선택 해제", lambda: self._set_all_checked(False)),
-        ):
-            btn = QPushButton(text)
-            btn.setProperty("variant", "bare")
-            btn.setAutoDefault(False)
-            btn.clicked.connect(handler)
-            opt_row.addWidget(btn)
+        self._all_btn = QPushButton("전체 선택")
+        self._all_btn.setProperty("variant", "bare")
+        self._all_btn.setAutoDefault(False)
+        self._all_btn.clicked.connect(lambda: self._set_all_checked(not self._all_checked()))
+        opt_row.addWidget(self._all_btn)
         refresh_btn = icon_button("refresh", "창 목록 새로고침", theme.ink)
         refresh_btn.setAutoDefault(False)
         refresh_btn.clicked.connect(self._reload_windows)
@@ -548,6 +568,7 @@ class CaptureDialog(SoftDialog):
                 continue
             seen_handles.add(w.hwnd)
             self._live_windows.append(w)
+        self._seen_handles = windows_seen_on_screen(self._live_windows, self._monitors)
         assign_order_indices(self._live_windows)
 
         while self._list_layout.count():
@@ -594,7 +615,7 @@ class CaptureDialog(SoftDialog):
 
                 chk = QCheckBox()
                 chk.setAccessibleName(f"{name}, {win.title}")
-                chk.setChecked(win.show_state != "minimized")
+                chk.setChecked(win.hwnd in self._seen_handles)
                 chk.toggled.connect(self._update_preview)
                 rl.addWidget(chk)
 
@@ -630,9 +651,15 @@ class CaptureDialog(SoftDialog):
         self._list_layout.addStretch(1)
         self._update_preview()
 
+    def _all_checked(self) -> bool:
+        return bool(self._row_checks) and all(chk.isChecked() for chk, _ in self._row_checks)
+
     def _set_all_checked(self, checked: bool) -> None:
         for chk, _ in self._row_checks:
+            old = chk.blockSignals(True)  # 미리보기는 다 바꾼 뒤 한 번만 다시 그린다
             chk.setChecked(checked)
+            chk.blockSignals(old)
+        self._update_preview()
 
     def _selected_windows(self) -> list[LiveWindow]:
         return [w for chk, w in self._row_checks if chk.isChecked()]
@@ -649,6 +676,8 @@ class CaptureDialog(SoftDialog):
         self._preview.update_preview(self._monitors, rules, self._theme)
         self._count_lbl.setText(f"저장할 창 {len(selected)}/{len(self._live_windows)}")
         self._save_btn.setEnabled(len(selected) > 0)
+        self._all_btn.setText("전체 해제" if self._all_checked() else "전체 선택")
+        self._all_btn.setEnabled(bool(self._row_checks))
         self._refresh_pos_buttons()
 
     # ── 미리보기에서 창 자리 바꾸기 ─────────────────────────
@@ -684,7 +713,9 @@ class CaptureDialog(SoftDialog):
         text = f"모니터 {mon.index + 1} · " + describe_rect(
             pixel_to_norm(ref_rect, mon.work_rect), win.show_state == "maximized"
         )
-        return text + (" · 최소화" if win.show_state == "minimized" else "")
+        if win.show_state == "minimized":
+            return text + " · 최소화"
+        return text if win.hwnd in self._seen_handles else text + " · 가려짐"
 
     def _refresh_pos_buttons(self) -> None:
         for win in self._live_windows:

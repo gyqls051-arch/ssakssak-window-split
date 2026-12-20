@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import os
 import sys
 import tempfile
@@ -108,6 +109,7 @@ def main() -> int:
     from PySide6.QtWidgets import QApplication, QWidget
 
     from app import APP_VERSION
+    from app.models import AppConfig
     from app.switcher import SwitchIssue
     from app.ui.capture_dialog import CaptureDialog
     from app.ui.dialogs import (
@@ -188,6 +190,21 @@ def main() -> int:
         for w, h in ((64, 64), (64, 200), (200, 64), (130, 130), (200, 200), (640, 98), (100, 640), (406, 441),
                      (504, 504), (640, 640)):
             shot(f"pad-{w}x{h}", pad, (w, h), args.desk)
+        pad.collapse(notify=False)
+        shot("pad-chip", pad, None, args.desk)
+        pad.expand(notify=False)
+        fresh = AppConfig()
+        fresh.ensure_nine_slots()
+        first = VirtualPadWindow(fresh, theme, TOPO)
+        for w, h in ((406, 441), (406, 336), (640, 120), (640, 98), (120, 640), (130, 130), (200, 300), (64, 200)):
+            shot(f"pad-first-{w}x{h}", first, (w, h), args.desk)
+        first.hide()
+        # 하나만 저장하고 나머지는 빈 패드
+        fresh.slots[0] = copy.deepcopy(cfg.slots[0])
+        first.refresh(fresh, theme, TOPO, 0)
+        for w, h in ((406, 441), (640, 120)):
+            shot(f"pad-one-{w}x{h}", first, (w, h), args.desk)
+        first.hide()
         pad.resize(406, 441)
         pad._buttons[4]._hovered = True
         pad._buttons[1]._keyboard_focus = True
