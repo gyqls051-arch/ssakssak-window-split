@@ -99,6 +99,7 @@ Filename: "{app}\{#MyAppExeName}"; Description: "{#MyAppName} 지금 실행"; Fl
 ; Inno 는 [Run] 을 ssPostInstall(완료 표시)보다 먼저 하므로, 완료 표시를 쓴 바로 다음에 켜야 새 앱이 표시 없이 켜지는 틈이 없다.
 
 [Code]
+#include "installer_path_guard.iss"
 { 앱 안 업데이트로 떠 있는 설치 프로그램은 앱이 아직 끝나지 않았을 수 있다(앱은 설치 프로그램이 뜬 것을 확인한 뒤에 끝난다).
   AppMutex 검사는 조용한 설치에서 곧바로 '취소'로 끝나므로, 그 검사 전에 앱이 끝나기를 최대 60초 기다린다. 직접 설치할 때는 기다리지 않는다. }
 function InitializeSetup(): Boolean;
