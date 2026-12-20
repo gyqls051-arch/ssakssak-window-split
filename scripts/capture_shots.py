@@ -255,9 +255,10 @@ def main() -> int:
     class _FakeFlow(QObject):
         state_changed = Signal(str, dict)
         state = "idle"
+        last_info: dict = {}
         busy = False
 
-        def start(self):
+        def start(self, expected=None):
             return True
 
         def cancel(self):
@@ -274,7 +275,7 @@ def main() -> int:
         "update-inapp-5-installing": [("ready", {"version": "1.2.0"}), ("installing", {})],
         "update-inapp-6-failed-offline": [("failed", {"code": "offline", "message": "인터넷에 연결하지 못했어요."})],
         "update-inapp-7-failed-digest": [("failed", {"code": "bad_digest", "message": "받은 파일이 공식 파일과 달라서 쓰지 않았어요."})],
-        "update-inapp-9-blocked-save": [("ready", {"version": "1.2.0"}), ("blocked", {"code": "save_failed", "message": "설정을 저장하지 못해서 업데이트를 멈췄어요. 앱은 그대로 켜 두었어요."})],
+        "update-inapp-9-blocked-save": [("ready", {"version": "1.2.0"}), ("ready", {"version": "1.2.0", "blocked": "설정을 저장하지 못해서 업데이트를 멈췄어요. 앱은 그대로 켜 두었어요."})],
         "update-inapp-8-failed-notready": [("failed", {"code": "not_ready", "message": "새 버전 파일을 아직 준비하는 중이에요. 잠시 뒤에 다시 해 보거나 다운로드 페이지에서 받아 주세요."})],
     }
     for name, events in steps.items():
@@ -284,6 +285,7 @@ def main() -> int:
             dlg.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
             dlg.show()
             for state, info in events:
+                flow.state, flow.last_info = state, dict(info)  # 화면은 신호가 아니라 이 상태를 읽어 그린다
                 flow.state_changed.emit(state, info)
             shot(name, dlg, backdrop=args.desk)
             dlg.hide()

@@ -8,12 +8,13 @@ from PySide6.QtCore import QObject, Signal
 
 from app import APP_VERSION
 from app import publisher_update as pu
+from app import update_product
 from app.storage import default_config_dir
 
 
 def in_app_update_available() -> bool:
     """공개키가 들어 있고 설치판으로 실행 중일 때만 '업데이트 받기'를 보인다(아니면 다운로드 페이지 열기)."""
-    return bool(pu.PUBLIC_KEY) and pu.installed_executable() is not None
+    return bool(pu.PUBLIC_KEY) and update_product.install_kind() == "installed"
 
 
 def update_cache_dir():
@@ -26,18 +27,18 @@ def default_updater() -> pu.PublisherUpdater:
 
 
 class UpdateFlow(QObject):
-    """UpdateSession 하나를 감싼다. state_changed(state, info) 는 화면 스레드로 전달된다."""
+    """UpdateSession 하나를 감싼다. state_changed 는 화면 스레드로 전달되지만, 화면은 실린 값이 아니라 state·last_info 를 읽어 그린다."""
 
     state_changed = Signal(str, dict)
 
-    def __init__(self, updater: pu.PublisherUpdater | None = None, install_exe=None, parent: QObject | None = None, *, run_async: bool = True) -> None:
+    def __init__(self, updater: pu.PublisherUpdater | None = None, installable: bool | None = None, parent: QObject | None = None, *, run_async: bool = True) -> None:
         super().__init__(parent)
-        # 앱을 닫기 전에 해야 할 일(설정 저장 등). False 를 돌려주면 설치를 시작하지 않고 앱을 그대로 둔다.
+        # 앱을 닫기 전에 해야 할 일(설정 저장 등). False 를 돌려주면 설치 프로그램을 띄우지 않고 앱을 그대로 둔다.
         self.precheck: Callable[[], bool] | None = None
         self.updater = updater or default_updater()
         self.session = pu.UpdateSession(
             self.updater,
-            pu.installed_executable() if install_exe is None else install_exe,
+            update_product.install_kind() == "installed" if installable is None else installable,
             self._emit,
             run_async=run_async,
         )
@@ -47,24 +48,21 @@ class UpdateFlow(QObject):
 
     @property
     def state(self) -> str:
-        return self.session.state
+        return self.session.snapshot()[0]
+
+    @property
+    def last_info(self) -> dict:
+        return self.session.snapshot()[1]
 
     @property
     def busy(self) -> bool:
-        return self.session.state in pu.UpdateSession.BUSY
+        return self.state in pu.UpdateSession.BUSY
 
-    def start(self) -> bool:
-        return self.session.start()
+    def start(self, expected: str | None = None) -> bool:
+        return self.session.start(expected)
 
     def cancel(self) -> None:
         self.session.cancel()
 
-    @property
-    def last_info(self) -> dict:
-        return dict(self.session.last_info)
-
     def confirm_install(self, minimized: bool = False) -> bool:
         return self.session.confirm_install(minimized, self.precheck)
-
-    def abort_handoff(self) -> None:
-        self.session.abort_handoff("save_failed")

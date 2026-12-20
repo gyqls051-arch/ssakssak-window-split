@@ -483,7 +483,7 @@ class UpdateDialog(SoftDialog):
     """
 
     # 다시 눌러 볼 만한 실패(네트워크·공간·취소). 서명·파일 확인 실패는 다시 눌러도 같으므로 페이지 안내만 한다.
-    RETRYABLE = ("offline", "timeout", "disk_full", "no_channel", "not_ready", "helper", "backup_bad")
+    RETRYABLE = ("offline", "timeout", "disk_full", "no_channel", "not_ready", "launch")
     install_requested = Signal(bool)
 
     def __init__(
@@ -509,6 +509,7 @@ class UpdateDialog(SoftDialog):
         latest = str(data.get("latest") or "")
         self._kind = kind
         self._flow = flow if kind in ("new_version", "force_update") else None
+        self._latest = latest  # 사용자에게 안내한 버전. 받기는 이 버전으로 고정된다
         self._handed_off = False
 
         candidate_url = str(data.get("download_url") or data.get("manual_url") or LATEST_RELEASE_URL)
@@ -637,7 +638,7 @@ class UpdateDialog(SoftDialog):
             self.finished.connect(self._disconnect_flow)
             # 창을 닫았다 다시 열어도 지금 진행 중인 상태를 그대로 그린다(받는 중·준비됨·설치 넘기는 중)
             if self._flow.state in ("checking", "downloading", "ready", "installing"):
-                self._on_flow_state(self._flow.state, dict(getattr(self._flow, "last_info", {}) or {}))
+                self._render()
 
     def _disconnect_flow(self, _result: int = 0) -> None:
         if self._flow is not None:
@@ -690,7 +691,7 @@ class UpdateDialog(SoftDialog):
     def _begin_update(self) -> None:
         if self._flow is None or self._flow.busy:
             return  # 두 번 눌러도 한 번만 시작한다
-        self._flow.start()
+        self._flow.start(self._latest)
 
     def _cancel_update(self) -> None:
         if self._flow is None:
@@ -712,12 +713,18 @@ class UpdateDialog(SoftDialog):
         if self._flow is None:
             return
         self._install_btn.setEnabled(False)
-        self._flow.confirm_install(self._minimized_start())
+        if not self._flow.confirm_install(self._minimized_start()):
+            self._render()  # 거절된 눌림(저장 실패 · 이미 취소됨 등)이면 지금 상태 그대로 다시 그려 단추를 되살린다
 
-    def _on_flow_state(self, state: str, info: dict) -> None:
-        if self._handed_off:
+    def _on_flow_state(self, _state: str = "", _info: dict | None = None) -> None:
+        self._render()  # 화면은 신호에 실린 값이 아니라 흐름의 지금 상태만 읽어 그린다(신호 순서가 뒤섞여도 멈추지 않는다)
+
+    def _render(self) -> None:
+        if self._handed_off or self._flow is None:
             return
-        latest = str(info.get("version") or "")
+        state = self._flow.state
+        info = dict(self._flow.last_info)
+        latest = str(info.get("version") or self._latest)
         if state == "checking":
             self._bar.setRange(0, 0)
             self._show_view(info=False, work_buttons=(self._cancel_btn,), status="새 버전을 확인하는 중이에요…", bar=True)
@@ -738,35 +745,30 @@ class UpdateDialog(SoftDialog):
         elif state == "ready":
             self._bar.setRange(0, 100)
             self._bar.setValue(100)
-            self._show_view(
-                info=False,
-                work_buttons=(self._install_btn, self._later_btn),
-                status=(
-                    f"v{latest} 내려받기와 확인을 마쳤어요. 지금 설치하면 설치 뒤 앱이 다시 열려요. "
-                    "작업공간과 설정, 패드 위치는 그대로예요."
-                ),
-                bar=True,
+            status = (
+                f"v{latest} 내려받기와 확인을 마쳤어요. 지금 설치하면 설치 뒤 앱이 다시 열려요. "
+                "작업공간과 설정, 패드 위치는 그대로예요."
             )
+            if info.get("blocked"):
+                # 설치를 시작하지 못했다(설정을 저장하지 못함 등). 앱은 그대로 켜져 있고 받은 파일도 그대로라 다시 눌러 볼 수 있다.
+                status = str(info["blocked"])
+            self._show_view(info=False, work_buttons=(self._install_btn, self._later_btn), status=status, bar=True)
             self._install_btn.setFocus()
         elif state == "installing":
             self._bar.setRange(0, 0)
-            self._show_view(info=False, work_buttons=(), status="설치를 준비하는 중이에요. 설치가 끝나면 앱이 다시 열려요…", bar=True)
+            self._show_view(info=False, work_buttons=(), status="설치 프로그램을 여는 중이에요. 설치가 끝나면 앱이 다시 열려요…", bar=True)
         elif state == "handed_off":
             self._handed_off = True
             self.install_requested.emit(True)
             self.accept()
-        elif state == "cancelled":
+        elif state in ("cancelled", "idle"):
             self._show_info_view()
-        elif state == "blocked":
-            # 설치를 시작하지 못했다(설정을 저장하지 못함 등). 앱은 그대로 켜져 있고 받은 파일도 그대로라 다시 눌러 볼 수 있다.
-            self._show_view(
-                info=False,
-                work_buttons=(self._install_btn, self._later_btn),
-                status=str(info.get("message") or "설치를 시작하지 못했어요. 앱은 그대로 켜 두었어요."),
-            )
         elif state == "failed":
             code = str(info.get("code") or "unknown")
             message = str(info.get("message") or "업데이트를 마치지 못했어요.")
+            if code == "changed":
+                self._show_view(info=False, work_buttons=(self._done_btn,), status=message)
+                return
             buttons = [self._page_btn]
             if code in self.RETRYABLE:
                 buttons.append(self._retry_btn)

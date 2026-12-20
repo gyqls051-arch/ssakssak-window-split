@@ -16,6 +16,7 @@ from PySide6.QtWidgets import QApplication, QDialog
 
 from app import APP_NAME, APP_USER_MODEL_ID, APP_VERSION, IPC_SERVER_NAME, MUTEX_NAME, VERSION_INFO_URL
 from app import publisher_update as pu
+from app import update_product
 from app.autostart import set_autostart_enabled
 from app.hotkeys import GlobalHotkeyManager
 from app.matcher import is_protected_window
@@ -154,16 +155,16 @@ SAVE_LOCKED_NOTICE = (
 
 
 UPDATE_RECHECK_SECONDS = 24 * 3600  # 켜 둔 채로 새 버전을 다시 확인하는 간격
+SIGNED_RESULT_SECONDS = {True: 3600, False: 600}  # 서명 목록 확인 결과를 기억하는 시간(쓸 수 없다는 결과는 짧게)
 
 
 class SsakWindowSplitController(QObject):
     """앱 전체 생명주기·UI·전환·단축키·자석 스냅·트레이 조율 컨트롤러."""
 
-    def __init__(self, qt_app: QApplication, start_minimized: bool = False, update_ack: str | None = None) -> None:
+    def __init__(self, qt_app: QApplication, start_minimized: bool = False) -> None:
         super().__init__()
         self._app = qt_app
         self._start_minimized = start_minimized
-        self._update_ack = update_ack  # 설치 도우미가 새 앱의 정상 시작을 확인하려고 넘긴 파일 경로
         self._backend = Win32Backend()
         self._switcher = WorkspaceSwitcher(self._backend)
         self._bridge = _AsyncBridge(self)
@@ -189,10 +190,10 @@ class SsakWindowSplitController(QObject):
         self._update_prefs_path = default_config_dir() / "update_prefs.json"
         self._update_prefs = load_alert_prefs(self._update_prefs_path)
         self._update_flow: UpdateFlow | None = None  # 앱 안 업데이트(설치판 + 공개키가 있을 때만 만든다)
-        # 새 버전 → 서명된 목록이 그 버전을 가리키는지(True 면 앱 안 업데이트, False 면 처음부터 다운로드 페이지 열기)
-        self._signed_ok: dict[str, bool] = {}
+        # 새 버전 → (서명된 목록이 그 버전을 가리키는지, 본 시각). True 면 앱 안 업데이트, False 면 처음부터 다운로드 페이지 열기.
+        # 결과는 오래 기억하지 않는다(SIGNED_RESULT_SECONDS): 서명 목록이 조금 늦게 올라오는 정상 배포 순서를 막지 않게.
+        self._signed_ok: dict[str, tuple[bool, float]] = {}
         self._probing: dict[str, list] = {}  # 확인 중인 버전 → 끝나면 이어서 할 일
-        self._signed_transient: set[str] = set()  # 인터넷 문제로 못 본 버전(다음 확인 때 다시 본다)
         self._pending_update: dict | None = None  # 새 버전이 알려져 있으면 그 확인 결과(트레이 메뉴 항목·말풍선용)
         self._announced_version = ""  # 이번 실행에서 이미 알린 새 버전(하루 한 번 확인이 같은 알림을 되풀이하지 않게)
         self._last_auto_check = time.time()
@@ -1057,15 +1058,12 @@ class SsakWindowSplitController(QObject):
         if self._quitting or clock - self._last_auto_check < UPDATE_RECHECK_SECONDS:
             return
         self._last_auto_check = clock
-        for version in self._signed_transient:
-            self._signed_ok.pop(version, None)
-        self._signed_transient.clear()
         self._check_update(manual=False, safety_only=not self._update_prefs.auto_check_enabled, scheduled=True)
 
     def _update_flow_for_dialog(self, latest: str = "") -> UpdateFlow | None:
         """설치판이고 공개키가 있고 서명된 목록이 이 버전을 가리킬 때만 앱 안 업데이트를 쓴다.
         아니면 None → 창은 처음부터 다운로드 페이지 열기로 동작한다(오류를 보이지 않는다)."""
-        if not in_app_update_available() or not self._signed_ok.get(latest):
+        if not in_app_update_available() or not self._signed_result(latest):
             return None
         if self._update_flow is None:
             self._update_flow = UpdateFlow(parent=self)
@@ -1073,37 +1071,45 @@ class SsakWindowSplitController(QObject):
             self._update_flow.precheck = self._save_for_update
         return self._update_flow
 
-    def _on_update_flow_state(self, state: str, _info: dict) -> None:
+    def _on_update_flow_state(self, state: str, info: dict) -> None:
         if state == "handed_off":
-            # 창이 먼저 닫히도록 한 박자 뒤에 끝낸다. 설치 도우미가 앱이 끝나기를 기다리고 있다.
+            # 창이 먼저 닫히도록 한 박자 뒤에 끝낸다. 설치 프로그램이 앱이 끝나기를 기다리고 있다.
             QTimer.singleShot(0, self._quit_for_update)
+        elif state == "failed" and info.get("code") == "changed":
+            # 받는 사이 서명된 목록이 바뀌었다: 오래된 안내는 버리고 새 안내를 다시 불러와 보여 준다
+            self._signed_ok.clear()
+            self._pending_update = None
+            self._tray.set_update_available("")
+            QTimer.singleShot(0, self._show_fresh_notice)
 
-    def _save_for_update(self) -> bool:
-        """앱을 닫기 전에 작업공간·설정·패드 위치를 저장한다. 저장하지 못하면 False (업데이트를 멈추고 앱을 켜 둔다).
-
-        읽기 잠금(_save_locked) 중에는 원본을 지키려고 쓰지 않는다. 이미 미확정 변경을 버린 상태라 잃을 것이 더 없어 통과한다."""
-        flushed = self._flush_auto_save()
-        if self._settings is not None:
-            self._settings.commit_pending_edits()
-        if self._save_locked:
-            return True
-        saved = self._safe_save_config(manual=True)
-        return bool(flushed and saved)
-
-    def _quit_for_update(self) -> None:
-        """업데이트 설치를 위해 끝낸다: 설정을 먼저 저장하고, 종료 안내(홍보 창) 없이 닫는다.
-        저장하지 못하면 도우미를 멈추고 앱을 그대로 켜 둔다."""
+    def _show_fresh_notice(self) -> None:
         if self._quitting:
             return
-        if not self._save_for_update():
-            if self._update_flow is not None:
-                self._update_flow.abort_handoff()
+        self._close_active_modal()
+        self._check_update(manual=True)
+
+    def _save_for_update(self) -> bool:
+        """설치 프로그램을 띄우기 전에 작업공간·설정·패드 위치를 저장한다. 하나라도 저장하지 못하면 False (업데이트를 멈추고 앱을 켜 둔다).
+
+        확인할 것: 모아 둔 자동 저장 · 입력 중이던 슬롯 이름(편집 확정) · 마지막 설정 저장. 셋 중 하나만 실패해도 False 다.
+        읽기 잠금(_save_locked) 중에는 원본을 지키려고 쓰지 않는다. 이미 미확정 변경을 버린 상태라 잃을 것이 더 없어 통과한다."""
+        flushed = self._flush_auto_save()
+        committed = self._settings.commit_pending_edits() if self._settings is not None else True
+        if self._save_locked:
+            return bool(flushed and committed)
+        saved = self._safe_save_config(manual=True)
+        ok = bool(flushed and committed and saved)
+        if not ok:
             self._notify_toast(
                 "설정을 저장하지 못해서 업데이트를 멈췄어요. 앱은 그대로 켜 두었어요. 저장 공간을 확인한 뒤 다시 해 주세요.",
                 is_warning=True,
             )
-            return
-        self._quit_immediately()
+        return ok
+
+    def _quit_for_update(self) -> None:
+        """설치 프로그램이 떠 있는 것을 확인한 뒤에만 불린다. 설정은 그 전에 저장했으므로 여기서는 종료 안내(홍보 창) 없이 닫기만 한다."""
+        if not self._quitting:
+            self._quit_immediately()
 
     def _remember_pending_update(self, result: dict) -> None:
         """새 버전이 알려지면 트레이 메뉴에 '새 버전으로 업데이트' 를 남긴다. 이 버전을 건너뛰기로 했다면 남기지 않는다."""
@@ -1111,7 +1117,18 @@ class SsakWindowSplitController(QObject):
         if self._update_prefs.skipped_version and self._update_prefs.skipped_version == latest and result.get("kind") != "force_update":
             return
         self._pending_update = dict(result)
-        self._tray.set_update_available(latest, in_app=bool(in_app_update_available() and self._signed_ok.get(latest)))
+        self._tray.set_update_available(latest, in_app=bool(in_app_update_available() and self._signed_result(latest)))
+
+    def _signed_result(self, latest: str) -> bool | None:
+        """서명된 목록이 이 버전을 가리키는지에 대한 최근 결과. 본 적 없거나 오래됐으면 None (다시 본다)."""
+        entry = self._signed_ok.get(latest)
+        if entry is None:
+            return None
+        ok, seen = entry
+        if time.time() - seen > SIGNED_RESULT_SECONDS[ok]:
+            del self._signed_ok[latest]
+            return None
+        return ok
 
     def _probe_signed(self, latest: str, then) -> None:
         """서명된 목록이 이 버전을 가리키는지 조용히 본다(작은 파일 하나). 끝나면 then() 을 화면 스레드에서 부른다."""
@@ -1130,9 +1147,7 @@ class SsakWindowSplitController(QObject):
         threading.Thread(target=work, name="ssak-signed-probe", daemon=True).start()
 
     def _on_signed_probed(self, latest: str, code: str) -> None:
-        self._signed_ok[latest] = code == "ok"
-        if code in pu.TRANSIENT_CODES:  # 인터넷이 잠깐 안 될 때의 결과는 이번만 쓰고, 다음 하루 한 번 확인 때 다시 본다
-            self._signed_transient.add(latest)
+        self._signed_ok[latest] = (code == "ok", time.time())
         callbacks = self._probing.pop(latest, [])
         if self._quitting:
             return
@@ -1156,7 +1171,7 @@ class SsakWindowSplitController(QObject):
             prefs=self._update_prefs,
             flow=self._update_flow_for_dialog(str(result.get("latest") or "")),
             minimized_start=lambda: not self._pad.isVisible() and not self._settings_visible(),
-            install_kind=pu.install_kind(),
+            install_kind=update_product.install_kind(),
         )
         self._active_modal = dlg
         try:
@@ -1166,43 +1181,29 @@ class SsakWindowSplitController(QObject):
                 self._active_modal = None
 
     def _announce_update_outcome(self) -> None:
-        """설치 도우미가 남긴 결과를 앱을 켠 뒤 한 번만 알린다(업데이트했어요 / 못 해서 이전 버전을 그대로 켰어요).
+        """설치 프로그램이 앱을 다시 켠 뒤(또는 사용자가 다시 켠 뒤) 지난 업데이트 결과를 한 번만 알린다.
 
-        '업데이트했어요' 에 쓰는 버전은 서명으로 확인한 값(state.json 의 installed)이다. 안내 파일(version.json)의 글은 쓰지 않는다.
-        도우미가 새 앱의 정상 시작을 기다리는 중(--update-ack)에는 되돌리기용 복사본을 지우지 않는다."""
+        앱은 설치 프로그램을 띄우기 직전에 state.json 에 'installing: 버전' 만 적어 둔다. 지금 버전이 그 버전이면 성공이고,
+        아니면 설치가 끝나지 않은 것이다(받은 설치 파일은 지우지 않았으니 다시 실행하면 정상으로 돌아온다)."""
         if not getattr(sys, "frozen", False):
             return  # 개발·시험 실행은 사용자 설정 폴더의 업데이트 기록을 읽지도 지우지도 않는다
         root = update_cache_dir()
         state = pu.read_state(root)
-        notice = state.get("notice")
-        try:
-            if notice == "installed" and state.get("installed") == APP_VERSION:
-                self._notify_toast(f"{APP_NAME}을 v{APP_VERSION}으로 업데이트했어요. 작업공간과 설정은 그대로예요.")
-            elif notice == "failed":
-                self._notify_toast(
-                    f"업데이트를 마치지 못해 이전 버전(v{APP_VERSION})을 그대로 켰어요. 다운로드 페이지에서 직접 받아 설치할 수 있어요.",
-                    is_warning=True,
-                )
-            else:
-                return
-            state.pop("notice", None)
-            pu.atomic_json(root / "state.json", state)
-            if not self._update_ack:
-                pu.drop_old_backups(root)
-        except OSError:
-            pass
-
-    def _write_update_ack(self) -> None:
-        """설치 도우미에게 '이 앱이 정상으로 켜졌다'고 알린다(이벤트 루프가 돌기 시작한 뒤 한 번)."""
-        path = self._update_ack
-        if not path or self._quitting:
+        installing = state.get("installing")
+        if not installing:
             return
         try:
-            target = Path(path).resolve()
-            root = update_cache_dir().resolve()
-            if target.name != "started.json" or target.parent.parent != root or not target.parent.name.startswith("verified-"):
-                return  # 도우미가 정한 자리가 아니면 쓰지 않는다
-            pu.atomic_json(target, {"version": APP_VERSION, "pid": os.getpid()})
+            if installing == APP_VERSION:
+                self._notify_toast(f"{APP_NAME}을 v{APP_VERSION}으로 업데이트했어요. 작업공간과 설정은 그대로예요.")
+            else:
+                self._notify_toast(
+                    f"업데이트를 마치지 못했어요. 지금은 이전 버전(v{APP_VERSION})이에요. 다운로드 페이지에서 설치 파일을 받아 다시 실행해 주세요.",
+                    is_warning=True,
+                )
+            state.pop("installing", None)
+            pu.atomic_json(root / "state.json", state)
+            if installing == APP_VERSION:
+                pu.drop_old_downloads(root)  # 끝난 업데이트의 설치 파일만 지운다. 못 마친 것은 남겨 둔다
         except OSError:
             pass
 
@@ -1220,7 +1221,7 @@ class SsakWindowSplitController(QObject):
             QTimer.singleShot(0, lambda r=dict(result): self._show_killswitch_and_quit(r))
             return
 
-        if kind in ("new_version", "force_update") and latest and in_app_update_available() and latest not in self._signed_ok:
+        if kind in ("new_version", "force_update") and latest and in_app_update_available() and self._signed_result(latest) is None:
             # 서명된 목록이 이 버전을 가리키는지 먼저 조용히 본다. 만료·파일 없음이면 처음부터 다운로드 페이지 열기로 바뀐다.
             self._probe_signed(
                 latest, lambda r=dict(result): self._on_update_result(r, manual, safety_only, scheduled=scheduled)
@@ -1369,38 +1370,9 @@ class SsakWindowSplitController(QObject):
             self._active_worker.wait(5000)
 
 
-def _run_update_helper(ticket_path: str) -> int:
-    """업데이트 설치 도우미(앱이 끝난 뒤 설치·검사·되돌리기·다시 켜기). 화면도 단일 실행 잠금도 쓰지 않는다."""
-    try:
-        pu.apply_ticket(ticket_path)
-    except Exception as exc:  # noqa: BLE001 - 도우미는 창이 없으므로 이유를 파일에만 남긴다
-        try:
-            log = os.path.join(os.path.dirname(os.path.abspath(ticket_path)), "helper-error.txt")
-            with open(log, "w", encoding="utf-8") as stream:
-                stream.write(f"{type(exc).__name__}: {str(exc)[:300]}\n")
-        except OSError:
-            pass
-        return 1
-    return 0
-
-
-def _run_self_test(health_path: str) -> int:
-    """설치 직후 새 앱이 뜰 수 있는지 보는 검사. 자가 점검이 통과하면 앱 버전을 health 파일에 적는다."""
-    code = _run_self_check()
-    if code == 0:
-        pu.atomic_json(health_path, {"version": APP_VERSION, "ok": True})
-    return code
-
-
 def main() -> int:
     if "--self-check" in sys.argv:
         return _run_self_check()
-    if "--self-test" in sys.argv:
-        index = sys.argv.index("--self-test")
-        return _run_self_test(sys.argv[index + 1]) if index + 1 < len(sys.argv) else 2
-    if "--apply-publisher-update" in sys.argv:
-        index = sys.argv.index("--apply-publisher-update")
-        return _run_update_helper(sys.argv[index + 1]) if index + 1 < len(sys.argv) else 2
 
     set_dpi_awareness_v2()
     set_app_user_model_id(APP_USER_MODEL_ID)
@@ -1437,16 +1409,10 @@ def main() -> int:
 
     try:
         start_minimized = "--minimized" in sys.argv
-        update_ack = None
-        if "--update-ack" in sys.argv:
-            index = sys.argv.index("--update-ack")
-            update_ack = sys.argv[index + 1] if index + 1 < len(sys.argv) else None
-        controller = SsakWindowSplitController(app, start_minimized=start_minimized, update_ack=update_ack)
+        controller = SsakWindowSplitController(app, start_minimized=start_minimized)
         controller.start()
         if controller._quitting:
             return 0
-        if update_ack:
-            QTimer.singleShot(1500, controller._write_update_ack)  # 이벤트 루프가 실제로 돈 뒤에 '정상으로 켜졌다'고 알린다
         return app.exec()
     finally:
         mutex.release()

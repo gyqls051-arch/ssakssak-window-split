@@ -6,7 +6,7 @@ on:
       - 'v*'
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -17,6 +17,11 @@ jobs:
     name: Build Windows onedir package, installer, portable zip, checksums and draft release
     runs-on: windows-latest
     timeout-minutes: 35
+    # 릴리스 만들기(contents) · 빌드 증명 서명(id-token) · 증명 저장(attestations)만 준다. 다른 권한은 없다.
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -90,7 +95,13 @@ jobs:
         shell: pwsh
         run: |
           choco install innosetup --version=6.7.1 --allow-downgrade -y --no-progress
+          python scripts/make_keep_list.py
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer.iss
+
+      - name: Attest Setup.exe build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/SsakKimchiWindowSplit-Setup.exe
 
       - name: Generate SHA256SUMS.txt
         shell: pwsh
