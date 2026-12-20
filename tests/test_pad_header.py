@@ -417,6 +417,43 @@ def test_folding_with_the_mouse_leaves_no_button_waiting_for_enter() -> None:
     pad.close()
 
 
+@pytest.mark.parametrize("how", ["mouse", "menu", "minimized"])
+def test_close_button_loses_keyboard_focus_when_the_pad_folds_or_unfolds(how) -> None:
+    """Tab 으로 끄기에 가 있다가 접거나 펴면, 이어 누른 Enter·Space 로 꺼지지 않고 초점 고리도 남지 않는다."""
+    pad = _pad()
+    pad.activateWindow()
+    _app().processEvents()
+    got: list[str] = []
+    pad.quit_requested.connect(lambda: got.append("quit"))
+
+    def toggle() -> None:
+        if pad.is_collapsed():
+            QTest.mouseClick(pad._chip, LEFT) if how == "mouse" else pad.expand()
+        elif how == "mouse":
+            QTest.mouseClick(pad._min_btn, LEFT)
+        elif how == "menu":
+            pad.collapse()
+        else:
+            pad.setWindowState(Qt.WindowState.WindowMinimized)
+            pad._recover_from_minimized()
+
+    for collapsed in (True, False):
+        pad._close_btn.setFocus(Qt.FocusReason.TabFocusReason)
+        assert pad._close_btn.hasFocus()
+        toggle()
+        assert pad.is_collapsed() is collapsed
+        assert pad.focusWidget() is not pad._close_btn
+        plain = _picture(pad._close_btn)
+        for key in (Qt.Key.Key_Return, Qt.Key.Key_Space):
+            QTest.keyClick(pad.focusWidget() or pad, key)
+        assert got == [] and pad.is_collapsed() is collapsed
+        pad._close_btn.setFocus(Qt.FocusReason.TabFocusReason)
+        assert _picture(pad._close_btn) != plain  # 위의 그림에는 초점 고리가 없었다
+    QTest.keyClick(pad._close_btn, Qt.Key.Key_Return)  # 일부러 다시 가서 누르면 끝난다
+    assert got == ["quit"]
+    pad.close()
+
+
 # ───────── 첫 안내와 칸 ─────────
 
 
