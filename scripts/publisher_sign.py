@@ -35,7 +35,10 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from app import publisher_update as pu  # noqa: E402
+try:  # 앱 패키지(app/)가 있는 앱은 거기서, 모듈을 폴더 바로 아래에 둔 앱은 publisher_update.py 를 바로 가져온다
+    from app import publisher_update as pu  # noqa: E402
+except ImportError:  # pragma: no cover - 평평한 폴더 구조의 앱
+    import publisher_update as pu  # noqa: E402
 
 LIFETIME_DAYS = 365  # 앱은 최대 366일까지 받아들인다(pu.MAX_LIFETIME)
 DPAPI_LABEL = "ssak-update-key"
