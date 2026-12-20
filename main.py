@@ -409,6 +409,9 @@ class SsakWindowSplitController(QObject):
                 if moved is not None:
                     self._config.pad_mini_position = [moved.x(), moved.y()]
                 return moved is not None
+        if self._pad.is_larger_than_screen():
+            # 작은 화면·큰 배율에서 머리줄의 단추가 화면 밖으로 나가지 않게 이번 화면에만 맞춘다(저장된 크기는 그대로)
+            self._pad.fit_on_screen()
         pad_rect = self._pad.frameGeometry()
         if not force_center and _is_rect_visible_on_screens(pad_rect, screens):
             return False
@@ -741,6 +744,8 @@ class SsakWindowSplitController(QObject):
             self._pad.resize(PAD_STRIP_WIDTH, PAD_STRIP_HEIGHT)
         else:
             self._pad.resize(PAD_DEFAULT_WIDTH, PAD_DEFAULT_HEIGHT)
+        if self._pad.fit_on_screen():  # 화면 오른쪽 끝에서 한 줄로 바꿔도 접기·끄기가 화면 안에 있게
+            self._config.pad_position = [self._pad.x(), self._pad.y()]
         self._save_pad_size(self._pad.width(), self._pad.height())
         self._persist_and_refresh()
 

@@ -151,7 +151,7 @@ def _assert_pad_consistent(pad: VirtualPadWindow) -> None:
         rect = key.rect().translated(origin)
         assert pad.rect().contains(rect), (where, rect)
         # 칸이 실제로 다 보인다 (7px 만 보이던 문제)
-        assert rect.width() >= 31 and rect.height() >= 31, (where, rect)
+        assert rect.width() >= 23 and rect.height() >= 23, (where, rect)  # 머리줄이 든 가장 작은 패드의 칸(24, 반올림 1)
         assert key.visibleRegion().boundingRect() == key.rect(), (where, rect)
         for dx, dy in ((0.5, 0.5), (0.25, 0.25), (0.75, 0.75)):
             p = rect.topLeft() + QPoint(int(rect.width() * dx), int(rect.height() * dy))

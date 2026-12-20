@@ -20,11 +20,10 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QWidget
 
 from app.models import (
+    PAD_CHIP_CLOSE,
     PAD_CHIP_HEIGHT,
+    PAD_CHIP_INSET,
     PAD_CHIP_WIDTH,
-    PAD_CLOSE_HEIGHT,
-    PAD_CLOSE_INSET,
-    PAD_CLOSE_WIDTH,
     PROMO_MODE_OFF,
     AppConfig,
 )
@@ -61,17 +60,19 @@ def _cfg_file(tmp_path, **kw):
 # ───────── 모양과 자리 ─────────
 
 
-def test_close_button_sits_in_the_top_right_corner_of_the_open_pad_without_covering_slot_icons() -> None:
+def test_close_button_sits_in_the_header_and_never_over_a_slot() -> None:
     pad = _pad()
     btn = pad._close_btn
-    assert btn.isVisible() and (btn.width(), btn.height()) == (PAD_CLOSE_WIDTH, PAD_CLOSE_HEIGHT)
-    assert btn.x() + btn.width() == pad.width() - PAD_CLOSE_INSET and btn.y() == PAD_CLOSE_INSET
-    # 칸 아이콘은 칸 위에서 12px 아래(= 패드 위에서 24px 아래)부터라 X(4~24px)와 겹치지 않는다
-    assert btn.y() + btn.height() <= 24
+    for size in ((406, 441), (500, 520), (640, 120), (640, 64), (64, 640), (130, 130)):
+        pad.resize(*size)
+        assert btn.isVisible() and pad.rect().contains(btn.geometry()), size
+        assert btn.width() >= 26 and btn.height() >= 22, size
+        for key in pad._buttons:
+            if key.isVisible():
+                at = key.geometry().translated(pad._key_area.pos())
+                assert not at.intersects(btn.geometry()), (size, key._slot.slot_id)
     assert btn.toolTip() == "싹싹창분할 끄기" and btn.accessibleName() == "싹싹창분할 끄기"
     assert btn.focusPolicy() == Qt.FocusPolicy.NoFocus  # Enter·Space 로 실수로 꺼지지 않는다
-    pad.resize(500, 520)  # 크기를 바꾸면 따라간다
-    assert btn.x() + btn.width() == pad.width() - PAD_CLOSE_INSET
     pad.close()
 
 
@@ -80,16 +81,12 @@ def test_close_button_is_on_the_collapsed_chip_and_clear_of_the_arrow_and_label(
     pad.collapse()
     btn = pad._close_btn
     assert btn.isVisible() and (pad.width(), pad.height()) == (PAD_CHIP_WIDTH, PAD_CHIP_HEIGHT)
-    assert btn.x() + btn.width() == PAD_CHIP_WIDTH - PAD_CLOSE_INSET and btn.y() == PAD_CLOSE_INSET
-    # 화살표(오른쪽에서 8+9 안쪽, 지름 18)는 X 자리 왼쪽에 와야 하고, 글자는 잘리지 않아야 한다
-    arrow_right = PAD_CHIP_WIDTH - 1 - 8 - (PAD_CLOSE_WIDTH + PAD_CLOSE_INSET + 2)
-    assert arrow_right < btn.x()
-    icon_right = 8 + 24 - 1
-    arrow_left = arrow_right - 18
-    room = arrow_left - icon_right - 11
-    assert pad._chip.fontMetrics().horizontalAdvance("패드 펼치기") <= room + 24  # 글꼴 13/700 은 기본 글꼴보다 약간 좁다
+    assert (btn.width(), btn.height()) == (PAD_CHIP_CLOSE, PAD_CHIP_CLOSE)
+    assert btn.x() + btn.width() == PAD_CHIP_WIDTH - PAD_CHIP_INSET
+    assert btn.y() == (PAD_CHIP_HEIGHT - PAD_CHIP_CLOSE) // 2
+    assert not pad._gear_btn.isVisible() and not pad._min_btn.isVisible()
     pad.expand()
-    assert btn.isVisible() and btn.x() + btn.width() == pad.width() - PAD_CLOSE_INSET
+    assert btn.isVisible() and pad._gear_btn.isVisible() and pad._min_btn.isVisible()
     pad.close()
 
 
@@ -175,7 +172,7 @@ def test_x_does_not_quit_when_the_config_is_read_locked_but_still_exits(tmp_path
 
 
 def test_app_wide_button_stylesheet_does_not_stretch_the_close_button() -> None:
-    """실제 앱은 전체 단추 서식(최소 높이 36)을 쓴다. 그 아래서도 X 는 28×20 이다."""
+    """실제 앱은 전체 단추 서식(최소 높이 36)을 쓴다. 그 아래서도 X 는 정한 크기 그대로다."""
     from app.ui.theme import build_stylesheet
 
     app = _app()
@@ -183,9 +180,9 @@ def test_app_wide_button_stylesheet_does_not_stretch_the_close_button() -> None:
     try:
         pad = _pad()
         btn = pad._close_btn
-        assert (btn.width(), btn.height()) == (PAD_CLOSE_WIDTH, PAD_CLOSE_HEIGHT)
+        assert (btn.width(), btn.height()) == pad._chrome.buttons["close"][2:]
         pad.collapse()
-        assert (btn.width(), btn.height()) == (PAD_CLOSE_WIDTH, PAD_CLOSE_HEIGHT)
+        assert (btn.width(), btn.height()) == (PAD_CHIP_CLOSE, PAD_CHIP_CLOSE)
         pad.close()
     finally:
         app.setStyleSheet("")

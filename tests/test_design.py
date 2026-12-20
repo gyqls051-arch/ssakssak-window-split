@@ -18,6 +18,7 @@ from app import APP_NAME, APP_USER_MODEL_ID
 from app.models import AppConfig, MonitorInfo, NormRect, PixelRect, WindowRule
 from app.ui.dialogs import ConfirmDialog
 from app.ui.pad import VirtualPadWindow
+from app.ui.pad_layout import cell_type_sizes
 from app.ui.settings import SettingsWindow
 from app.ui.theme import build_stylesheet, get_theme, init_app_font, ui_font
 from app.ui.widgets import Switch, describe_rect
@@ -150,10 +151,12 @@ def test_pad_label_is_readable_whenever_shown(app) -> None:
             pad.resize(w, h)
             info = pad._layout_info
             if info.show_label:
-                size = min(18, int(info.cell_w / 6))
-                number = int(min(66, info.cell_w * 0.58, info.cell_h * 0.49))
-                assert size >= 13
-                assert number + 2 + QFontMetrics(ui_font(size, 710)).height() <= info.cell_h
+                number, size = cell_type_sizes(info.cell_w, info.cell_h)
+                label = QFontMetrics(ui_font(size, 720))
+                assert size >= 12
+                # 위아래 여백(8)과 번호, 이름이 서로 겹치지 않는다
+                assert 16 + QFontMetrics(ui_font(number, 820)).capHeight() + label.capHeight() + 4 <= info.cell_h
+                assert label.horizontalAdvance("저장하기") <= info.cell_w - 16
 
 
 # ── 키보드 ──

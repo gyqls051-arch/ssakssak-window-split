@@ -322,6 +322,7 @@ def build_stylesheet(t: ThemeTokens) -> str:
     QPushButton[variant="tab"] {{ background-color: transparent; color: {t.muted}; font-size: 15px; padding: 0 14px; }}
     QPushButton[variant="tab"]:hover {{ background-color: {t.pill}; color: {t.ink}; }}
     QPushButton[variant="tab"][active="true"] {{ background-color: {t.accent}; color: {t.accent_ink}; }}
+    QPushButton[variant="pad"] {{ min-height: 0; padding: 0; background-color: transparent; }}
     QPushButton[variant="toast"] {{
         background-color: transparent; color: {t.toast_ink}; font-weight: 760; padding: 0 8px;
         min-height: 32px; border-radius: 16px; text-decoration: underline;
