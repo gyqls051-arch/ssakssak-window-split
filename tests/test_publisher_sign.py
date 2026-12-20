@@ -1,26 +1,35 @@
-"""서명 도구(scripts/publisher_sign.py) 시험. 진짜 열쇠는 만들지도 읽지도 않고 시험용 임시 열쇠만 쓴다."""
+"""서명 도구(scripts/publisher_sign.py) 시험. 진짜 열쇠는 만들지도 읽지도 않고, 시험마다 임시 폴더에 만든 시험용 열쇠만 쓴다.
+
+검토(REVIEW.md)가 짚은 것: GitHub 가 매일 다시 서명하는 방식·비밀값에 둔 개인키·오너가 확인하지 않은 파일을 서명하는 길.
+고친 방식(오너 PC 에서 릴리스 때 한 번, 1년, 크기·SHA256 직접 입력, DPAPI 열쇠 파일)을 여기서 못 박는다.
+"""
 
 from __future__ import annotations
 
-import base64
+import hashlib
 import json
+import re
 import sys
 from pathlib import Path
 
 import pytest
 
 pytest.importorskip("cryptography")
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
 
 import publisher_sign as ps  # noqa: E402
 from app import publisher_update as pu  # noqa: E402
 
 SOURCE = "b" * 40
+MB = 1024 * 1024
+needs_windows = pytest.mark.skipif(sys.platform != "win32", reason="DPAPI 는 Windows 전용")
 
 
 @pytest.fixture(autouse=True)
 def small(monkeypatch):
     monkeypatch.setattr(pu, "MIN_SIZE", 1024)
+    monkeypatch.setattr(ps.pu, "MIN_SIZE", 1024)
 
 
 def setup_file(tmp_path, size=4096, name="SsakKimchiWindowSplit-Setup.exe"):
@@ -29,71 +38,202 @@ def setup_file(tmp_path, size=4096, name="SsakKimchiWindowSplit-Setup.exe"):
     return path
 
 
+def values(path):
+    data = Path(path).read_bytes()
+    return len(data), hashlib.sha256(data).hexdigest()
+
+
+def temp_key(tmp_path, monkeypatch):
+    """임시 폴더(저장소 밖)에 시험용 열쇠 파일을 만든다. 진짜 열쇠 경로는 건드리지 않는다."""
+    path = tmp_path / "keys" / "test.key.dpapi"
+    monkeypatch.delenv("LOCALAPPDATA", raising=False)
+    assert ps.main(["keygen", "--key-file", str(path)]) == 0
+    return path
+
+
+# ---------------------------------------------------------------- 만드는 값
+
 def test_tool_output_is_accepted_by_the_app_check(tmp_path):
     key, pub = ps.new_keypair()
-    setup = setup_file(tmp_path)
-    manifest = ps.make_manifest(setup, "1.2.0", SOURCE, key, now=1_800_000_000)
+    size, digest = values(setup_file(tmp_path))
+    manifest = ps.make_manifest("1.2.0", size, digest, SOURCE, key, now=1_800_000_000)
     release = pu.verify_manifest(manifest, "1.1.0", public_key=pub, now=1_800_000_100)
-    assert release.version == "1.2.0" and release.size == setup.stat().st_size
-    pu.verify_file(setup, release)
+    assert release.version == "1.2.0" and release.size == size and release.sha256 == digest
     with pytest.raises(pu.VerifyError):  # 다른 열쇠로는 거부
         pu.verify_manifest(manifest, "1.1.0", public_key=ps.new_keypair()[1], now=1_800_000_100)
 
 
-@pytest.mark.parametrize("version,source", [("1.2", SOURCE), ("1.2.0", "xyz"), ("1.2.0", "B" * 40), ("v1.2.0", SOURCE)])
-def test_tool_refuses_odd_inputs(tmp_path, version, source):
-    key, _ = ps.new_keypair()
-    with pytest.raises((ValueError, pu.VerifyError)):
-        ps.make_manifest(setup_file(tmp_path), version, source, key)
-
-
-def test_tool_refuses_a_file_that_is_not_a_program(tmp_path):
-    key, _ = ps.new_keypair()
-    bad = tmp_path / "x.exe"
-    bad.write_bytes(b"hello" * 1000)
-    with pytest.raises(ValueError):
-        ps.make_manifest(bad, "1.2.0", SOURCE, key)
-
-
-def test_sign_command_reads_the_key_from_the_environment_and_writes_the_channel_file(tmp_path, monkeypatch, capsys):
+def test_manifest_lasts_one_year_and_the_app_accepts_exactly_that(tmp_path):
     key, pub = ps.new_keypair()
-    monkeypatch.setenv(ps.SECRET_NAME, ps.private_b64(key))
-    out = tmp_path / "updates" / "stable.json"
-    assert ps.main(["sign", "--setup", str(setup_file(tmp_path)), "--version", "1.2.0", "--source", SOURCE, "--out", str(out)]) == 0
-    release = pu.verify_manifest(pu.canonical(json.loads(out.read_text())), "1.1.0", public_key=pub)
-    assert release.version == "1.2.0"
-    assert ps.private_b64(key) not in capsys.readouterr().out  # 개인키는 화면에 나오지 않는다
+    size, digest = values(setup_file(tmp_path))
+    manifest = ps.make_manifest("1.2.0", size, digest, SOURCE, key, now=1_800_000_000)
+    body = json.loads(manifest)["payload"]
+    assert body["expires"] - body["issued"] == 365 * 86400 <= pu.MAX_LIFETIME
+    pu.verify_manifest(manifest, "1.1.0", public_key=pub, now=1_800_000_000 + 364 * 86400)
+    with pytest.raises(pu.VerifyError) as exc:
+        pu.verify_manifest(manifest, "1.1.0", public_key=pub, now=1_800_000_000 + 366 * 86400)
+    assert exc.value.code == "expired"
 
 
-def test_keygen_fills_only_an_empty_public_key_and_never_prints_the_private_key(tmp_path, capsys):
-    src = tmp_path / "publisher_update.py"
+@pytest.mark.parametrize("kw", [
+    {"version": "1.2"}, {"version": "v1.2.0"}, {"source": "xyz"}, {"source": "B" * 40},
+    {"sha256": "z" * 64}, {"sha256": "A" * 64}, {"sha256": "a" * 63},
+    {"size": 10}, {"size": 300 * MB}, {"size": "4096"}, {"days": 0}, {"days": 366}, {"days": 3650},
+])
+def test_tool_refuses_odd_inputs(kw):
+    key, _ = ps.new_keypair()
+    args = {"version": "1.2.0", "size": 4096, "sha256": "a" * 64, "source": SOURCE, "days": 365, **kw}
+    with pytest.raises((ValueError, pu.VerifyError)):
+        ps.make_manifest(args["version"], args["size"], args["sha256"], args["source"], key, days=args["days"])
+
+
+def test_signing_never_reads_or_downloads_the_installer_by_itself():
+    """make_manifest 에는 설치 파일 경로가 없다: 오너가 넣은 크기·SHA256 만 서명한다."""
+    import inspect
+
+    assert list(inspect.signature(ps.make_manifest).parameters)[:4] == ["version", "size", "sha256", "source"]
+    text = (ROOT / "scripts" / "publisher_sign.py").read_text(encoding="utf-8")
+    for forbidden in ("urllib", "requests", "gh release", "gh secret", "SSAK_SPLIT_UPDATE_KEY", "os.environ[", "environ.get(\"SSAK"):
+        assert forbidden not in text, forbidden
+
+
+@pytest.mark.parametrize("missing", ["--size", "--sha256", "--source", "--version"])
+def test_sign_command_will_not_run_without_the_owner_checked_values(tmp_path, missing):
+    argv = ["sign", "--version", "1.2.0", "--size", "4096", "--sha256", "a" * 64, "--source", SOURCE, "--out", str(tmp_path / "s.json")]
+    index = argv.index(missing)
+    del argv[index:index + 2]
+    with pytest.raises(SystemExit) as exc:
+        ps.main(argv)
+    assert exc.value.code == 2 and not (tmp_path / "s.json").exists()
+
+
+# ---------------------------------------------------------------- 열쇠 보관: 오너 PC 의 DPAPI 파일 하나
+
+@needs_windows
+def test_keygen_stores_the_key_only_as_a_dpapi_file_and_never_prints_it(tmp_path, monkeypatch, capsys):
+    path = temp_key(tmp_path, monkeypatch)
+    out = capsys.readouterr().out
+    key = ps.load_key(path)
+    private = key.private_bytes_raw()
+    blob = path.read_bytes()
+    assert private not in blob and private.hex() not in out and ps.public_hex(key) in out
+    assert len(blob) > 40
+
+
+@needs_windows
+def test_keygen_does_not_overwrite_an_existing_key(tmp_path, monkeypatch):
+    path = temp_key(tmp_path, monkeypatch)
+    before = path.read_bytes()
+    assert ps.main(["keygen", "--key-file", str(path)]) == 1
+    assert path.read_bytes() == before
+
+
+def test_key_file_inside_the_repository_is_refused(tmp_path):
+    inside = ROOT / "tmp-test-key.dpapi"
+    assert ps.main.__name__  # import 확인
+    with pytest.raises(ValueError):
+        ps._refuse_inside_repo(inside)
+    ps._refuse_inside_repo(tmp_path / "ok.dpapi")
+    assert not inside.exists()
+
+
+@needs_windows
+def test_keygen_fills_only_an_empty_public_key(tmp_path, capsys):
+    src = tmp_path / "update_product.py"
     src.write_text('X = 1\nPUBLIC_KEY = ""\nY = 2\n', encoding="utf-8")
-    assert ps.main(["keygen", "--patch", str(src)]) == 0
-    out = capsys.readouterr()
+    key_file = tmp_path / "k" / "a.dpapi"
+    assert ps.main(["keygen", "--key-file", str(key_file), "--patch", str(src)]) == 0
     filled = [line for line in src.read_text().splitlines() if line.startswith("PUBLIC_KEY")][0]
     pub = filled.split('"')[1]
-    assert len(pub) == 64 and pub in out.out and "비밀" not in out.out
-    assert ps.main(["keygen", "--patch", str(src)]) == 1  # 이미 채워져 있으면 덮어쓰지 않는다
-    assert pub in src.read_text()
+    assert len(pub) == 64 and pub in capsys.readouterr().out
+    assert ps.main(["keygen", "--key-file", str(tmp_path / "k" / "b.dpapi"), "--patch", str(src)]) == 1  # 이미 채워져 있다
+    assert pub in src.read_text() and not (tmp_path / "k" / "b.dpapi").exists()  # 열쇠도 만들지 않는다
 
 
-def test_dpapi_backup_is_not_plain_text(tmp_path, capsys):
-    if sys.platform != "win32":
-        pytest.skip("DPAPI 는 Windows 전용")
-    backup = tmp_path / "ops" / "key.dpapi"
-    src = tmp_path / "p.py"
-    src.write_text('PUBLIC_KEY = ""\n')
-    assert ps.main(["keygen", "--patch", str(src), "--backup", str(backup)]) == 0
-    blob = backup.read_bytes()
-    assert len(blob) > 40 and not any(len(part) == 44 and part.isascii() for part in blob.split(b"\x00"))
+# ---------------------------------------------------------------- sign 명령
+
+@needs_windows
+def test_sign_command_writes_a_channel_file_the_app_accepts(tmp_path, monkeypatch, capsys):
+    key_file = temp_key(tmp_path, monkeypatch)
+    pub = ps.public_hex(ps.load_key(key_file))
+    setup = setup_file(tmp_path)
+    size, digest = values(setup)
+    monkeypatch.setattr(ps, "tag_commit", lambda version, repo=ps.ROOT: SOURCE)
+    out = tmp_path / "updates" / "stable.json"
+    assert ps.main(["sign", "--key-file", str(key_file), "--version", "1.2.0", "--size", str(size), "--sha256", digest,
+                    "--source", SOURCE, "--setup", str(setup), "--out", str(out)]) == 0
+    release = pu.verify_manifest(pu.canonical(json.loads(out.read_text())), "1.1.0", public_key=pub)
+    assert release.version == "1.2.0" and release.size == size and release.sha256 == digest
+    shown = capsys.readouterr().out
+    assert ps.load_key(key_file).private_bytes_raw().hex() not in shown and "만료" in shown
 
 
-def test_workflow_signs_only_with_a_configured_secret_and_checks_the_release_hash():
-    text = (Path(__file__).resolve().parent.parent / ".github" / "workflows" / "update-channel.yml").read_text(encoding="utf-8")
-    assert "SSAK_SPLIT_UPDATE_KEY" in text and "skip" in text
-    assert "sha256sum -c" in text and "SsakKimchiWindowSplit-Setup.exe" in text
-    assert "echo $SSAK" not in text and "set -x" not in text  # 비밀값을 로그에 찍는 줄이 없다
+@needs_windows
+def test_sign_refuses_when_the_downloaded_file_differs_from_the_values_given(tmp_path, monkeypatch):
+    key_file = temp_key(tmp_path, monkeypatch)
+    monkeypatch.setattr(ps, "tag_commit", lambda version, repo=ps.ROOT: SOURCE)
+    setup = setup_file(tmp_path)
+    size, digest = values(setup)
+    out = tmp_path / "s.json"
+    assert ps.main(["sign", "--key-file", str(key_file), "--version", "1.2.0", "--size", str(size + 1), "--sha256", digest,
+                    "--source", SOURCE, "--setup", str(setup), "--out", str(out)]) == 1
+    assert ps.main(["sign", "--key-file", str(key_file), "--version", "1.2.0", "--size", str(size), "--sha256", "c" * 64,
+                    "--source", SOURCE, "--setup", str(setup), "--out", str(out)]) == 1
+    assert not out.exists()
+
+
+@needs_windows
+@pytest.mark.parametrize("tag", [None, "c" * 40])
+def test_sign_refuses_a_source_that_is_not_the_release_tag_commit(tmp_path, monkeypatch, tag):
+    """검토가 짚은 '옮겨진 태그' 방어: 서명하는 커밋은 오너 PC 에 있는 v{버전} 태그의 커밋과 같아야 한다."""
+    key_file = temp_key(tmp_path, monkeypatch)
+    monkeypatch.setattr(ps, "tag_commit", lambda version, repo=ps.ROOT: tag)
+    size, digest = values(setup_file(tmp_path))
+    out = tmp_path / "s.json"
+    assert ps.main(["sign", "--key-file", str(key_file), "--version", "1.2.0", "--size", str(size), "--sha256", digest,
+                    "--source", SOURCE, "--out", str(out)]) == 1 and not out.exists()
+
+
+@needs_windows
+def test_sign_refuses_a_key_that_does_not_match_the_public_key_in_the_app(tmp_path, monkeypatch):
+    key_file = temp_key(tmp_path, monkeypatch)
+    monkeypatch.setattr(ps.pu, "PUBLIC_KEY", ps.new_keypair()[1])  # 앱에는 다른 공개키가 들어 있다
+    monkeypatch.setattr(ps, "tag_commit", lambda version, repo=ps.ROOT: SOURCE)
+    size, digest = values(setup_file(tmp_path))
+    out = tmp_path / "s.json"
+    assert ps.main(["sign", "--key-file", str(key_file), "--version", "1.2.0", "--size", str(size), "--sha256", digest,
+                    "--source", SOURCE, "--out", str(out)]) == 1 and not out.exists()
+
+
+def test_inspect_only_reports_size_and_hash_and_writes_nothing(tmp_path, capsys):
+    setup = setup_file(tmp_path)
+    before = sorted(p.name for p in tmp_path.iterdir())
+    assert ps.main(["inspect", "--setup", str(setup)]) == 0
+    size, digest = values(setup)
+    out = capsys.readouterr().out
+    assert str(size) in out and digest in out and sorted(p.name for p in tmp_path.iterdir()) == before
+
+
+# ---------------------------------------------------------------- GitHub 는 서명하지 않는다 (검토 FAIL 재현)
+
+def test_no_workflow_signs_or_holds_the_key():
+    """검토 재현: 예전에는 update-channel.yml 이 매일 다시 서명했고 개인키가 체크아웃·pip·커밋 단계에 닿았다."""
+    workflows = ROOT / ".github" / "workflows"
+    assert not (workflows / "update-channel.yml").exists()
+    for path in workflows.glob("*.y*ml"):
+        text = path.read_text(encoding="utf-8")
+        for forbidden in ("publisher_sign", "SSAK_SPLIT_UPDATE_KEY", "stable.json", "cron:"):
+            assert forbidden not in text, (path.name, forbidden)
+        assert re.findall(r"secrets\.(?!GITHUB_TOKEN\b)\w+", text) == [], path.name  # 기본 토큰 말고 비밀값을 쓰지 않는다
+
+
+def test_docs_do_not_tell_anyone_to_store_the_key_in_github():
+    text = (ROOT / "docs" / "AUTOMATIC-UPDATES.md").read_text(encoding="utf-8")
+    assert "gh secret" not in text and "SSAK_SPLIT_UPDATE_KEY" not in text
+    assert "DPAPI" in text and "1년" in text and "--sha256" in text
 
 
 def test_the_shipped_public_key_slot_is_empty_until_the_owner_fills_it():
-    assert pu.PUBLIC_KEY == ""
+    from app import update_product
+
+    assert update_product.PUBLIC_KEY == "" and pu.PUBLIC_KEY == ""
