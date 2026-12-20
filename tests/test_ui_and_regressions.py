@@ -103,10 +103,10 @@ def test_b2_lgpl_onedir_and_full_license_texts() -> None:
     assert "dist/SsakKimchiWindowSplit/THIRD_PARTY_NOTICES.md" in release_yml
     assert "dist/SsakKimchiWindowSplit/LICENSES/LGPL-3.0.txt" in release_yml
 
-    # n13: Inno Setup 업데이트 시 이전 _internal 정리
+    # n13: 업데이트 시 이전 _internal 의 남은 파일 정리 — 2026-12-20 부터 설치 전에 통째로 지우지 않고, 새 파일을 다 놓은 뒤 옛 파일만 지운다
     iss = (ROOT / "installer.iss").read_text(encoding="utf-8")
-    assert "[InstallDelete]" in iss
-    assert r'Name: "{app}\_internal"' in iss
+    assert "[InstallDelete]" not in iss
+    assert "ssPostInstall" in iss and "SweepStale" in iss and "keep-list.txt" in iss
 
     for fname in ("LGPL-3.0.txt", "GPL-3.0.txt", "PSF-2.0.txt", "PYINSTALLER-COPYING.txt"):
         p = ROOT / "LICENSES" / fname

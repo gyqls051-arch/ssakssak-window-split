@@ -209,3 +209,11 @@ def test_build_and_release_make_the_keep_list_before_compiling_the_installer():
     assert build.index("make_keep_list.py") < build.index("run(iscc)")
     workflow = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
     assert workflow.index("make_keep_list.py") < workflow.index("ISCC.exe") and workflow.index("Package portable onedir ZIP") < workflow.index("make_keep_list.py")
+
+
+def test_in_app_update_installer_waits_for_the_app_to_leave_before_the_mutex_check():
+    """실제 조용한 설치 시험(FIX-2): 앱이 아직 떠 있으면 AppMutex 검사가 곧바로 취소로 끝났다. 앱 안 업데이트일 때만 최대 60초 기다린다."""
+    text = _iss_text()
+    body = text.split("function InitializeSetup", 1)[1].split("end;", 1)[0] + text.split("function InitializeSetup", 1)[1].split("function RelaunchAfterUpdate", 1)[0]
+    assert "AppMutex={#MyAppMutex}" in text and "CheckForMutexes('{#MyAppMutex}')" in body
+    assert "{param:RELAUNCH|}" in body and "60000" in body
