@@ -1272,7 +1272,7 @@ class SsakWindowSplitController(QObject):
             try:
                 updater.launch_installer(found[0], found[1], resume=True, relaunch="minimized" if not self._pad.isVisible() else "normal")
             except pu.UpdateError as exc:
-                problem = pu.FRIENDLY.get(exc.code, pu.FRIENDLY["unknown"]) + " 다운로드 페이지에서 설치 파일을 받아 실행해 주세요."
+                problem = exc.friendly + " 다운로드 페이지에서 설치 파일을 받아 실행해 주세요."
             else:
                 self._update_flow_hold = updater  # 설치 파일 쓰기 잠금을 앱이 끝날 때까지 쥔다
                 QTimer.singleShot(0, self._quit_for_update)
