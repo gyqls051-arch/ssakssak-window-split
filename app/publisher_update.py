@@ -498,8 +498,10 @@ class PublisherUpdater:
             held = hold_read_only(setup)
         except OSError as exc:
             raise UpdateError("launch", "Cannot lock the verified update") from exc
+        previous = self.state().get("installing")  # 실패하면 이 값으로 되돌린다(다시 설치하기가 실패해도 '끝나지 않음' 기록은 남는다)
         try:
             verify_file(setup, release)  # 잠근 뒤에 확인하므로 확인한 파일이 곧 실행하는 파일이다
+              # 실패하면 이 값으로 되돌린다(다시 설치하기가 실패해도 '끝나지 않음' 기록은 남는다)
             with contextlib.suppress(OSError):  # 새 버전으로 켜졌는지 다음 시작에 알리기 위한 표시일 뿐이다
                 state = self.state()
                 state["installing"] = release.version
@@ -524,7 +526,12 @@ class PublisherUpdater:
             held.close()
             with contextlib.suppress(OSError):
                 state = self.state()
-                if state.pop("installing", None) is not None:
+                if previous is None:
+                    changed = state.pop("installing", None) is not None
+                else:
+                    changed = state.get("installing") != previous
+                    state["installing"] = previous
+                if changed:
                     atomic_json(self.root / "state.json", state)
             raise
         self._held = held  # 설치 프로그램이 도는 동안(앱이 끝날 때까지) 설치 파일을 쓰기 막은 채 둔다

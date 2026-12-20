@@ -342,6 +342,7 @@ def _frozen_app(tmp_path, monkeypatch, marker=None):
     exe.write_bytes(b"MZ")
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     monkeypatch.setattr(sys, "executable", str(exe))
+    monkeypatch.setattr(update_product, "install_kind", lambda: "installed")
     if marker is not None:
         (app_dir / update_product.INSTALL_MARKER).write_text(marker, encoding="ascii")
     return app_dir
@@ -724,3 +725,45 @@ def test_screen_texts_use_easy_words():
         every += " " + dlg._status.text()
     assert "SHA256" not in every and "사라졌다가" not in every and "지금 업데이트" not in every
     assert "업데이트 받기" in every
+
+
+def test_portable_or_trial_build_never_shows_the_update_notices_after_a_failed_attempt(controller, tmp_path, monkeypatch):
+    """검토 재현(REVIEW-4): 앱 안 업데이트가 실패한 뒤 무설치판으로 바꾸면 켤 때마다 안내가 나왔다."""
+    toasts = []
+    controller._notify_toast = lambda m, is_warning=False: toasts.append(m)
+    _frozen_app(tmp_path, monkeypatch, marker=None)
+    monkeypatch.setattr(update_product, "install_kind", lambda: "portable")
+    from app.update_flow import update_cache_dir
+
+    root = update_cache_dir()
+    _kept_setup(root)
+    pu.atomic_json(root / "state.json", {"installing": APP_VERSION})
+    controller._announce_update_outcome()
+    assert toasts == [] and (root / "verified-x").exists() and pu.read_state(root)["installing"] == APP_VERSION
+
+
+def test_repeated_tray_clicks_while_rechecking_open_only_one_window(controller, monkeypatch):
+    import time as _t
+
+    _installed_with_key(monkeypatch)
+    controller._pending_update = dict(NEW)
+    controller._signed_ok.pop("1.2.0", None)
+    toasts, calls = [], []
+    controller._notify_toast = lambda m, is_warning=False: toasts.append(m)
+    monkeypatch.setattr(controller, "_probe_signed", lambda latest, then: (calls.append(latest), controller._probing.setdefault(latest, []).append(then)))
+    for _ in range(3):
+        controller.show_pending_update()
+    assert calls == ["1.2.0"] and len(toasts) == 1 and "확인하는 중" in toasts[0]
+
+
+def test_newer_version_is_opened_before_the_unfinished_reinstall(controller, monkeypatch):
+    opened = []
+    controller._show_resume_dialog = lambda: opened.append("resume")
+    controller._show_update_dialog = lambda result, manual=False: opened.append("new")
+    controller._unfinished_update = "1.2.0"
+    controller._pending_update = {**NEW, "latest": "1.3.0"}
+    controller.show_pending_update()
+    assert opened == ["new"]
+    controller._pending_update = None
+    controller.show_pending_update()
+    assert opened == ["new", "resume"]
