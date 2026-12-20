@@ -217,3 +217,31 @@ def test_in_app_update_installer_waits_for_the_app_to_leave_before_the_mutex_che
     body = text.split("function InitializeSetup", 1)[1].split("end;", 1)[0] + text.split("function InitializeSetup", 1)[1].split("function RelaunchAfterUpdate", 1)[0]
     assert "AppMutex={#MyAppMutex}" in text and "CheckForMutexes('{#MyAppMutex}')" in body
     assert "{param:RELAUNCH|}" in body and "60000" in body
+
+
+def test_installer_writes_the_completion_marker_only_at_the_very_end_and_clears_it_at_the_start():
+    """REVIEW-3: 완료 표시는 모든 파일과 옛 파일 정리 뒤 맨 끝에만 쓰고, 설치를 시작할 때 지운다(반쯤 설치된 폴더에 옛 표시가 남지 않게)."""
+    from app import update_product
+
+    text = _iss_text()
+    assert update_product.INSTALL_MARKER == "install-complete.txt" and "install-complete.txt" in text
+    step = text.split("procedure CurStepChanged", 1)[1]
+    assert step.index("ssInstall") < step.index("DeleteFile") < step.index("SweepStale") < step.index("SaveStringToFile")
+    assert "SaveStringToFile(ExpandConstant('{app}\\install-complete.txt'), '{#MyAppVersion}', False)" in step
+    assert 'Type: files; Name: "{app}\\install-complete.txt"' in text.split("[UninstallDelete]", 1)[1].split("[Registry]", 1)[0]
+
+
+def test_installer_version_matches_the_app_version_so_the_marker_can_be_compared():
+    from app import APP_VERSION
+
+    assert f'#define MyAppVersion "{APP_VERSION}"' in _iss_text()
+
+
+def test_setup_arguments_live_in_the_product_file_and_keep_the_error_window_visible():
+    from app import update_product
+
+    assert "/SUPPRESSMSGBOXES" not in update_product.SETUP_ARGS and "/SILENT" in update_product.SETUP_ARGS
+    assert update_product.RELAUNCH_FLAG.format("normal") == "/RELAUNCH=normal"
+    shared = (ROOT / "app" / "publisher_update.py").read_text(encoding="utf-8")
+    for literal in ("/SILENT", "/SUPPRESSMSGBOXES", "/CLOSEAPPLICATIONS", "/RELAUNCH"):
+        assert literal not in shared, literal

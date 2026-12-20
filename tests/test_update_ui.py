@@ -334,16 +334,33 @@ def test_quit_for_update_only_closes_the_app_and_does_not_save_again(controller)
     assert saved == [] and promo == [] and controller._quitting is True  # 저장은 설치 프로그램을 띄우기 전에 끝났다
 
 
+def _frozen_app(tmp_path, monkeypatch, marker=None):
+    """묶은 앱처럼 보이게 한다: sys.frozen + 임시 설치 폴더의 exe 와 (있으면) 설치 완료 표시."""
+    app_dir = tmp_path / "installed"
+    app_dir.mkdir(exist_ok=True)
+    exe = app_dir / "SsakKimchiWindowSplit.exe"
+    exe.write_bytes(b"MZ")
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", str(exe))
+    if marker is not None:
+        (app_dir / update_product.INSTALL_MARKER).write_text(marker, encoding="ascii")
+    return app_dir
+
+
+def _kept_setup(root):
+    (root / "verified-x").mkdir(parents=True)
+    (root / "verified-x" / "SsakKimchiWindowSplit-Setup.exe").write_bytes(b"MZ")
+
+
 def test_result_note_after_update_is_shown_once_and_cleared(controller, tmp_path, monkeypatch):
     toasts = []
     controller._notify_toast = lambda m, is_warning=False: toasts.append((m, is_warning))
-    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    _frozen_app(tmp_path, monkeypatch, marker=APP_VERSION)
     from app.update_flow import update_cache_dir
 
     root = update_cache_dir()
     assert str(root).startswith(str(tmp_path))
-    (root / "verified-x").mkdir(parents=True)
-    (root / "verified-x" / "SsakKimchiWindowSplit-Setup.exe").write_bytes(b"MZ")
+    _kept_setup(root)
     pu.atomic_json(root / "state.json", {"highest": APP_VERSION, "installing": APP_VERSION})
     controller._announce_update_outcome()
     assert len(toasts) == 1 and APP_VERSION in toasts[0][0] and "그대로" in toasts[0][0] and toasts[0][1] is False
@@ -352,21 +369,109 @@ def test_result_note_after_update_is_shown_once_and_cleared(controller, tmp_path
     assert len(toasts) == 1
 
 
-def test_unfinished_update_is_announced_once_and_keeps_the_downloaded_setup(controller, monkeypatch):
-    """설치가 끝나지 않아 이전 버전으로 켜졌다면, 받아 둔 설치 파일을 지우지 않고 다시 실행하라고 알린다."""
+def test_half_installed_app_with_the_new_version_number_is_not_called_updated(controller, tmp_path, monkeypatch):
+    """검토 재현(REVIEW-3 review3-half-install): EXE 는 새 판인데 설치가 중간에 멈춘 경우 예전 코드는 성공을 알리고 설치 파일을 지웠다."""
     toasts = []
     controller._notify_toast = lambda m, is_warning=False: toasts.append((m, is_warning))
-    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    _frozen_app(tmp_path, monkeypatch, marker=None)  # 완료 표시가 없다
     from app.update_flow import update_cache_dir
 
     root = update_cache_dir()
-    (root / "verified-x").mkdir(parents=True)
+    _kept_setup(root)
+    pu.atomic_json(root / "state.json", {"highest": APP_VERSION, "installing": APP_VERSION})
+    controller._start_minimized = True
+    controller._announce_update_outcome()
+    assert len(toasts) == 1 and toasts[0][1] is True and "끝나지 않았어요" in toasts[0][0] and "업데이트했어요" not in toasts[0][0]
+    assert (root / "verified-x" / "SsakKimchiWindowSplit-Setup.exe").exists()  # 받은 설치 파일을 남긴다
+    assert pu.read_state(root)["installing"] == APP_VERSION and controller._unfinished_update == APP_VERSION  # 기록도 남는다
+    assert any("새 버전으로 업데이트" in a.text() for a in controller._tray._menu.actions())  # 트레이에서 다시 설치할 수 있다
+
+
+def test_unfinished_update_with_old_app_still_running_keeps_the_setup_and_offers_reinstall(controller, tmp_path, monkeypatch):
+    toasts = []
+    controller._notify_toast = lambda m, is_warning=False: toasts.append((m, is_warning))
+    _frozen_app(tmp_path, monkeypatch, marker=APP_VERSION)
+    from app.update_flow import update_cache_dir
+
+    root = update_cache_dir()
+    _kept_setup(root)
     pu.atomic_json(root / "state.json", {"highest": "9.9.9", "installing": "9.9.9"})
+    controller._start_minimized = True
     controller._announce_update_outcome()
-    assert toasts[-1][1] is True and "이전 버전" in toasts[-1][0] and "다시 실행" in toasts[-1][0]
-    assert (root / "verified-x").exists() and "installing" not in pu.read_state(root)
+    assert toasts[-1][1] is True and "끝나지 않았어요" in toasts[-1][0] and "다시 설치" in toasts[-1][0]
+    assert (root / "verified-x").exists() and pu.read_state(root)["installing"] == "9.9.9"
+
+
+@pytest.mark.parametrize("state,marker", [
+    (None, APP_VERSION),                                     # 직접 새로 설치한 사람: 시도 기록이 없다
+    ({"highest": "0.0.1"}, None),                            # 옛 판에서 직접 올라온 사람(표시 파일도 없는 옛 설치)
+    ({"highest": "0.0.1", "installing": "0.0.9"}, APP_VERSION),  # 실패한 시도 뒤에 더 새 판을 직접 설치한 사람
+])
+def test_people_who_did_not_use_the_in_app_update_never_see_the_update_notices(controller, tmp_path, monkeypatch, state, marker):
+    toasts = []
+    controller._notify_toast = lambda m, is_warning=False: toasts.append((m, is_warning))
+    _frozen_app(tmp_path, monkeypatch, marker=marker)
+    from app.update_flow import update_cache_dir
+
+    root = update_cache_dir()
+    _kept_setup(root)
+    if state is not None:
+        pu.atomic_json(root / "state.json", state)
     controller._announce_update_outcome()
-    assert len(toasts) == 1
+    assert toasts == [] and controller._unfinished_update == ""
+
+
+def test_reinstall_button_reruns_the_kept_setup_after_saving_and_then_quits(controller, tmp_path, monkeypatch):
+    _frozen_app(tmp_path, monkeypatch, marker=None)
+    saved, launched = [], []
+    controller._safe_save_config = lambda manual=False: saved.append(1) or True
+    controller._unfinished_update = "9.9.9"
+
+    class FakeUpdater:
+        def pending_setup(self, version):
+            return ("setup.exe", "release") if version == "9.9.9" else None
+
+        def launch_installer(self, setup, release, **kw):
+            launched.append((setup, release, kw))
+
+    monkeypatch.setattr("main.default_updater", lambda: FakeUpdater())
+    controller._resume_update("9.9.9")
+    from PySide6.QtCore import QCoreApplication
+    QCoreApplication.processEvents()
+    assert saved and launched and launched[0][2]["resume"] is True and controller._quitting is True
+
+
+def test_reinstall_without_the_kept_setup_keeps_the_app_and_points_to_the_page(controller, monkeypatch):
+    toasts = []
+    controller._notify_toast = lambda m, is_warning=False: toasts.append((m, is_warning))
+
+    class FakeUpdater:
+        def pending_setup(self, version):
+            return None
+
+    monkeypatch.setattr("main.default_updater", lambda: FakeUpdater())
+    controller._resume_update("9.9.9")
+    assert controller._quitting is False and toasts and "다운로드 페이지" in toasts[-1][0]
+
+
+def test_tray_item_rechecks_a_stale_signed_result_before_opening(controller, monkeypatch):
+    """검토 재현(REVIEW-3 review3-tray-shortbody): 확인 결과가 1시간 지난 뒤 트레이 메뉴를 누르면 재확인 없이 '쓸 수 없음' 으로 처리했다."""
+    import time as _t
+
+    _installed_with_key(monkeypatch)
+    controller._pending_update = dict(NEW)
+    controller._signed_ok["1.2.0"] = (True, _t.time() - 7200)  # 오래됐다
+    probes, shown = [], []
+
+    def fake_probe(latest, then):
+        probes.append(latest)
+        controller._signed_ok[latest] = (True, _t.time())
+        then()
+
+    monkeypatch.setattr(controller, "_probe_signed", fake_probe)
+    with patch.object(UpdateDialog, "exec", lambda self: shown.append(self) or 0):
+        controller.show_pending_update()
+    assert probes == ["1.2.0"] and len(shown) == 1 and shown[0]._flow is not None and "업데이트 받기" in _buttons(shown[0])
 
 
 # ---------------------------------------------------------------- 검토 FAIL 재현 (FIX-1 · FIX-2)

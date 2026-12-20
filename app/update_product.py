@@ -19,6 +19,12 @@ EXE_NAME = "SsakKimchiWindowSplit.exe"  # 설치 폴더 안의 앱 실행 파일
 CHANNEL_URL = f"https://raw.githubusercontent.com/{REPOSITORY}/main/updates/stable.json"
 # 64자리 16진수 Ed25519 공개키. 비어 있으면 앱 안 업데이트 꺼짐(다운로드 페이지 열기로만 동작).
 PUBLIC_KEY = ""
+# 설치 프로그램(Inno)에 넘기는 인자. 앱마다 설치 프로그램이 다르므로 공용 파일이 아니라 여기에 둔다.
+# 오류 창을 숨기지 않는다(/SUPPRESSMSGBOXES 없음): 설치 도중 파일이 잠기면 '다시 시도'를 사용자가 고를 수 있어야 한다.
+SETUP_ARGS = ("/SILENT", "/NORESTART", "/CLOSEAPPLICATIONS")
+RELAUNCH_FLAG = "/RELAUNCH={}"  # 설치가 끝나면 설치 프로그램이 앱을 다시 켜게 하는 인자({} 는 normal 또는 minimized). 지원하지 않는 설치 프로그램이면 None
+# 설치 프로그램이 모든 파일을 놓고 옛 파일 정리까지 마친 맨 끝에 설치 폴더에 남기는 완료 표시(안에 버전 글자). installer.iss 와 같은 이름
+INSTALL_MARKER = "install-complete.txt"
 
 
 def install_kind() -> str:

@@ -275,7 +275,7 @@ def test_tampered_download_is_rejected_and_nothing_is_left_behind(tmp_path, key,
     assert list((tmp_path / "publisher").glob("verified-*")) == []
 
 
-@pytest.mark.parametrize("served", [lambda d: d[:-1], lambda d: d + b"!", lambda d: d[: len(d) // 2]])
+@pytest.mark.parametrize("served", [lambda d: d + b"!"])
 def test_wrong_size_download_is_rejected(tmp_path, key, monkeypatch, served):
     fresh_now(monkeypatch)
     data = make_setup(8192)
@@ -287,6 +287,20 @@ def test_wrong_size_download_is_rejected(tmp_path, key, monkeypatch, served):
         up.download(release)
     assert exc.value.code == "bad_size"
     assert list((tmp_path / "publisher").glob("verified-*")) == []
+
+
+@pytest.mark.parametrize("served", [lambda d: d[:-1], lambda d: d[: len(d) // 2]])
+def test_download_that_ends_early_is_an_internet_problem_that_can_be_retried(tmp_path, key, monkeypatch, served):
+    """검토 재현(REVIEW-3): 연결이 깨끗이 끊기면 '크기가 달라서'로 나오고 다시 시도가 없었다. 덜 받았으면 offline 으로 본다."""
+    fresh_now(monkeypatch)
+    data = make_setup(8192)
+    rel, routes = routes_for(data, key)
+    routes[rel.url] = served(data)
+    up = updater(tmp_path, key, Net(routes))
+    release = up.check()
+    with pytest.raises(pu.UpdateError) as exc:
+        up.download(release)
+    assert exc.value.code == "offline" and list((tmp_path / "publisher").glob("verified-*")) == []
 
 
 def test_download_that_is_not_a_program_file_is_rejected(tmp_path, key, monkeypatch):
@@ -492,7 +506,8 @@ def test_installer_is_started_with_silent_flags_and_the_file_stays_locked(tmp_pa
 
     up.launch_installer(setup, release, popen=popen, confirm_seconds=0.1)
     args = seen["args"]
-    assert args[0] == str(setup) and {"/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS", "/RELAUNCH=normal"} <= set(args)
+    assert args[0] == str(setup) and {"/SILENT", "/NORESTART", "/CLOSEAPPLICATIONS", "/RELAUNCH=normal"} <= set(args)
+    assert "/SUPPRESSMSGBOXES" not in args  # 설치 도중 오류 창을 숨기지 않는다: 파일이 잠기면 사용자가 '다시 시도'를 고를 수 있어야 한다
     assert any(a.startswith("/LOG=") for a in args)
     assert not any(a.startswith("/DIR") for a in args)  # 설치 위치는 Inno 가 이전 설치 폴더를 그대로 쓴다
     with pytest.raises(OSError):  # 앱이 끝날 때까지 계속 막혀 있다
@@ -845,3 +860,62 @@ def test_removed_self_made_helper_and_recovery_structure_stays_removed():
     text = Path(pu.__file__).read_text(encoding="utf-8")
     for name in ("backup", "restore", "ticket", "ApplyHooks", "apply_ticket", "ack", "abort_handoff", "tree_listing", "launch_helper"):
         assert name not in text, name
+
+
+# ------------------------------------------------------------ 업데이트 결과 판정(REVIEW-3 FAIL 1)
+
+@pytest.mark.parametrize("state,current,marker,expected", [
+    ({}, "1.2.0", None, "none"),                                  # 직접 설치했거나 기록이 없음
+    ({}, "1.2.0", "1.2.0", "none"),
+    ({"installing": "1.2.0"}, "1.2.0", "1.2.0", "done"),
+    ({"installing": "1.2.0"}, "1.2.0", None, "unfinished"),      # EXE 만 바뀐 반쪽 설치: 버전 숫자만 맞다
+    ({"installing": "1.2.0"}, "1.2.0", "1.1.0", "unfinished"),   # 표시가 옛 판 것
+    ({"installing": "1.2.0"}, "1.1.0", "1.1.0", "unfinished"),   # 옛 앱이 그대로 남음
+    ({"installing": "1.2.0"}, "1.3.0", "1.3.0", "superseded"),   # 그 뒤 더 새 판을 직접 설치함: 잘못된 안내를 하지 않는다
+    ({"installing": "1.2.0"}, "1.3.0", None, "unfinished"),
+    ({"installing": "1.2.0"}, "1.1.0", "1.2.0", "unfinished"),
+    ({"installing": "garbage"}, "1.2.0", "1.2.0", "unfinished"),
+])
+def test_update_outcome_trusts_only_the_completion_marker(state, current, marker, expected):
+    assert pu.update_outcome(state, current, marker) == expected
+
+
+def test_installed_version_reads_only_a_clean_version_text(tmp_path):
+    from app import update_product
+
+    assert pu.installed_version(tmp_path) is None
+    (tmp_path / update_product.INSTALL_MARKER).write_text("1.2.0", encoding="ascii")
+    assert pu.installed_version(tmp_path) == "1.2.0"
+    (tmp_path / update_product.INSTALL_MARKER).write_text("1.2.0\n", encoding="ascii")
+    assert pu.installed_version(tmp_path) == "1.2.0"
+    (tmp_path / update_product.INSTALL_MARKER).write_text("hello", encoding="ascii")
+    assert pu.installed_version(tmp_path) is None
+
+
+def test_unfinished_update_can_be_resumed_from_the_kept_setup(tmp_path, key, monkeypatch):
+    """받아 둔 설치 파일은 같은 서명·크기·SHA256 확인을 거쳐 다시 실행된다. 반쯤 설치돼 버전이 같아도(1.2.0 → 1.2.0) 막히지 않는다."""
+    up, release, setup, data = prepared(tmp_path, key, monkeypatch)
+    found = up.pending_setup("1.2.0")
+    assert found is not None and found[0] == setup and found[1].version == "1.2.0" and up.pending_setup("1.3.0") is None
+    half = pu.PublisherUpdater("1.2.0", tmp_path / "publisher", open_url=up.open_url, public_key=up.public_key)  # EXE 만 새 판
+    with pytest.raises(pu.UpdateError):
+        half.launch_installer(found[0], found[1], popen=lambda *a, **k: FakeProc(), confirm_seconds=0.05)  # 일반 길은 '새 버전이 아님'
+    seen = []
+    half.launch_installer(found[0], found[1], resume=True, popen=lambda a, **k: seen.append(a) or FakeProc(), confirm_seconds=0.05)
+    half._held.close()
+    assert seen and half.state()["installing"] == "1.2.0"
+    setup.write_bytes(b"MZ" + b"z" * (len(data) - 2))
+    assert half.pending_setup("1.2.0") is not None  # 파일이 바뀌어도 목록은 있다 — 실행 직전 확인이 막는다
+    with pytest.raises(pu.UpdateError):
+        half.launch_installer(found[0], found[1], resume=True, popen=lambda *a, **k: FakeProc(), confirm_seconds=0.05)
+
+
+def test_extra_installer_args_come_from_the_caller_and_the_flag_format_from_the_product_file(tmp_path, key, monkeypatch):
+    from app import update_product
+
+    up, release, setup, _ = prepared(tmp_path, key, monkeypatch)
+    seen = []
+    up.launch_installer(setup, release, extra_args=("/SUPPRESSMSGBOXES",), popen=lambda a, **k: seen.append(a) or FakeProc(), confirm_seconds=0.05)
+    up._held.close()
+    assert "/SUPPRESSMSGBOXES" in seen[0] and update_product.RELAUNCH_FLAG.format("normal") in seen[0]
+    assert set(update_product.SETUP_ARGS) <= set(seen[0])
