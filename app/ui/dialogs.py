@@ -478,12 +478,12 @@ class _Hero(QWidget):
 class UpdateDialog(SoftDialog):
     """새 버전 안내창.
 
-    flow 가 있으면(설치판 + 공개키) 주 단추가 '지금 업데이트' 이고 창 안에서 받기 → 확인 → 설치까지 이어진다.
+    flow 가 있으면(설치판 + 공개키) 주 단추가 '업데이트 받기' 이고 창 안에서 받기 → 확인 → 설치까지 이어진다.
     flow 가 없으면(무설치판 · 공개키 없음) 예전처럼 공식 GitHub 배포 페이지만 연다.
     """
 
     # 다시 눌러 볼 만한 실패(네트워크·공간·취소). 서명·파일 확인 실패는 다시 눌러도 같으므로 페이지 안내만 한다.
-    RETRYABLE = ("offline", "timeout", "disk_full", "no_channel", "not_ready", "helper")
+    RETRYABLE = ("offline", "timeout", "disk_full", "no_channel", "not_ready", "helper", "backup_bad")
     install_requested = Signal(bool)
 
     def __init__(
@@ -497,6 +497,7 @@ class UpdateDialog(SoftDialog):
         prefs: object | dict | None = None,
         flow: object | None = None,
         minimized_start: Callable[[], bool] | None = None,
+        install_kind: str = "",
     ) -> None:
         super().__init__("업데이트 안내", theme, parent)
         data = self._decision_dict(decision)
@@ -539,14 +540,21 @@ class UpdateDialog(SoftDialog):
         notice = format_update_notice(current_version, data, prefs=prefs)
         self._notice = plain_label(notice or str(data.get("message") or "업데이트 정보를 확인하지 못했습니다."), word_wrap=True)
         body.addWidget(self._notice)
-        self._note = plain_label(
-            "지금 업데이트를 누르면 공식 파일을 받아 서명과 크기·SHA256 을 확인한 뒤 설치하고 저절로 다시 켭니다. "
-            "작업공간·설정·패드 위치는 그대로 둡니다."
-            if self._flow is not None
-            else "업데이트 파일을 자동으로 덮어쓰지 않습니다. GitHub 배포 페이지에서 직접 내려받아 설치해 주세요.",
-            role="muted",
-            word_wrap=True,
-        )
+        if self._flow is not None:
+            note = (
+                "업데이트 받기를 누르면 공식 파일을 받아 진짜 공식 파일인지 확인한 뒤 설치해요. "
+                "설치가 끝나면 앱이 다시 열리고, 작업공간·설정·패드 위치는 그대로예요."
+            )
+        elif install_kind == "portable":
+            note = (
+                "이 앱은 설치 없이 쓰는 ZIP 판이라 앱이 스스로 바꾸지 않아요. 다운로드 페이지에서 새 ZIP 을 받아 "
+                "지금 쓰는 폴더에 풀어 덮어써 주세요. 작업공간과 설정은 그대로예요."
+            )
+        elif install_kind == "installed":
+            note = "이번에는 앱 안에서 바로 바꿀 수 없어요. 다운로드 페이지에서 설치 파일을 받아 실행해 주세요. 지금 설치된 앱 위에 그대로 설치돼요."
+        else:
+            note = "업데이트 파일을 자동으로 덮어쓰지 않아요. 다운로드 페이지에서 직접 받아 설치해 주세요."
+        self._note = plain_label(note, role="muted", word_wrap=True)
         body.addWidget(self._note)
 
         # 받는 동안·끝난 뒤·실패했을 때 보이는 줄 (처음에는 숨김)
@@ -566,12 +574,12 @@ class UpdateDialog(SoftDialog):
         self._main_row = main_row
         self._primary: QPushButton | None = None
         if self._flow is not None:
-            self._primary = _button(" 지금 업데이트", "primary")
+            self._primary = _button(" 업데이트 받기", "primary")
             self._primary.setIcon(make_icon("refresh", theme.accent_ink, 20))
             self._primary.clicked.connect(self._begin_update)
             main_row.addWidget(self._primary)
         elif kind in ("new_version", "force_update", "manual_update", "killswitch"):
-            self._primary = _button(" GitHub에서 받기", "primary")
+            self._primary = _button(" 다운로드 페이지 열기", "primary")
             self._primary.setIcon(make_icon("save", theme.accent_ink, 20))
             self._primary.clicked.connect(self._open_releases)
             main_row.addWidget(self._primary)
@@ -627,6 +635,9 @@ class UpdateDialog(SoftDialog):
         if self._flow is not None:
             self._flow.state_changed.connect(self._on_flow_state)
             self.finished.connect(self._disconnect_flow)
+            # 창을 닫았다 다시 열어도 지금 진행 중인 상태를 그대로 그린다(받는 중·준비됨·설치 넘기는 중)
+            if self._flow.state in ("checking", "downloading", "ready", "installing"):
+                self._on_flow_state(self._flow.state, dict(getattr(self._flow, "last_info", {}) or {}))
 
     def _disconnect_flow(self, _result: int = 0) -> None:
         if self._flow is not None:
@@ -731,7 +742,7 @@ class UpdateDialog(SoftDialog):
                 info=False,
                 work_buttons=(self._install_btn, self._later_btn),
                 status=(
-                    f"v{latest} 내려받기와 확인을 마쳤어요. 지금 설치하면 앱이 잠깐 꺼졌다가 저절로 다시 켜져요. "
+                    f"v{latest} 내려받기와 확인을 마쳤어요. 지금 설치하면 설치 뒤 앱이 다시 열려요. "
                     "작업공간과 설정, 패드 위치는 그대로예요."
                 ),
                 bar=True,
@@ -739,13 +750,20 @@ class UpdateDialog(SoftDialog):
             self._install_btn.setFocus()
         elif state == "installing":
             self._bar.setRange(0, 0)
-            self._show_view(info=False, work_buttons=(), status="설치를 준비하는 중이에요. 잠시 뒤 창이 사라졌다가 다시 켜져요…", bar=True)
+            self._show_view(info=False, work_buttons=(), status="설치를 준비하는 중이에요. 설치가 끝나면 앱이 다시 열려요…", bar=True)
         elif state == "handed_off":
             self._handed_off = True
             self.install_requested.emit(True)
             self.accept()
         elif state == "cancelled":
             self._show_info_view()
+        elif state == "blocked":
+            # 설치를 시작하지 못했다(설정을 저장하지 못함 등). 앱은 그대로 켜져 있고 받은 파일도 그대로라 다시 눌러 볼 수 있다.
+            self._show_view(
+                info=False,
+                work_buttons=(self._install_btn, self._later_btn),
+                status=str(info.get("message") or "설치를 시작하지 못했어요. 앱은 그대로 켜 두었어요."),
+            )
         elif state == "failed":
             code = str(info.get("code") or "unknown")
             message = str(info.get("message") or "업데이트를 마치지 못했어요.")
@@ -756,10 +774,7 @@ class UpdateDialog(SoftDialog):
             self._show_view(
                 info=False,
                 work_buttons=tuple(buttons),
-                status=(
-                    f"업데이트하지 못했어요. {message} 지금 쓰는 버전({self._current})은 그대로 켜져 있어요. "
-                    "다운로드 페이지에서 직접 받아 설치할 수 있어요."
-                ),
+                status=f"업데이트하지 못했어요. {message} 지금 쓰는 버전({self._current})은 그대로예요.",
             )
 
     def reject(self) -> None:

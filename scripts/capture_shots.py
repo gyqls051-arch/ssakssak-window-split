@@ -216,7 +216,7 @@ def main() -> int:
     )
     new_version = {
         "kind": "new_version",
-        "latest": "1.1.0",
+        "latest": "1.2.0",  # 지금 버전(APP_VERSION)보다 높은 값이어야 '1.1.0 → 1.1.0' 같은 화면이 안 나온다
         "release_notes": "작업공간 전환이 빨라졌습니다.",
         "download_url": "https://github.com/gyqls051-arch/ssakssak-window-split/releases",
     }
@@ -274,6 +274,7 @@ def main() -> int:
         "update-inapp-5-installing": [("ready", {"version": "1.2.0"}), ("installing", {})],
         "update-inapp-6-failed-offline": [("failed", {"code": "offline", "message": "인터넷에 연결하지 못했어요."})],
         "update-inapp-7-failed-digest": [("failed", {"code": "bad_digest", "message": "받은 파일이 공식 파일과 달라서 쓰지 않았어요."})],
+        "update-inapp-9-blocked-save": [("ready", {"version": "1.2.0"}), ("blocked", {"code": "save_failed", "message": "설정을 저장하지 못해서 업데이트를 멈췄어요. 앱은 그대로 켜 두었어요."})],
         "update-inapp-8-failed-notready": [("failed", {"code": "not_ready", "message": "새 버전 파일을 아직 준비하는 중이에요. 잠시 뒤에 다시 해 보거나 다운로드 페이지에서 받아 주세요."})],
     }
     for name, events in steps.items():
@@ -287,7 +288,7 @@ def main() -> int:
             shot(name, dlg, backdrop=args.desk)
             dlg.hide()
     if wanted("update-portable") or wanted("dialog-update"):
-        shot("update-portable-open-page", UpdateDialog(new_version, APP_VERSION, theme), backdrop=args.desk)
+        shot("update-portable-open-page", UpdateDialog(new_version, APP_VERSION, theme, install_kind="portable"), backdrop=args.desk)
     if wanted("update-tray") or wanted("dialog-update"):
         from app.models import AppConfig as _Cfg
         from app.ui.tray import TrayController

@@ -73,6 +73,9 @@ def main(argv=None) -> int:
     ap.add_argument("--skip-pyinstaller", action="store_true", help="dist/ 에 이미 있는 PyInstaller 결과를 쓴다")
     args = ap.parse_args(argv)
 
+    if args.release and args.skip_pyinstaller:
+        # 남아 있는 dist/ 는 시험용(다른 AppId) 결과일 수 있다. 그대로 공개용 설치 파일에 담으면 공개 AppId 로 등록된다.
+        raise SystemExit("--release 와 --skip-pyinstaller 는 함께 쓸 수 없습니다. 공개용은 항상 PyInstaller 부터 새로 만듭니다.")
     if args.release:
         check_release_allowed()
     try:

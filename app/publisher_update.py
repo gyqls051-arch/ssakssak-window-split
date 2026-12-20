@@ -1,12 +1,17 @@
-"""게시자 서명으로 확인하는 앱 안 업데이트 (싹싹다운로더 v1.12.0 publisher_update.py 방식을 창분할에 이식).
+"""게시자 서명으로 확인하는 앱 안 업데이트의 공용 부분 (싹싹다운로더 v1.12.0 publisher_update.py 방식을 이식).
+
+이 파일은 앱마다 같다. 앱마다 다른 값(이름·저장소·파일 이름·공개키)은 app/update_product.py 한 곳에만 있다.
 
 무엇을 믿는가
   - 앱 안에 박아 둔 Ed25519 공개키(PUBLIC_KEY)로 서명한 매니페스트만 믿는다.
     매니페스트 = 제품 이름·버전·발급·만료·크기·SHA256·소스 커밋. 인증서(코드 서명)는 쓰지 않는다.
+  - 매니페스트는 릴리스할 때 오너 PC 에서 한 번 서명하고 유효기간은 1년이다. 만료됐거나 서명 파일이 없으면
+    오류를 보이지 않고 처음부터 '다운로드 페이지 열기'로 바뀐다(UpdateFlow.probe).
   - 받은 설치 파일은 매니페스트의 크기·SHA256 과 같아야 하고, 실행하는 순간에도 쓰기 잠금을 잡은 채 다시 확인한다.
-  - 받는 주소는 코드가 정한 공식 GitHub 주소 하나뿐이다(매니페스트는 주소를 담지 않는다).
-  - 설치 파일 이름은 SsakKimchiWindowSplit-Setup.exe 로 고정이다.
+  - 받는 주소는 코드가 정한 공식 GitHub 주소 하나뿐이다(매니페스트는 주소를 담지 않는다). 설치 파일 이름은 고정이다.
   - 이미 본 서명 버전보다 낮은 매니페스트는 거부한다(되돌리기 거부).
+  - 설치 도우미도 일을 바꾸기 직전에 스스로 다시 확인한다(서명·되돌리기용 복사본·경로). 하나라도 어긋나면 아무것도 바꾸지 않는다.
+  - 이전 버전 복사본이 확인되기 전에는 설치된 파일을 하나도 지우지 않는다.
 
 PUBLIC_KEY 가 비어 있으면 이 기능 전체가 꺼지고, 앱은 기존처럼 다운로드 페이지만 연다.
 Qt 를 쓰지 않는다(화면은 app/update_flow.py·app/ui/dialogs.py).
@@ -32,21 +37,21 @@ from pathlib import Path
 from typing import Callable
 from urllib.parse import urlsplit
 
-from app import GITHUB_OWNER, GITHUB_REPO
-
-PRODUCT = "SsakKimchiWindowSplit"
-REPOSITORY = f"{GITHUB_OWNER}/{GITHUB_REPO}"  # 저장소 이름은 app/__init__.py 한 곳에만 둔다
-# 64자리 16진수 Ed25519 공개키. 비어 있으면 앱 안 업데이트 꺼짐(다운로드 페이지 열기로만 동작).
-# 채우는 절차는 docs/AUTOMATIC-UPDATES.md. 개인키는 저장소에 두지 않는다.
-PUBLIC_KEY = ""
-CHANNEL_URL = f"https://raw.githubusercontent.com/{REPOSITORY}/main/updates/stable.json"
-ASSET_NAME = "SsakKimchiWindowSplit-Setup.exe"
-EXE_NAME = "SsakKimchiWindowSplit.exe"
+from app.update_product import (  # noqa: F401  (앱마다 다른 값은 모두 여기서 온다)
+    APP_VERSION,
+    ASSET_NAME,
+    CHANNEL_URL,
+    EXE_NAME,
+    PRODUCT,
+    PUBLIC_KEY,
+    REPOSITORY,
+    TRIAL,
+)
 
 MANIFEST_LIMIT = 16384
 MIN_SIZE = 5 * 1024 * 1024
 MAX_SIZE = 200 * 1024 * 1024
-MAX_LIFETIME = 8 * 86400
+MAX_LIFETIME = 366 * 86400  # 릴리스할 때 한 번 서명하고 1년 동안 쓴다(매일 다시 서명하지 않는다)
 DOWNLOAD_SECONDS = 600
 SPACE_MARGIN = 64 * 1024 * 1024
 OFFICIAL_HOSTS = frozenset({
@@ -55,6 +60,7 @@ OFFICIAL_HOSTS = frozenset({
     "objects.githubusercontent.com",
     "release-assets.githubusercontent.com",
 })
+TRANSIENT_CODES = frozenset({"offline", "timeout"})  # 인터넷 문제처럼 곧 달라질 수 있는 이유
 SETUP_ARGS = ("/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS")
 
 FRIENDLY = {
@@ -63,7 +69,7 @@ FRIENDLY = {
     "offline": "인터넷에 연결하지 못했어요.",
     "no_channel": "자동 업데이트 파일이 아직 준비되지 않았어요.",
     "bad_signature": "업데이트 파일의 서명을 확인하지 못해 쓰지 않았어요.",
-    "expired": "업데이트 정보가 오래되었어요.",
+    "expired": "앱 안 업데이트 기간이 지났어요.",
     "not_newer": "이미 가장 새 버전이에요.",
     "not_ready": "새 버전 파일을 아직 준비하는 중이에요. 잠시 뒤에 다시 해 보거나 다운로드 페이지에서 받아 주세요.",
     "replay": "더 낮은 버전의 업데이트 정보라서 쓰지 않았어요.",
@@ -78,6 +84,9 @@ FRIENDLY = {
     "busy": "이미 업데이트를 진행하고 있어요.",
     "failed_before": "이 버전은 앞서 자동 설치에 실패했어요.",
     "unsafe_install": "설치 폴더를 안전하게 확인하지 못했어요.",
+    "backup_bad": "이전 버전 복사본을 확인하지 못해 업데이트를 멈췄어요.",
+    "save_failed": "설정을 저장하지 못해서 업데이트를 멈췄어요. 앱은 그대로 켜 두었어요.",
+    "start_failed": "새 버전이 제대로 켜지지 않았어요.",
     "helper": "설치 도우미를 시작하지 못했어요.",
     "unknown": "업데이트를 마치지 못했어요.",
 }
@@ -272,21 +281,37 @@ def open_official(url: str, timeout: float = 15.0):
 
 # ---------------------------------------------------------------- 설치판 판별
 
-def installed_executable() -> Path | None:
-    """설치판(제거 프로그램 파일이 옆에 있는 SsakKimchiWindowSplit.exe)으로 실행 중일 때만 그 경로. 무설치판·개발 실행은 None."""
-    from app import TRIAL
+def _uninstaller_pair(folder: Path) -> bool:
+    """Inno Setup 은 제거 프로그램을 unins000, unins001 … 처럼 번호를 붙여 둔다. 번호가 달라도 짝(.exe + .dat)이 있으면 설치판이다."""
+    try:
+        for exe in folder.glob("unins[0-9][0-9][0-9].exe"):
+            if exe.with_suffix(".dat").is_file():
+                return True
+    except OSError:
+        return False
+    return False
 
+
+def install_kind() -> str:
+    """'installed'(설치판) · 'trial'(시험용 빌드) · 'portable'(무설치 ZIP) · 'dev'(소스 실행)."""
     if TRIAL:
-        return None  # 시험용 빌드가 공개용 설치 파일을 받아 덮어쓰면 공개용 AppId 로 등록돼 버린다
+        return "trial"  # 시험용 빌드가 공개용 설치 파일을 받아 덮어쓰면 공개용 AppId 로 등록돼 버린다
     if os.name != "nt" or not getattr(sys, "frozen", False):
-        return None
+        return "dev"
     try:
         exe = Path(sys.executable).resolve(strict=True)
     except OSError:
+        return "dev"
+    if exe.name != EXE_NAME:
+        return "dev"
+    return "installed" if _uninstaller_pair(exe.parent) else "portable"
+
+
+def installed_executable() -> Path | None:
+    """설치판(제거 프로그램 파일이 옆에 있는 앱 실행 파일)으로 실행 중일 때만 그 경로. 무설치판·개발 실행·시험용은 None."""
+    if install_kind() != "installed":
         return None
-    if exe.name != EXE_NAME or not all((exe.parent / marker).is_file() for marker in ("unins000.exe", "unins000.dat")):
-        return None
-    return exe
+    return Path(sys.executable).resolve(strict=True)
 
 
 def tree_size(root) -> int:
@@ -303,6 +328,54 @@ def _reject_reparse_tree(root: Path) -> None:
         for name in [*dirs, *files]:
             if is_reparse(Path(base) / name):
                 raise UpdateError("unsafe_install", "Reparse point in installed payload")
+
+
+def _guard_paths(install: Path, directory: Path, root: Path) -> None:
+    """설치 폴더·그 위 폴더·받은 파일 폴더·캐시 폴더가 바로가기(심볼릭 링크·정션)로 바뀌어 있으면 거부한다."""
+    for path in (install, install.parent, directory, root):
+        if is_reparse(path):
+            raise UpdateError("unsafe_install", "Reparse point in the update path: " + path.name)
+
+
+def _file_fingerprint(path: Path) -> tuple[int, str]:
+    digest = hashlib.sha256()
+    size = 0
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+            size += len(chunk)
+    return size, digest.hexdigest()
+
+
+def tree_listing(root) -> dict:
+    """폴더 안 모든 파일의 {상대경로: [크기, sha256]}. 바로가기가 하나라도 있으면 거부한다(되돌리기용 복사본의 기준표)."""
+    root = Path(root)
+    _reject_reparse_tree(root)
+    listing = {}
+    for base, _dirs, files in os.walk(root):
+        for name in files:
+            path = Path(base) / name
+            size, digest = _file_fingerprint(path)
+            listing[path.relative_to(root).as_posix()] = [size, digest]
+    return listing
+
+
+def verify_tree(root, listing: dict) -> None:
+    """기준표의 파일이 전부 있고 크기·SHA256 이 같은지 본다. 하나라도 어긋나면 UpdateError('backup_bad')."""
+    root = Path(root)
+    if not isinstance(listing, dict) or EXE_NAME not in listing:
+        raise UpdateError("backup_bad", "Backup listing is missing the application")
+    if not root.is_dir() or is_reparse(root):
+        raise UpdateError("backup_bad", "Backup folder is missing")
+    _reject_reparse_tree(root)
+    for rel, (size, digest) in listing.items():
+        path = root / rel
+        try:
+            ok = path.is_file() and _file_fingerprint(path) == (size, digest)
+        except OSError:
+            ok = False
+        if not ok:
+            raise UpdateError("backup_bad", "Backup differs from the installation: " + rel)
 
 
 # ---------------------------------------------------------------- 쓰기 잠금
@@ -379,18 +452,48 @@ class PublisherUpdater:
         atomic_json(self.root / "state.json", state)
         return release
 
+    def probe(self, expected: str | None = None) -> str:
+        """앱 안 업데이트를 쓸 수 있는지 조용히 본다. 예외를 던지지 않고 'ok' 또는 쓸 수 없는 이유 코드를 돌려준다.
+
+        서명 파일이 없거나(no_channel) 만료됐거나(expired) 아직 새 버전 서명이 안 올라왔으면(not_ready·not_newer)
+        화면은 오류를 보이지 않고 처음부터 '다운로드 페이지 열기'로 바뀐다."""
+        try:
+            release = self.check()
+        except UpdateError as exc:
+            return exc.code
+        except (OSError, ValueError):
+            return "offline"
+        if expected and release.version != expected:
+            return "not_ready"  # 안내에 적힌 버전과 서명된 버전이 다르면 앱 안에서 설치하지 않는다
+        return "ok"
+
     def _guard_root(self) -> None:
         self.root.mkdir(parents=True, exist_ok=True)
         if is_reparse(self.root):
             raise UpdateError("unsafe_install", "Reparse update cache")
 
+    def _volume(self, path) -> str:
+        return os.path.splitdrive(os.path.abspath(path))[0].lower()
+
+    def _check_room(self, cache_need: int, install_need: int, cache_dir, install_dir) -> None:
+        """받는 파일·되돌리기용 복사본은 캐시 쪽 디스크에, 새 버전을 푸는 데는 설치 폴더 쪽 디스크에 자리가 있어야 한다."""
+        if install_dir is None:
+            if self._free_space(cache_dir) < cache_need:
+                raise UpdateError("disk_full", f"need {cache_need}")
+            return
+        if self._volume(cache_dir) == self._volume(install_dir):
+            if self._free_space(cache_dir) < cache_need + install_need:
+                raise UpdateError("disk_full", f"need {cache_need + install_need}")
+            return
+        if self._free_space(cache_dir) < cache_need:
+            raise UpdateError("disk_full", f"need {cache_need} on the update cache volume")
+        if self._free_space(install_dir) < install_need:
+            raise UpdateError("disk_full", f"need {install_need} on the install volume")
+
     def ensure_space(self, release: VerifiedRelease, install_dir=None) -> None:
-        """내려받을 파일 + 되돌리기용 복사본 + 여유 공간이 있는지 본다."""
-        need = release.size + SPACE_MARGIN
-        if install_dir is not None:
-            need += tree_size(install_dir)
-        if self._free_space(self.root) < need:
-            raise UpdateError("disk_full", f"need {need}")
+        """내려받을 파일 + 되돌리기용 복사본 + 여유 공간이 있는지 본다(설치 폴더가 다른 디스크면 거기도 본다)."""
+        installed = tree_size(install_dir) if install_dir is not None else 0
+        self._check_room(release.size + installed + SPACE_MARGIN, installed + SPACE_MARGIN, self.root, install_dir)
 
     def download(self, release: VerifiedRelease, cancelled=lambda: False, on_progress=None, install_dir=None) -> Path:
         self._guard_root()
@@ -460,10 +563,10 @@ class PublisherUpdater:
     def drop_old_backups(self) -> None:
         drop_old_backups(self.root)
 
-    def launch_helper(self, setup, release: VerifiedRelease, executable, *, minimized=False, popen=subprocess.Popen) -> None:
-        """확인을 다시 하고, 지금 설치본을 통째로 복사해 두고, 그 복사본을 도우미로 띄운다.
+    def launch_helper(self, setup, release: VerifiedRelease, executable, *, minimized=False, popen=subprocess.Popen):
+        """확인을 다시 하고, 지금 설치본을 통째로 복사해 두고(복사본도 확인), 그 복사본을 도우미로 띄운다. 도우미 프로세스를 돌려준다.
 
-        앱은 이 함수가 돌아온 뒤에 종료한다. 여기서 실패하면 앱은 그대로 켜져 있다.
+        앱은 이 함수가 돌아온 뒤에 종료한다. 여기서 실패하면 앱은 그대로 켜져 있고 설치된 파일은 하나도 바뀌지 않는다.
         """
         release = verify_manifest(release.raw, self.current, minimum=self.state().get("highest"), public_key=self.public_key)
         setup = Path(setup)
@@ -473,30 +576,43 @@ class PublisherUpdater:
             raise UpdateError("unsafe_install", "Unexpected installed executable")
         install = executable.parent
         directory = setup.parent
-        _reject_reparse_tree(install)
-        need = tree_size(install) + SPACE_MARGIN
-        if self._free_space(directory) < need:
-            raise UpdateError("disk_full", f"need {need}")
+        _guard_paths(install, directory, self.root)
+        listing = tree_listing(install)  # 바로가기가 섞여 있으면 여기서 거부
+        installed = sum(size for size, _digest in listing.values())
+        self._check_room(installed + SPACE_MARGIN, installed + SPACE_MARGIN, directory, install)
         backup = directory / "previous"
         shutil.rmtree(backup, ignore_errors=True)
         try:
             shutil.copytree(install, backup)
+            verify_tree(backup, listing)  # 복사본이 설치본과 같다는 것을 확인하기 전에는 도우미를 띄우지 않는다
+        except UpdateError:
+            shutil.rmtree(backup, ignore_errors=True)
+            raise
         except OSError as exc:
             shutil.rmtree(backup, ignore_errors=True)
             raise UpdateError("disk_full" if getattr(exc, "errno", 0) == 28 else "helper", "Backup failed: " + str(exc)[:200]) from exc
+        atomic_json(directory / "backup.json", {"exe": EXE_NAME, "files": listing})
         helper = backup / EXE_NAME
         ticket = directory / "ticket.json"
-        atomic_json(ticket, {"manifest": json.loads(release.raw), "current": self.current,
-                             "install": str(install), "parent": os.getpid(), "minimized": bool(minimized)})
+        # 도우미는 '지금 버전'과 '이미 본 가장 높은 버전'을 이 표가 아니라 자기 자신과 state.json 에서 읽는다
+        atomic_json(ticket, {"manifest": json.loads(release.raw), "install": str(install),
+                             "parent": os.getpid(), "minimized": bool(minimized)})
         (directory / "ready").unlink(missing_ok=True)
         env = os.environ.copy()
         env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
-        process = popen([str(helper), "--apply-publisher-update", str(ticket)], env=env,
-                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), close_fds=True)
+        try:
+            with deny_write_lock(helper):  # 방금 확인한 복사본을 실행하기 전까지 바꿔치기하지 못하게 한다
+                verify_tree(backup, listing)
+                process = popen([str(helper), "--apply-publisher-update", str(ticket)], env=env,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), close_fds=True)
+        except UpdateError:
+            raise
+        except OSError as exc:
+            raise UpdateError("helper", "Update helper could not be started: " + type(exc).__name__) from exc
         deadline = time.monotonic() + 25
         while time.monotonic() < deadline:
             if (directory / "ready").is_file():
-                return
+                return process
             if process.poll() is not None:
                 raise UpdateError("helper", "Update helper could not start")
             time.sleep(0.1)
@@ -505,6 +621,9 @@ class PublisherUpdater:
 
 
 # ---------------------------------------------------------------- 도우미(앱이 끝난 뒤 설치·검사·되돌리기·다시 켜기)
+
+ACK_SECONDS = 90  # 새 앱이 '정상으로 켜졌다'는 신호를 보낼 때까지 기다리는 시간
+
 
 def _wait_for_parent(ticket: dict, ticket_path: Path, exe: Path) -> None:
     import ctypes
@@ -529,6 +648,14 @@ def _wait_for_parent(ticket: dict, ticket_path: Path, exe: Path) -> None:
         kernel.CloseHandle(parent)
 
 
+def _self_check(directory: Path) -> None:
+    """도우미는 되돌리기용 복사본 폴더의 실행 파일이어야 한다. 다른 파일이 도우미 노릇을 하지 못하게 한다."""
+    if not getattr(sys, "frozen", False):
+        return
+    if Path(sys.executable).resolve() != (directory / "previous" / EXE_NAME).resolve():
+        raise UpdateError("helper", "Update helper is not the verified copy")
+
+
 def _run_setup(setup: Path, install: Path, log: Path) -> int:
     args = [str(setup), *SETUP_ARGS, "/DIR=" + str(install), "/LOG=" + str(log)]
     return subprocess.run(args, timeout=300).returncode
@@ -538,9 +665,32 @@ def _probe(exe: Path, health: Path, env) -> int:
     return subprocess.run([str(exe), "--self-test", str(health)], env=env, timeout=45).returncode
 
 
-def _relaunch(exe: Path, minimized: bool, env) -> None:
-    args = [str(exe)] + (["--minimized"] if minimized else [])
-    subprocess.Popen(args, env=env, close_fds=True, cwd=str(exe.parent))
+def _relaunch(exe: Path, minimized: bool, env, ack: Path | None = None):
+    args = [str(exe)] + (["--minimized"] if minimized else []) + (["--update-ack", str(ack)] if ack else [])
+    return subprocess.Popen(args, env=env, close_fds=True, cwd=str(exe.parent))
+
+
+def _wait_ack(process, ack: Path, version: str, timeout: float = ACK_SECONDS) -> bool:
+    """새 앱이 실제로 켜져 '시작했어요' 파일(버전이 같은)을 남길 때까지 기다린다. 먼저 꺼지거나 시간이 지나면 False."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            return False
+        try:
+            if json.loads(Path(ack).read_text(encoding="utf-8")).get("version") == version:
+                return True
+        except (OSError, ValueError, AttributeError):
+            pass
+        time.sleep(0.25)
+    return False
+
+
+def _stop(process) -> None:
+    process.terminate()
+    try:
+        process.wait(10)
+    except Exception:  # noqa: BLE001
+        process.kill()
 
 
 @dataclass
@@ -549,48 +699,115 @@ class ApplyHooks:
     run_setup: Callable = _run_setup
     probe: Callable = _probe
     relaunch: Callable = _relaunch
+    wait_ack: Callable = _wait_ack
+    stop: Callable = _stop
+    self_check: Callable = _self_check
 
 
-def _restore(backup: Path, install: Path) -> None:
-    for entry in list(install.iterdir()):
+def _replace_with_retry(source: Path, target: Path) -> None:
+    for attempt in range(6):
         try:
-            shutil.rmtree(entry) if entry.is_dir() and not entry.is_symlink() else entry.unlink()
-        except OSError:
-            pass
-    shutil.copytree(backup, install, dirs_exist_ok=True)
+            os.replace(source, target)
+            return
+        except PermissionError:
+            if attempt == 5:
+                raise
+            time.sleep(0.5)  # 끝나는 중인 프로세스가 파일을 잡고 있을 수 있다
 
 
-def apply_ticket(ticket_path, *, public_key=None, hooks: ApplyHooks | None = None) -> str:
-    """도우미: 앱이 끝나길 기다리고, 다시 확인하고, 설치하고, 새 앱을 검사하고, 실패하면 복사본으로 되돌린 뒤 다시 켠다.
+def _restore(backup: Path, install: Path, listing: dict) -> None:
+    """확인된 복사본으로 설치 폴더를 되돌린다.
 
-    돌려주는 값: 'installed' | 'rolled_back' | 'aborted'(앱이 아직 살아 있어 아무것도 바꾸지 않음)
+    ① 복사본을 먼저 확인한다 — 어긋나면 설치 폴더의 파일을 하나도 지우지 않고 UpdateError.
+    ② 파일은 지우고 복사하지 않는다: 옆에 복사해 확인한 뒤 같은 이름 위에 바꿔치운다(실행 파일도 마찬가지).
+    ③ 새 버전이 더한 파일은 모든 파일이 제자리에 놓인 다음에만 치운다.
+    """
+    verify_tree(backup, listing)
+    for rel, (size, digest) in listing.items():
+        source, target = backup / rel, install / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        staging = target.with_name(target.name + ".ssak-restore")
+        shutil.copy2(source, staging)
+        try:
+            if _file_fingerprint(staging) != (size, digest):
+                raise UpdateError("backup_bad", "Copy differs from the backup: " + rel)
+            _replace_with_retry(staging, target)
+        finally:
+            staging.unlink(missing_ok=True)
+    verify_tree(install, listing)  # 되돌린 결과가 기준표와 같은지(없는 파일·다른 내용이 없는지)
+    for base, dirs, files in os.walk(install, topdown=False):
+        for name in files:
+            path = Path(base) / name
+            if path.relative_to(install).as_posix() not in listing and not is_reparse(path):
+                with contextlib.suppress(OSError):
+                    path.unlink()
+        for name in dirs:
+            path = Path(base) / name
+            if not is_reparse(path):
+                with contextlib.suppress(OSError):
+                    path.rmdir()  # 비어 있을 때만 지워진다
+
+
+def _read_backup_listing(path: Path) -> dict:
+    try:
+        value = json.loads(Path(path).read_text(encoding="utf-8"))
+        listing = value["files"]
+        if value.get("exe") != EXE_NAME or not isinstance(listing, dict):
+            raise ValueError("bad listing")
+        return {str(rel): [int(item[0]), str(item[1])] for rel, item in listing.items()}
+    except (OSError, ValueError, KeyError, TypeError, IndexError) as exc:
+        raise UpdateError("backup_bad", "Backup listing is unreadable") from exc
+
+
+def apply_ticket(ticket_path, *, public_key=None, hooks: ApplyHooks | None = None, current=None) -> str:
+    """도우미: 스스로 확인하고, 앱이 끝나길 기다리고, 한 번 더 확인한 뒤 설치하고, 새 앱을 검사하고, 진짜로 켜 보고,
+    어디서든 실패하면 확인된 복사본으로 되돌리고 이전 앱을 다시 켠다.
+
+    '지금 버전'은 이 도우미(= 이전 앱의 복사본) 자신의 버전이고, '이미 본 가장 높은 버전'은 state.json 에서 읽는다.
+    표(ticket)에 적힌 값은 믿지 않는다.
+
+    돌려주는 값:
+      'installed'      새 버전이 정상으로 켜졌다
+      'unchanged'      설치를 시작하기 전에 멈췄다(설치 폴더는 그대로, 이전 앱을 다시 켰다)
+      'rolled_back'    설치를 시작한 뒤 실패해 이전 버전으로 되돌렸다
+      'restore_failed' 되돌리기까지 실패했다(복사본이 어긋나면 설치 폴더의 파일을 지우지 않는다)
     """
     hooks = hooks or ApplyHooks()
     ticket_path = Path(ticket_path).resolve(strict=True)
     ticket = json.loads(ticket_path.read_text(encoding="utf-8"))
     key = PUBLIC_KEY if public_key is None else public_key
-    release = verify_manifest(canonical(ticket["manifest"]), ticket["current"], public_key=key)
+    own_version = APP_VERSION if current is None else current
+    directory = ticket_path.parent
+    root = directory.parent
+    state_path = root / "state.json"
+    highest = read_state(root).get("highest")
+    release = verify_manifest(canonical(ticket["manifest"]), own_version, minimum=highest, public_key=key)
     install = Path(ticket["install"])
-    if not install.is_absolute() or is_reparse(install):
+    if not install.is_absolute():
         raise UpdateError("unsafe_install", "Invalid install directory")
+    _guard_paths(install, directory, root)
     exe = install / EXE_NAME
     if not exe.is_file() or is_reparse(exe):
         raise UpdateError("unsafe_install", "Missing original application")
-    directory = ticket_path.parent
     setup = directory / release.name
     backup = directory / "previous"
-    state_path = directory.parent / "state.json"
+    ack = directory / "started.json"
     minimized = bool(ticket.get("minimized"))
+    hooks.self_check(directory)
     hooks.wait_parent(ticket, ticket_path, exe)  # 앱이 끝나지 않으면 여기서 예외 → 아무것도 바꾸지 않고 끝낸다
     env = os.environ.copy()
     env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
-    outcome = "installed"
+    changed = False
+    listing: dict = {}
+    process = None
     try:
-        if not (backup / EXE_NAME).is_file():
-            raise UpdateError("helper", "Backup is missing")
+        # 설치 폴더를 건드리기 전에 모두 통과해야 하는 확인들
+        listing = _read_backup_listing(directory / "backup.json")
+        verify_tree(backup, listing)
         with deny_write_lock(setup):
-            release = verify_manifest(release.raw, ticket["current"], public_key=key)
+            release = verify_manifest(release.raw, own_version, minimum=highest, public_key=key)
             verify_file(setup, release)
+            changed = True  # 이 줄부터는 설치 폴더가 바뀔 수 있다
             code = hooks.run_setup(setup, install, directory / "setup.log")
         if code != 0:
             raise RuntimeError("Installer failed: " + str(code))
@@ -600,17 +817,31 @@ def apply_ticket(ticket_path, *, public_key=None, hooks: ApplyHooks | None = Non
         if probe_code != 0 or not health.is_file() or json.loads(health.read_text(encoding="utf-8")).get("version") != release.version:
             raise RuntimeError("Updated application failed its startup probe")
         atomic_json(state_path, {"highest": release.version, "installed": release.version, "notice": "installed"})
-    except Exception as exc:  # noqa: BLE001 - 어떤 실패든 이전 버전으로 되돌린다
-        outcome = "rolled_back"
-        try:
-            _restore(backup, install)
-        finally:
-            atomic_json(state_path, {"highest": release.version, "failed": release.version,
-                                     "error": str(exc)[:300], "notice": "failed"})
-    finally:
+        ack.unlink(missing_ok=True)
+        process = hooks.relaunch(exe, minimized, env, ack)
+        if not hooks.wait_ack(process, ack, release.version):
+            raise UpdateError("start_failed", "The new application did not start normally")
+        return "installed"
+    except Exception as exc:  # noqa: BLE001 - 어떤 실패든 아래에서 이전 앱을 다시 켠다
+        error = str(exc)[:300]
+        if process is not None:
+            with contextlib.suppress(Exception):
+                hooks.stop(process)
+        outcome = "rolled_back" if changed else "unchanged"
+        if changed:
+            try:
+                _restore(backup, install, listing)
+            except Exception as restore_exc:  # noqa: BLE001
+                outcome = "restore_failed"
+                error = (error + " / restore: " + str(restore_exc))[:300]
+        state = {"highest": release.version, "error": error, "notice": "failed"}
+        if changed:
+            state["failed"] = release.version  # 설치를 시작했다가 실패한 버전은 같은 버전으로 자동 재시도하지 않는다
         with contextlib.suppress(OSError):
-            hooks.relaunch(exe, minimized, env)
-    return outcome
+            atomic_json(state_path, state)
+        with contextlib.suppress(Exception):
+            hooks.relaunch(exe, minimized, env, None)
+        return outcome
 
 
 # ---------------------------------------------------------------- 화면 없는 진행 관리(중복 클릭·취소·단계)
@@ -620,6 +851,8 @@ class UpdateSession:
 
     on_event(state, info) 는 일하는 스레드에서 불린다. state:
       checking · downloading(info: done,total) · ready(info: version) · installing · failed(info: code,message) · cancelled
+      blocked(info: code,message — 설치를 시작하지 못했지만 상태는 ready 그대로) · handed_off
+    last_info 는 마지막 상태의 정보다(창을 다시 열 때 지금 상태를 그려 주는 데 쓴다).
     """
 
     BUSY = ("checking", "downloading", "installing")
@@ -630,15 +863,21 @@ class UpdateSession:
         self.on_event = on_event
         self.run_async = run_async
         self.state = "idle"
+        self.last_info: dict = {}
         self.release: VerifiedRelease | None = None
         self.setup: Path | None = None
+        self.helper = None
         self._lock = threading.Lock()
         self._cancel = threading.Event()
         self._thread: threading.Thread | None = None
 
+    def _emit(self, state, info=None):
+        self.last_info = dict(info or {})
+        self.on_event(state, dict(self.last_info))
+
     def _set(self, state, **info):
         self.state = state
-        self.on_event(state, info)
+        self._emit(state, info)
 
     def _spawn(self, target):
         if self.run_async:
@@ -657,9 +896,9 @@ class UpdateSession:
                 self.state = "checking"
                 self._cancel.clear()
         if self.state == "failed":
-            self.on_event("failed", {"code": "not_installed", "message": FRIENDLY["not_installed"]})
+            self._emit("failed", {"code": "not_installed", "message": FRIENDLY["not_installed"]})
             return True
-        self.on_event("checking", {})
+        self._emit("checking")
         self._spawn(self._download_job)
         return True
 
@@ -686,34 +925,66 @@ class UpdateSession:
             setup = self.updater.download(
                 release,
                 cancelled=self._cancel.is_set,
-                on_progress=lambda done, total: self.on_event("downloading", {"done": done, "total": total}),
+                on_progress=lambda done, total: self._emit("downloading", {"done": done, "total": total}),
                 install_dir=install_dir,
             )
         except BaseException as exc:  # noqa: BLE001
             self._fail(exc)
             return
-        self.release, self.setup = release, setup
-        self._set("ready", version=release.version)
+        # 마지막 확인이 끝나는 순간과 취소가 겹쳐도 한쪽으로만 끝난다(잠금 안에서 취소 표시를 보고 ready 로 넘긴다)
+        with self._lock:
+            cancelled = self._cancel.is_set()
+            if not cancelled:
+                self.release, self.setup = release, setup
+                self.state = "ready"
+        if cancelled:
+            shutil.rmtree(setup.parent, ignore_errors=True)
+            self._set("cancelled")
+            return
+        self._emit("ready", {"version": release.version})
 
     def cancel(self) -> None:
-        self._cancel.set()
-        if self.state == "ready":
-            self._set("cancelled")
+        with self._lock:
+            self._cancel.set()
+            was_ready = self.state == "ready"
+            if was_ready:
+                self.state = "cancelled"
+        if was_ready:
+            self._emit("cancelled")
 
-    def confirm_install(self, minimized: bool = False) -> bool:
+    def confirm_install(self, minimized: bool = False, precheck: Callable[[], bool] | None = None) -> bool:
+        """precheck 는 앱을 닫기 전에 해야 할 일(설정 저장 등)이다. False 면 설치를 시작하지 않고 앱을 그대로 둔다."""
         with self._lock:
             if self.state != "ready" or self.release is None or self.setup is None:
                 return False
+        if precheck is not None and not precheck():
+            self._emit("blocked", {"code": "save_failed", "message": FRIENDLY["save_failed"], "version": self.release.version})
+            return False
+        with self._lock:
+            if self.state != "ready":
+                return False
             self.state = "installing"
-        self.on_event("installing", {})
+        self._emit("installing")
 
         def job():
             try:
-                self.updater.launch_helper(self.setup, self.release, self.install_exe, minimized=minimized)
+                self.helper = self.updater.launch_helper(self.setup, self.release, self.install_exe, minimized=minimized)
             except BaseException as exc:  # noqa: BLE001
                 self._fail(exc)
                 return
-            self.on_event("handed_off", {"version": self.release.version})
+            self._emit("handed_off", {"version": self.release.version})
 
         self._spawn(job)
         return True
+
+    def abort_handoff(self, code: str = "save_failed") -> None:
+        """도우미를 넘긴 뒤 앱을 닫을 수 없게 되면(설정 저장 실패 등) 도우미를 멈추고 앱을 그대로 둔다.
+        도우미는 앱이 끝나길 기다리는 동안 아무것도 바꾸지 않으므로 멈춰도 안전하다."""
+        helper, self.helper = self.helper, None
+        if helper is not None:
+            with contextlib.suppress(Exception):
+                helper.terminate()
+        with self._lock:
+            self.state = "ready" if self.release is not None and self.setup is not None else "idle"
+        self._emit("blocked", {"code": code, "message": FRIENDLY.get(code, FRIENDLY["unknown"]),
+                               "version": self.release.version if self.release else ""})

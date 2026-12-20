@@ -1,17 +1,22 @@
-"""앱 안 업데이트 서명 도구 (창분할 전용 열쇠). 개인키는 화면에도 파일에도 평문으로 남기지 않는다.
+"""앱 안 업데이트 서명 도구 — 오너 PC 에서만, 릴리스할 때 한 번 쓴다.
 
-  keygen   새 열쇠를 만들어 개인키를 GitHub 비밀값(SSAK_SPLIT_UPDATE_KEY)으로 바로 넣고, 공개키만 보여 준다.
-           --patch 로 app/publisher_update.py 의 PUBLIC_KEY 를 채우고, --backup 으로 이 Windows 계정에서만 풀 수 있는
-           (DPAPI) 복구본을 만든다.
-  sign     받은 설치 파일(크기·SHA256)을 서명한 목록(updates/stable.json)을 만든다. 열쇠는 환경변수 SSAK_SPLIT_UPDATE_KEY.
-  verify   목록이 공개키로 확인되는지 본다(키·버전·만료를 보여 줄 뿐 개인키는 필요 없다).
+원칙
+  - 개인키는 이 Windows 계정에서만 풀 수 있게(DPAPI) 오너 PC 의 파일에만 둔다. 저장소·GitHub 비밀값·환경변수에 두지 않고,
+    화면·로그·명령줄에도 내보내지 않는다.
+  - GitHub 가 자동으로 서명하지 않는다. 서명은 릴리스마다 오너가 직접 한 번 하고, 유효기간은 1년이다.
+  - 서명 도구는 설치 파일을 스스로 받아 오거나 해시를 대신 구해 주지 않는다. 오너가 릴리스 페이지에서 받아 확인한
+    설치 파일의 크기와 SHA256 을 --size · --sha256 로 직접 넣어야만 서명한다.
+
+  inspect  받아 둔 설치 파일의 크기·SHA256 을 보여 준다(읽기만 한다. 이 값을 릴리스 페이지의 SHA256SUMS.txt 와 눈으로 맞춰 본다).
+  keygen   새 열쇠를 만들어 DPAPI 로 감싸 오너 PC 에 두고 공개키만 보여 준다. --patch 로 app/update_product.py 의 PUBLIC_KEY 를 채운다.
+  sign     확인한 크기·SHA256·버전·소스 커밋을 서명한 목록(updates/stable.json)을 만든다. 만료는 1년(365일) 뒤.
+  verify   목록이 공개키로 확인되는지 본다(개인키는 필요 없다).
 
 시험용 임시 열쇠로 쓰려면 import 해서 make_manifest()/new_keypair() 를 직접 부른다(tests/test_publisher_sign.py 참고).
 """
 from __future__ import annotations
 
 import argparse
-import base64
 import hashlib
 import json
 import os
@@ -19,6 +24,7 @@ import re
 import subprocess
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -27,8 +33,13 @@ if str(ROOT) not in sys.path:
 
 from app import publisher_update as pu  # noqa: E402
 
-SECRET_NAME = "SSAK_SPLIT_UPDATE_KEY"
-LIFETIME = 7 * 86400  # 앱은 발급 후 8일까지만 받아들인다. 매일 다시 서명하므로 7일로 둔다.
+LIFETIME_DAYS = 365  # 앱은 최대 366일까지 받아들인다(pu.MAX_LIFETIME)
+DPAPI_LABEL = "ssak-update-key"
+
+
+def default_key_file() -> Path:
+    base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+    return Path(base) / "SsakKimchi" / "publisher-keys" / f"{pu.PRODUCT}.key.dpapi"
 
 
 def new_keypair():
@@ -38,36 +49,12 @@ def new_keypair():
     return key, key.public_key().public_bytes_raw().hex()
 
 
-def private_b64(key) -> str:
-    return base64.b64encode(key.private_bytes_raw()).decode("ascii")
+def public_hex(key) -> str:
+    return key.public_key().public_bytes_raw().hex()
 
 
-def load_key(value: str):
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-
-    return Ed25519PrivateKey.from_private_bytes(base64.b64decode(value, validate=True))
-
-
-def make_manifest(setup: Path, version: str, source: str, key, *, now: int | None = None, public_key: str | None = None) -> bytes:
-    """설치 파일 바이트를 읽어 크기·SHA256 을 적은 서명 목록을 만들고, 앱과 같은 검증 함수로 한 번 더 확인한다."""
-    setup = Path(setup)
-    pu.version_tuple(version)
-    if re.fullmatch("[a-f0-9]{40}", source) is None:
-        raise ValueError("source 는 40자리 소문자 git 커밋이어야 합니다")
-    data = setup.read_bytes()
-    if data[:2] != b"MZ":
-        raise ValueError("설치 파일이 아닙니다")
-    clock = int(time.time()) if now is None else now
-    body = {"schema": 1, "product": pu.PRODUCT, "version": version, "issued": clock, "expires": clock + LIFETIME,
-            "size": len(data), "sha256": hashlib.sha256(data).hexdigest(), "source": source}
-    manifest = pu.sign_manifest(body, key)
-    pub = key.public_key().public_bytes_raw().hex() if public_key is None else public_key
-    pu.verify_manifest(manifest, "0.0.0", public_key=pub, now=clock)
-    return manifest
-
-
-# ---- Windows DPAPI 복구본 (같은 계정에서만 풀린다)
-def _dpapi_protect(data: bytes) -> bytes:
+def _dpapi(call: str, data: bytes) -> bytes:
+    """Windows DPAPI: 이 Windows 계정에서만 풀 수 있게 감싸거나(protect) 푼다(unprotect)."""
     import ctypes
     from ctypes import wintypes
 
@@ -76,46 +63,129 @@ def _dpapi_protect(data: bytes) -> bytes:
 
     buf = ctypes.create_string_buffer(data, len(data))
     src, out = Blob(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char))), Blob()
-    if not ctypes.windll.crypt32.CryptProtectData(ctypes.byref(src), "ssak-split-update-key", None, None, None, 0, ctypes.byref(out)):
-        raise OSError("DPAPI 보호 실패")
+    crypt32 = ctypes.windll.crypt32
+    if call == "protect":
+        ok = crypt32.CryptProtectData(ctypes.byref(src), DPAPI_LABEL, None, None, None, 0, ctypes.byref(out))
+    else:
+        ok = crypt32.CryptUnprotectData(ctypes.byref(src), None, None, None, None, 0, ctypes.byref(out))
+    if not ok:
+        raise OSError("DPAPI 처리에 실패했습니다(이 Windows 계정의 열쇠 파일이 아닐 수 있습니다)")
     try:
         return ctypes.string_at(out.pbData, out.cbData)
     finally:
         ctypes.windll.kernel32.LocalFree(out.pbData)
 
 
+def protect_key(key) -> bytes:
+    """개인키 32바이트를 이 계정에서만 풀 수 있는 덩어리로 감싼다."""
+    return _dpapi("protect", key.private_bytes_raw())
+
+
+def load_key(path: Path):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    raw = _dpapi("unprotect", Path(path).read_bytes())
+    return Ed25519PrivateKey.from_private_bytes(raw)
+
+
+def _refuse_inside_repo(path: Path) -> None:
+    resolved = Path(path).resolve()
+    if resolved == ROOT or ROOT in resolved.parents:
+        raise ValueError("열쇠 파일은 저장소 폴더 밖에 두어야 합니다: " + str(path))
+
+
+def make_manifest(version: str, size: int, sha256: str, source: str, key, *, now: int | None = None,
+                  days: int = LIFETIME_DAYS, public_key: str | None = None) -> bytes:
+    """오너가 확인해 넣은 값만으로 서명 목록을 만든다(파일을 읽지도 받지도 않는다). 앱과 같은 검증 함수로 한 번 더 확인한다."""
+    pu.version_tuple(version)
+    if type(size) is not int or not pu.MIN_SIZE <= size <= pu.MAX_SIZE:
+        raise ValueError("크기가 앱이 받아들이는 범위(5MB~200MB)가 아닙니다")
+    if not isinstance(sha256, str) or re.fullmatch("[a-f0-9]{64}", sha256) is None:
+        raise ValueError("sha256 은 64자리 소문자 16진수여야 합니다")
+    if not isinstance(source, str) or re.fullmatch("[a-f0-9]{40}", source) is None:
+        raise ValueError("source 는 40자리 소문자 git 커밋이어야 합니다")
+    if type(days) is not int or not 1 <= days <= LIFETIME_DAYS:
+        raise ValueError(f"유효기간은 1~{LIFETIME_DAYS}일이어야 합니다")
+    clock = int(time.time()) if now is None else now
+    body = {"schema": 1, "product": pu.PRODUCT, "version": version, "issued": clock, "expires": clock + days * 86400,
+            "size": size, "sha256": sha256, "source": source}
+    manifest = pu.sign_manifest(body, key)
+    pub = public_hex(key) if public_key is None else public_key
+    pu.verify_manifest(manifest, "0.0.0", public_key=pub, now=clock)
+    return manifest
+
+
+def fingerprint(setup: Path) -> tuple[int, str]:
+    data = Path(setup).read_bytes()
+    if data[:2] != b"MZ":
+        raise ValueError("설치 파일(.exe)이 아닙니다")
+    return len(data), hashlib.sha256(data).hexdigest()
+
+
+def tag_commit(version: str, repo: Path = ROOT) -> str | None:
+    """이 컴퓨터의 저장소에서 v{버전} 태그가 가리키는 커밋(없으면 None)."""
+    done = subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "--quiet", f"refs/tags/v{version}^{{commit}}"],
+                          capture_output=True, text=True, check=False)
+    return done.stdout.strip() or None if done.returncode == 0 else None
+
+
+def cmd_inspect(args) -> int:
+    size, digest = fingerprint(Path(args.setup))
+    print(f"크기 {size}")
+    print(f"SHA256 {digest}")
+    print("릴리스 페이지의 SHA256SUMS.txt 와 같은지 눈으로 확인한 뒤, 이 두 값을 sign 에 넣으세요.")
+    return 0
+
+
 def cmd_keygen(args) -> int:
-    key, public_hex = new_keypair()
-    secret = private_b64(key)
-    if args.backup:
-        backup = Path(args.backup)
-        backup.parent.mkdir(parents=True, exist_ok=True)
-        backup.write_bytes(_dpapi_protect(secret.encode("ascii")))
-    if args.repo:
-        # 개인키는 표준입력으로만 넘긴다(명령줄·화면·파일에 남지 않는다)
-        done = subprocess.run(["gh", "secret", "set", SECRET_NAME, "--repo", args.repo], input=secret.encode("ascii"), check=False)
-        if done.returncode != 0:
-            print("GitHub 비밀값 등록에 실패했습니다. 열쇠를 버립니다(아무것도 바뀌지 않았습니다).", file=sys.stderr)
-            return 1
-    if args.patch:
-        path = Path(args.patch)
-        text = path.read_text(encoding="utf-8")
+    path = Path(args.key_file) if args.key_file else default_key_file()
+    _refuse_inside_repo(path)
+    if path.exists():
+        print("열쇠 파일이 이미 있어 새로 만들지 않았습니다: " + str(path), file=sys.stderr)
+        return 1
+    patch = Path(args.patch) if args.patch else None
+    if patch is not None:
+        text = patch.read_text(encoding="utf-8")
         if not re.search(r'^PUBLIC_KEY = ""$', text, re.M):
-            print("PUBLIC_KEY 가 이미 채워져 있거나 줄을 찾지 못해 파일을 고치지 않았습니다.", file=sys.stderr)
+            print("PUBLIC_KEY 가 이미 채워져 있거나 줄을 찾지 못해 아무것도 만들지 않았습니다.", file=sys.stderr)
             return 1
-        path.write_text(re.sub(r'^PUBLIC_KEY = ""$', f'PUBLIC_KEY = "{public_hex}"', text, count=1, flags=re.M), encoding="utf-8")
-    print("공개키:", public_hex)
+    key, public = new_keypair()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("xb") as stream:  # 이미 있으면 덮어쓰지 않고 실패한다
+        stream.write(protect_key(key))
+    if patch is not None:
+        patch.write_text(re.sub(r'^PUBLIC_KEY = ""$', f'PUBLIC_KEY = "{public}"', text, count=1, flags=re.M), encoding="utf-8")
+    print("공개키:", public)
+    print("개인키는 이 PC 의 이 계정에서만 풀 수 있게 저장했습니다:", path)
     return 0
 
 
 def cmd_sign(args) -> int:
-    key = load_key(os.environ[SECRET_NAME])
-    manifest = make_manifest(Path(args.setup), args.version, args.source, key)
+    key_file = Path(args.key_file) if args.key_file else default_key_file()
+    _refuse_inside_repo(key_file)
+    key = load_key(key_file)
+    if pu.PUBLIC_KEY and public_hex(key) != pu.PUBLIC_KEY:
+        print("이 열쇠는 앱에 들어 있는 공개키와 짝이 아닙니다. 서명하지 않았습니다.", file=sys.stderr)
+        return 1
+    if args.setup:  # 선택: 받아 둔 파일이 넣은 값과 같은지 한 번 더 맞춰 본다(값을 대신 정하지는 않는다)
+        if fingerprint(Path(args.setup)) != (args.size, args.sha256):
+            print("받아 둔 설치 파일의 크기·SHA256 이 넣은 값과 다릅니다. 서명하지 않았습니다.", file=sys.stderr)
+            return 1
+    found = tag_commit(args.version)
+    if found is None:
+        print(f"이 저장소에 v{args.version} 태그가 없습니다. 태그를 가져온 뒤 다시 하세요.", file=sys.stderr)
+        return 1
+    if found != args.source:
+        print(f"--source 가 v{args.version} 태그의 커밋({found[:12]})과 다릅니다. 서명하지 않았습니다.", file=sys.stderr)
+        return 1
+    manifest = make_manifest(args.version, args.size, args.sha256, args.source, key, days=args.days)
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     pu.atomic_json(out, json.loads(manifest))
     body = json.loads(manifest)["payload"]
-    print(f"서명 완료: v{body['version']} {body['size']}바이트 sha256={body['sha256'][:12]}… 만료 {body['expires']}")
+    until = datetime.fromtimestamp(body["expires"], timezone.utc).strftime("%Y-%m-%d")
+    print(f"서명 완료: v{body['version']} {body['size']}바이트 sha256={body['sha256'][:12]}… 만료 {until}")
+    print("updates/stable.json 을 확인한 뒤 직접 커밋·올리세요(자동으로 올리지 않습니다).")
     return 0
 
 
@@ -129,15 +199,21 @@ def cmd_verify(args) -> int:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
+    i = sub.add_parser("inspect")
+    i.add_argument("--setup", required=True)
+    i.set_defaults(func=cmd_inspect)
     k = sub.add_parser("keygen")
-    k.add_argument("--repo", help="개인키를 비밀값으로 넣을 저장소 (예: gyqls051-arch/ssakssak-window-split)")
-    k.add_argument("--patch", help="PUBLIC_KEY 를 채울 파일 (app/publisher_update.py)")
-    k.add_argument("--backup", help="DPAPI 로 감싼 복구본을 둘 경로")
+    k.add_argument("--key-file", help=f"DPAPI 로 감싼 개인키를 둘 경로(기본 {default_key_file()}). 저장소 밖이어야 한다")
+    k.add_argument("--patch", help="PUBLIC_KEY 를 채울 파일 (app/update_product.py)")
     k.set_defaults(func=cmd_keygen)
     s = sub.add_parser("sign")
-    s.add_argument("--setup", required=True)
     s.add_argument("--version", required=True)
-    s.add_argument("--source", required=True, help="이 설치 파일을 만든 git 커밋(40자리)")
+    s.add_argument("--size", required=True, type=int, help="오너가 확인한 설치 파일의 바이트 수")
+    s.add_argument("--sha256", required=True, help="오너가 확인한 설치 파일의 SHA256(소문자 64자리)")
+    s.add_argument("--source", required=True, help="이 설치 파일을 만든 git 커밋(40자리). v{버전} 태그의 커밋과 같아야 한다")
+    s.add_argument("--setup", help="선택: 받아 둔 설치 파일. 넣은 크기·SHA256 과 같은지만 맞춰 본다")
+    s.add_argument("--days", type=int, default=LIFETIME_DAYS)
+    s.add_argument("--key-file")
     s.add_argument("--out", default="updates/stable.json")
     s.set_defaults(func=cmd_sign)
     v = sub.add_parser("verify")

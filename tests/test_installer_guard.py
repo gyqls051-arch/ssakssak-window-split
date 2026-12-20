@@ -146,3 +146,16 @@ def test_default_build_is_the_trial_one():
 def test_release_workflow_has_the_leftover_check_and_builds_without_trial():
     wf = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
     assert "app/_flavor.py" in wf and "/DTRIAL" not in wf
+
+
+def test_public_build_cannot_reuse_a_leftover_dist_folder(monkeypatch):
+    """검토 재현: --release --skip-pyinstaller 는 남아 있던 시험용 dist 를 공개 AppId 설치 파일에 담을 수 있었다."""
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import build_setup
+
+    called = []
+    monkeypatch.setattr(build_setup, "check_release_allowed", lambda: called.append("checked"))
+    monkeypatch.setattr(build_setup, "run", lambda *a, **k: called.append("ran"))
+    with pytest.raises(SystemExit) as exc:
+        build_setup.main(["--release", "--skip-pyinstaller"])
+    assert "skip-pyinstaller" in str(exc.value) and called == []
