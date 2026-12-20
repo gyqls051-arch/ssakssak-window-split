@@ -600,6 +600,9 @@ class VirtualPadWindow(QWidget):
         self._last_unfolded_size: QSize | None = None
         self._collapsed = False
         self._expanded_size: QSize | None = None
+        self._wanted_size: QSize | None = None  # 화면에 맞춰 줄여 둔 동안의 원래 크기
+        self._fitted_size: QSize | None = None  # 그때 보여 주는 크기
+        self._resize_start_wanted: QSize | None = None
 
         self.setWindowTitle(f"{APP_NAME} 패드")
         self.setWindowIcon(make_app_icon())
@@ -886,6 +889,7 @@ class VirtualPadWindow(QWidget):
         self._resize_edges = edges
         self._resize_start_global = QPoint(global_pos)
         self._resize_start_geom = QRect(self.geometry())
+        self._resize_start_wanted = self.wanted_size()
         self._drag_offset = None
         return True
 
@@ -900,12 +904,22 @@ class VirtualPadWindow(QWidget):
 
     def end_drag(self) -> None:
         if self._resize_edges:
-            moved = self._resize_start_geom is not None and self._resize_start_geom.topLeft() != self.pos()
+            start, wanted = self._resize_start_geom, self.size()
+            moved = start is not None and start.topLeft() != self.pos()
+            if start is not None and self._resize_start_wanted is not None:
+                # 화면에 맞춰 줄여 둔 패드: 손으로 끌지 않은 쪽은 원래 크기를 지킨다
+                if self.width() == start.width():
+                    wanted.setWidth(self._resize_start_wanted.width())
+                if self.height() == start.height():
+                    wanted.setHeight(self._resize_start_wanted.height())
+            self._set_wanted_size(wanted, self.size())
+            self._resize_start_wanted = None
             self._resize_edges = 0
             self._resize_start_global = None
             self._resize_start_geom = None
             self.unsetCursor()
-            self.size_changed.emit(self.width(), self.height())
+            self._relayout()
+            self.size_changed.emit(wanted.width(), wanted.height())
             if moved:  # 왼쪽·위쪽 가장자리를 끌면 위치도 바뀐다
                 self.position_changed.emit(self.x(), self.y())
         elif self._drag_offset is not None:
@@ -1045,7 +1059,7 @@ class VirtualPadWindow(QWidget):
             return
         if self._layout_info.mode == PAD_MODE_GRID and max(self.width(), self.height()) >= 200:
             # 칸이 다 보이는 넉넉한 크기(한 줄 640×120 포함)만 '펼친 크기'로 기억
-            self._last_unfolded_size = QSize(self.width(), self.height())
+            self._last_unfolded_size = self.wanted_size()
         self._place_keys()
 
     def _place_bar(self, places: dict[str, tuple[int, int, int, int]]) -> None:
@@ -1130,11 +1144,13 @@ class VirtualPadWindow(QWidget):
         """접힘 상태에서 직전(또는 기본) 크기로 펼친다."""
         size = self._last_unfolded_size or self._default_expanded_size()
         max_w, max_h = self._current_max_size()
-        self.resize(
+        shown = QSize(
             max(PAD_MIN_WIDTH, min(max_w, size.width())),
             max(PAD_MIN_HEIGHT, min(max_h, size.height())),
         )
-        self.size_changed.emit(self.width(), self.height())
+        self._set_wanted_size(size, shown)
+        self.resize(shown)
+        self.size_changed.emit(size.width(), size.height())
         screen = self.screen() or QApplication.primaryScreen()
         if screen is not None:  # 화면 끝에 접어 둔 패드가 펼쳐지며 밖으로 나가지 않게 한다
             area = screen.availableGeometry()
@@ -1178,7 +1194,7 @@ class VirtualPadWindow(QWidget):
         """패드를 작은 알약으로 접는다. pos 가 없으면 기억해 둔 자리, 없으면 패드가 있던 쪽 가장자리."""
         if self._collapsed:
             return
-        size = self.size()
+        size = self.wanted_size()
         if self._layout_info is None or self._layout_info.is_fold:  # 이미 아이콘 하나로 줄여 둔 패드
             size = self._last_unfolded_size or self._default_expanded_size()
         self._expanded_size = QSize(size)
@@ -1214,18 +1230,20 @@ class VirtualPadWindow(QWidget):
         size = self._expanded_size or self._default_expanded_size()
         w = max(PAD_MIN_WIDTH, min(PAD_MAX_WIDTH, size.width()))
         h = max(PAD_MIN_HEIGHT, min(PAD_MAX_HEIGHT, size.height()))
+        wanted = QSize(w, h)
         x, y = chip.x(), chip.y()
         if areas:
             area = pick_work_area(chip.center().x(), chip.center().y(), areas)
             w, h = min(w, area[2]), min(h, area[3])
             x, y = expand_from_chip(chip.x(), chip.y(), chip.width(), chip.height(), w, h, area)
+        self._set_wanted_size(wanted, QSize(w, h))
         self.setGeometry(x, y, w, h)
         self._relayout()
         if notify:
             self._notify_batch(
                 lambda: (
                     self.collapsed_changed.emit(False),
-                    self.size_changed.emit(self.width(), self.height()),
+                    self.size_changed.emit(wanted.width(), wanted.height()),
                     self.position_changed.emit(self.x(), self.y()),
                 )
             )
@@ -1242,26 +1260,51 @@ class VirtualPadWindow(QWidget):
             self._batching = False
         self.batch_finished.emit()
 
-    def fit_on_screen(self) -> bool:
-        """펼친 패드를 지금 있는 화면 안에 통째로 넣는다(화면보다 크면 줄인다). 바뀌었으면 True."""
-        areas = self._work_areas()
-        if self._collapsed or not areas:
-            return False
-        before = QRect(self.geometry())
-        center = before.center()
-        area = pick_work_area(center.x(), center.y(), areas)
-        w = max(PAD_MIN_WIDTH, min(before.width(), area[2]))
-        h = max(PAD_MIN_HEIGHT, min(before.height(), area[3]))
-        self.setGeometry(*clamp_into_area(before.x(), before.y(), w, h, area), w, h)
-        return self.geometry() != before
+    # 화면이 작아 잠깐 줄여 보여 줄 때는 원래 크기를 따로 기억한다. 저장하는 크기는 늘 원래 크기다.
 
-    def is_larger_than_screen(self) -> bool:
+    def wanted_size(self) -> QSize:
+        """사용자가 정한 크기. 화면에 맞추려고 줄여 둔 동안에는 줄이기 전 크기."""
+        if self._wanted_size is not None and self.size() == self._fitted_size:
+            return QSize(self._wanted_size)
+        return self.size()
+
+    def _set_wanted_size(self, wanted: QSize, shown: QSize) -> None:
+        """shown 크기로 보여 주기 직전에 부른다 (크기가 바뀌며 도는 _relayout 이 원래 크기를 알게)."""
+        self._wanted_size = QSize(wanted) if wanted != shown else None
+        self._fitted_size = QSize(shown) if wanted != shown else None
+
+    def _fitted_geometry(self) -> QRect | None:
+        """원래 크기를 지금 있는 화면 안에 통째로 넣은 자리."""
         areas = self._work_areas()
         if self._collapsed or not areas:
-            return False
+            return None
         center = self.geometry().center()
         area = pick_work_area(center.x(), center.y(), areas)
-        return self.width() > area[2] or self.height() > area[3]
+        wanted = self.wanted_size()
+        w = max(PAD_MIN_WIDTH, min(wanted.width(), area[2]))
+        h = max(PAD_MIN_HEIGHT, min(wanted.height(), area[3]))
+        return QRect(*clamp_into_area(self.x(), self.y(), w, h, area), w, h)
+
+    def needs_fit(self) -> bool:
+        """지금 크기가 이 화면에 맞지 않는가 (화면보다 크거나, 줄여 두었는데 이제 더 크게 보일 수 있다)."""
+        target = self._fitted_geometry()
+        return target is not None and target.size() != self.size()
+
+    def fit_on_screen(self) -> bool:
+        """펼친 패드를 지금 있는 화면 안에 통째로 넣는다(화면보다 크면 줄인다). 바뀌었으면 True."""
+        target = self._fitted_geometry()
+        if target is None or target == self.geometry():
+            return False
+        self._set_wanted_size(self.wanted_size(), target.size())
+        self.setGeometry(target)
+        return True
+
+    def resize_fitted(self, width: int, height: int) -> bool:
+        """새 크기로 바꾸고 화면 안에 넣는다. 화면에 맞추느라 자리나 크기가 달라졌으면 True."""
+        size = QSize(width, height)
+        self._set_wanted_size(size, size)
+        self.resize(size)
+        return self.fit_on_screen()
 
     def ensure_chip_visible(self) -> QPoint | None:
         """모니터가 빠져 알약이 화면 밖에 남았으면 주 모니터 오른쪽 아래 가장자리로 데려온다."""

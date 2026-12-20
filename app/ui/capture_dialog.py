@@ -571,6 +571,8 @@ class CaptureDialog(SoftDialog):
         self._seen_handles = windows_seen_on_screen(self._live_windows, self._monitors)
         assign_order_indices(self._live_windows)
 
+        # 이미 목록에 있던 창은 켜고 끈 상태를 그대로 두고, 새로 나타난 창만 보이는지로 고른다
+        kept = {(w.hwnd, w.pid): chk.isChecked() for chk, w in self._row_checks}
         while self._list_layout.count():
             item = self._list_layout.takeAt(0)
             if item.widget():
@@ -615,7 +617,7 @@ class CaptureDialog(SoftDialog):
 
                 chk = QCheckBox()
                 chk.setAccessibleName(f"{name}, {win.title}")
-                chk.setChecked(win.hwnd in self._seen_handles)
+                chk.setChecked(kept.get((win.hwnd, win.pid), win.hwnd in self._seen_handles))
                 chk.toggled.connect(self._update_preview)
                 rl.addWidget(chk)
 
