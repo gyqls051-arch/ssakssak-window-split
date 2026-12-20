@@ -160,7 +160,19 @@ begin
   end;
 end;
 
+function PrepareTransitionBackup(const AppDir: String): String; forward;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  AppDir, Problem: String;
 begin
-  Result := CheckInstallDir(ExpandConstant('{app}'));
+  Result := '';
+  AppDir := ExpandConstant('{app}');
+  Problem := CheckInstallDir(AppDir);
+  if Problem <> '' then
+  begin
+    Result := Problem;
+    Exit;
+  end;
+  Result := PrepareTransitionBackup(AppDir);
 end;

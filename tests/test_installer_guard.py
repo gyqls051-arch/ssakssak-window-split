@@ -172,9 +172,12 @@ def test_installer_does_not_delete_the_old_internal_folder_before_copying():
     text = _iss_text()
     assert "[InstallDelete]" not in text
     assert not re.search(r'^\s*Type:\s*filesandordirs;\s*Name:\s*"\{app\}\\_internal"', text, re.M)
-    assert "ssPostInstall" in text and "keep-list.txt" in text
+    assert "ssPostInstall" in text and "keep-list.txt" in text and "installer_owned_files.iss" in text
     assert "SweepStale" not in text and "DelTree" not in text and "RemoveDir(" not in text
-    assert "알 수 없는 파일은 보존" in text
+    assert "#include \"installer_owned_files.iss\"" in text
+    owned = (ROOT / "installer_owned_files.iss").read_text(encoding="utf-8-sig")
+    for token in ("SSAK_PACKAGE_LIST_NAME", ".ssak-package-files.txt", "WriteOwnedManifest", "RemoveOwnedInstalledFiles", "SaveStringsToUTF8File", "LowerCase(GetSHA256OfFile(Full)) = Hash", "# ssak-owned-v1"):
+        assert token in owned, token
     assert '#if !FileExists("dist\\SsakKimchiWindowSplit\\keep-list.txt")' in text and "#error" in text  # 목록이 없으면 빌드가 실패한다
 
 
@@ -234,7 +237,11 @@ def test_installer_writes_the_completion_marker_only_at_the_very_end_and_clears_
     assert step.index("ssInstall") < step.index("DeleteFile") < step.index("SaveStringToFile")
     assert "SweepStale" not in step
     assert "SaveStringToFile(ExpandConstant('{app}\\install-complete.txt'), '{#MyAppVersion}', False)" in step
-    assert 'Type: files; Name: "{app}\\install-complete.txt"' in text.split("[UninstallDelete]", 1)[1].split("[Registry]", 1)[0]
+    assert "[UninstallDelete]" not in text
+    assert step.index("WriteOwnedManifest") > step.index("SaveStringToFile") and step.index("WriteOwnedManifest") < step.index("RelaunchApp();")
+    files = text.split("[Files]", 1)[1].split("[Registry]", 1)[0]
+    sources = [line for line in files.splitlines() if line.startswith("Source:")]
+    assert len(sources) == 4 and all("uninsneveruninstall" in line for line in sources)
 
 
 def test_installer_version_matches_the_app_version_so_the_marker_can_be_compared():

@@ -76,13 +76,11 @@ Name: "desktopicon"; Description: "바탕 화면에 바로 가기 만들기"; Gr
 #endif
 
 [Files]
-Source: "dist\SsakKimchiWindowSplit\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
-Source: "FREEWARE_LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
-Source: "THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
-Source: "LICENSES\*"; DestDir: "{app}\LICENSES"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "dist\SsakKimchiWindowSplit\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs uninsneveruninstall
+Source: "FREEWARE_LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion uninsneveruninstall
+Source: "THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion uninsneveruninstall
+Source: "LICENSES\*"; DestDir: "{app}\LICENSES"; Flags: ignoreversion recursesubdirs createallsubdirs uninsneveruninstall
 
-[UninstallDelete]
-Type: files; Name: "{app}\install-complete.txt"
 
 [Registry]
 ; 앱 제거 시 사용자가 등록한 Windows 자동 실행 항목도 함께 정리
@@ -99,7 +97,12 @@ Filename: "{app}\{#MyAppExeName}"; Description: "{#MyAppName} 지금 실행"; Fl
 ; Inno 는 [Run] 을 ssPostInstall(완료 표시)보다 먼저 하므로, 완료 표시를 쓴 바로 다음에 켜야 새 앱이 표시 없이 켜지는 틈이 없다.
 
 [Code]
+var
+  SsakBackupDir: String;
+  SsakManifestCount: Integer;
+  SsakManifest: TArrayOfString;
 #include "installer_path_guard.iss"
+#include "installer_owned_files.iss"
 { 앱 안 업데이트로 떠 있는 설치 프로그램은 앱이 아직 끝나지 않았을 수 있다(앱은 설치 프로그램이 뜬 것을 확인한 뒤에 끝난다).
   AppMutex 검사는 조용한 설치에서 곧바로 '취소'로 끝나므로, 그 검사 전에 앱이 끝나기를 최대 60초 기다린다. 직접 설치할 때는 기다리지 않는다. }
 function InitializeSetup(): Boolean;
@@ -134,7 +137,7 @@ begin
   Exec(ExpandConstant('{app}\{#MyAppExeName}'), Args, '', SW_SHOWNORMAL, ewNoWait, ResultCode);
 end;
 
-{ 과거 저장 위치와 사용자 파일을 구분할 신뢰 가능한 이전 해시 목록이 없어 설치 폴더의 알 수 없는 파일은 보존한다. }
+{ 신뢰 배포 목록으로 설치 직후 해시가 일치하는 파일만 소유로 기록한다. 목록이 없거나 오류면 아무것도 소유로 기록하지 않는다. }
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssInstall then
@@ -146,5 +149,6 @@ begin
     Exit;
   SaveStringToFile(ExpandConstant('{app}\install-complete.txt'), '{#MyAppVersion}', False);
   Log('InstallMarker: install-complete.txt written ({#MyAppVersion})');
+  WriteOwnedManifest(ExpandConstant('{app}'));
   RelaunchApp();
 end;
