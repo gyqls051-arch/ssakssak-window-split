@@ -13,6 +13,7 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlparse
 
+from app import CONFIG_FOLDER_NAME
 from app.models import AppConfig, AutoPlaceRule, WindowRule, _safe_int
 
 ALLOWED_EXE_EXTENSIONS = frozenset({".exe"})
@@ -43,8 +44,8 @@ def default_config_dir() -> Path:
     """%APPDATA%\\SsakKimchi\\WindowSplit 경로 반환."""
     appdata = os.environ.get("APPDATA")
     if appdata:
-        return Path(appdata) / "SsakKimchi" / "WindowSplit"
-    return Path.home() / ".ssakkimchi" / "WindowSplit"
+        return Path(appdata) / "SsakKimchi" / CONFIG_FOLDER_NAME
+    return Path.home() / ".ssakkimchi" / CONFIG_FOLDER_NAME
 
 
 def default_config_path() -> Path:

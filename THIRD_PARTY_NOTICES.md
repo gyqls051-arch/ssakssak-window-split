@@ -58,6 +58,11 @@
 - **라이선스:** Microsoft Distributable Code (전문: [LICENSES/PSF-2.0.txt](LICENSES/PSF-2.0.txt) 의 Windows 추가 조건)
 - **포함 방식:** `VCRUNTIME140*.dll`, `MSVCP140*.dll`, `ucrtbase.dll`, `api-ms-win-*.dll` 을 고치지 않고 포함.
 
+## 7-1. cryptography 51.0.1 · cffi 2.1.1 · pycparser 3.12 (앱 안 업데이트의 서명 확인)
+- **라이선스:** cryptography `Apache-2.0 OR BSD-3-Clause`(전문: [LICENSES/CRYPTOGRAPHY-APACHE-2.0.txt](LICENSES/CRYPTOGRAPHY-APACHE-2.0.txt), [LICENSES/CRYPTOGRAPHY-BSD-3.txt](LICENSES/CRYPTOGRAPHY-BSD-3.txt)) · cffi `MIT-0`([LICENSES/CFFI-LICENSE.txt](LICENSES/CFFI-LICENSE.txt)) · pycparser `BSD-3-Clause`([LICENSES/PYCPARSER-BSD-3.txt](LICENSES/PYCPARSER-BSD-3.txt))
+- **출처:** https://pypi.org/project/cryptography/ · https://pypi.org/project/cffi/ · https://pypi.org/project/pycparser/
+- **포함 방식:** 고치지 않은 공식 배포본을 `_internal/` 에 포함. 새 버전 안내 파일의 Ed25519 서명 확인에만 쓴다.
+
 ---
 
 ## 7. Pretendard 1.3.9 (글꼴)

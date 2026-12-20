@@ -7,7 +7,7 @@ import sys
 
 IS_WINDOWS = sys.platform == "win32"
 RUN_KEY_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
-VALUE_NAME = "SsakKimchiWindowSplit"
+from app import AUTOSTART_VALUE_NAME as VALUE_NAME  # noqa: E402  (시험용 빌드는 다른 값 이름)
 
 
 def build_startup_command() -> str:

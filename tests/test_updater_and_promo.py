@@ -114,7 +114,8 @@ def test_promo_is_built_in_and_never_downloaded() -> None:
     sources = {p: p.read_text(encoding="utf-8") for p in [ROOT / "main.py", *(ROOT / "app").rglob("*.py")]}
     assert [p.name for p, text in sources.items() if "promo.json" in text or "promo_cache" in text] == []
     network = re.compile(r"urllib\.request|http\.client|QNetworkAccessManager|import (?:requests|socket)|urlopen")
-    assert {p.name for p, text in sources.items() if network.search(text)} <= {"updater.py"}
+    # 인터넷을 여는 파일은 둘뿐이다: 새 버전 확인(updater.py → ssak_update.py)과 서명 확인 뒤 업데이트 받기(publisher_update.py)
+    assert {p.name for p, text in sources.items() if network.search(text)} <= {"updater.py", "publisher_update.py"}
 
 
 def test_promo_shows_only_on_exit_and_once_a_day_when_snoozed() -> None:
