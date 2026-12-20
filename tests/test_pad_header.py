@@ -226,6 +226,39 @@ def test_resizing_a_fitted_pad_by_hand_saves_only_the_side_that_was_dragged(tmp_
         assert _size(ctrl) == (446, 300) and _saved_size(path) == [446, 300]  # 직접 바꾼 크기는 그대로 저장한다
 
 
+@pytest.mark.parametrize(
+    "at, by, shown, saved",
+    [
+        ((300, 118), (0, 30), (500, 150), [640, 150]),  # 높이만
+        ((598, 60), (-150, 0), (450, 120), [450, 120]),  # 폭만
+        ((598, 118), (-150, 30), (450, 150), [450, 150]),  # 모서리
+        ((598, 118), (0, 30), (500, 150), [640, 150]),  # 모서리를 잡고 아래로만
+        ((598, 60), (30, 0), (500, 120), [640, 120]),  # 화면 폭에 막혀 더 넓어지지 못함
+        ((598, 118), (0, 0), (500, 120), [640, 120]),  # 제자리에서 움직임 신호만 옴
+        ((598, 118), None, (600, 120), [640, 120]),  # 누르기만
+    ],
+)
+def test_resizing_on_a_narrower_screen_saves_only_the_dragged_direction(tmp_path, at, by, shown, saved) -> None:
+    path = _cfg_file(tmp_path, pad_size=[406, 441], pad_position=[0, 0])
+    with _areas(NARROW, (600, 0, 500, 700)), _Session(path) as ctrl:
+        pad = ctrl._pad
+        ctrl._toggle_pad_layout()
+        assert _size(ctrl) == (600, 120) and _saved_size(path) == [640, 120]
+        pad.show()
+        pad.move(600, 0)  # 폭 500 화면으로 옮긴다
+        with patch.object(pad, "_current_max_size", lambda: (500, 700)):
+            start = QPoint(*at)
+            end = start + QPoint(*(by or (0, 0)))
+            QTest.mousePress(pad, LEFT, pos=start)
+            assert pad._resize_edges
+            if by is not None:
+                pad.continue_drag(pad.mapToGlobal(end))
+            QTest.mouseRelease(pad, LEFT, pos=end)
+        assert _size(ctrl) == shown and _saved_size(path) == saved
+    with _areas(BIG), _Session(path) as ctrl:
+        assert _size(ctrl) == tuple(saved)
+
+
 # ───────── 첫 안내와 칸 ─────────
 
 

@@ -603,6 +603,7 @@ class VirtualPadWindow(QWidget):
         self._wanted_size: QSize | None = None  # 화면에 맞춰 줄여 둔 동안의 원래 크기
         self._fitted_size: QSize | None = None  # 그때 보여 주는 크기
         self._resize_start_wanted: QSize | None = None
+        self._resize_wanted: QSize | None = None  # 끄는 동안 정해진 크기 (놓을 때 저장)
 
         self.setWindowTitle(f"{APP_NAME} 패드")
         self.setWindowIcon(make_app_icon())
@@ -879,6 +880,13 @@ class VirtualPadWindow(QWidget):
             x = start.x() + (start.width() - w)
         if edges & Qt.Edge.TopEdge.value:
             y = start.y() + (start.height() - h)
+        # 손으로 끈 방향만 새 크기로 삼는다. 화면 끝에 막힌 만큼은 줄인 것으로 치지 않는다.
+        wanted = QSize(self._resize_start_wanted or start.size())
+        if dx and edges & (Qt.Edge.LeftEdge.value | Qt.Edge.RightEdge.value):
+            wanted.setWidth(w if w < max_w else max(w, wanted.width()))
+        if dy and edges & (Qt.Edge.TopEdge.value | Qt.Edge.BottomEdge.value):
+            wanted.setHeight(h if h < max_h else max(h, wanted.height()))
+        self._resize_wanted = wanted
         self.setGeometry(x, y, w, h)
 
     # 칸(PadKey)과 빈 자리가 같은 끌기 동작을 쓴다
@@ -890,6 +898,7 @@ class VirtualPadWindow(QWidget):
         self._resize_start_global = QPoint(global_pos)
         self._resize_start_geom = QRect(self.geometry())
         self._resize_start_wanted = self.wanted_size()
+        self._resize_wanted = None
         self._drag_offset = None
         return True
 
@@ -904,16 +913,12 @@ class VirtualPadWindow(QWidget):
 
     def end_drag(self) -> None:
         if self._resize_edges:
-            start, wanted = self._resize_start_geom, self.size()
+            start = self._resize_start_geom
+            wanted = self._resize_wanted or self._resize_start_wanted or self.size()
             moved = start is not None and start.topLeft() != self.pos()
-            if start is not None and self._resize_start_wanted is not None:
-                # 화면에 맞춰 줄여 둔 패드: 손으로 끌지 않은 쪽은 원래 크기를 지킨다
-                if self.width() == start.width():
-                    wanted.setWidth(self._resize_start_wanted.width())
-                if self.height() == start.height():
-                    wanted.setHeight(self._resize_start_wanted.height())
             self._set_wanted_size(wanted, self.size())
             self._resize_start_wanted = None
+            self._resize_wanted = None
             self._resize_edges = 0
             self._resize_start_global = None
             self._resize_start_geom = None
