@@ -60,6 +60,7 @@ class PadKey(QPushButton):
     """패드 위 단추. 조금이라도 시스템 끌기 거리 이상 움직이면 클릭 대신 패드를 옮긴다."""
 
     paints_own_focus = True
+    _cursor_shape = Qt.CursorShape.PointingHandCursor
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -68,7 +69,7 @@ class PadKey(QPushButton):
         self._hovered = False
         self._keyboard_focus = False
         self.setProperty("variant", "pad")  # 크기·모양을 패드가 직접 정하는 단추 (theme.py)
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setCursor(self._cursor_shape)
         self.setMouseTracking(True)
 
     def enterEvent(self, event) -> None:
@@ -147,7 +148,7 @@ class PadKey(QPushButton):
                 return
         elif pad is not None:
             edges = pad._hit_edges(self.mapTo(pad, event.position().toPoint()))
-            self.setCursor(pad._cursor_for_edges(edges) if edges else Qt.CursorShape.PointingHandCursor)
+            self.setCursor(pad._cursor_for_edges(edges) if edges else self._cursor_shape)
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
@@ -232,48 +233,54 @@ class _MiniChip(PadKey):
         p.drawText(text_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, shown)
 
 
-class _BarKey(QPushButton):
-    """머리줄의 설정·작게 접기·끄기 단추. 윈도우 창처럼 평소엔 그림만 보이고, 끄기는 마우스를 올리면 빨간 바탕."""
+class _BarKey(PadKey):
+    """머리줄의 설정·작게 접기·끄기 단추. 평소엔 그림만, 올리거나 누르면 둥근 바탕이 보인다(끄기는 빨강).
+
+    누른 채 끌면 다른 칸처럼 패드가 움직이고 단추는 눌리지 않는다(옮기려다 꺼지지 않게).
+    """
 
     _ICONS = {BAR_SETTINGS: "settings", BAR_FOLD: "min", BAR_CLOSE: "close"}
+    _cursor_shape = Qt.CursorShape.ArrowCursor
 
-    def __init__(self, kind: str, label: str, parent: QWidget) -> None:
+    def __init__(self, kind: str, label: str, parent: QWidget, detail: str = "") -> None:
         super().__init__(parent)
         self._kind = kind
-        self._hovered = False
-        self.setProperty("variant", "pad")  # 크기·모양을 패드가 직접 정하는 단추 (theme.py)
-        # 실수로 Enter·Space 로 꺼지지 않게 마우스 전용. 설정·작게 접기는 오른쪽 클릭 메뉴(메뉴 키)에, 끄기는 트레이에도 있다
-        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.setCursor(Qt.CursorShape.ArrowCursor)
-        self.setMouseTracking(True)
-        self.setToolTip(label)
+        # 마우스로 눌러서는 초점이 오지 않는다: 초점선이 보일 때만 Enter·Space 가 듣는다
+        self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.setToolTip(f"{label}\n{detail}" if detail else label)
         self.setAccessibleName(label)
+        self.setAccessibleDescription(detail)
 
-    def enterEvent(self, event) -> None:  # noqa: N802 - Qt override
-        self._hovered = True
-        self.update()
-        super().enterEvent(event)
+    def focusInEvent(self, event) -> None:  # noqa: N802 - Qt override
+        super().focusInEvent(event)
+        if self._keyboard_focus:
+            QTimer.singleShot(0, self._show_focus_tip)  # 단추가 사라지며 잠깐 스쳐 간 초점에는 띄우지 않는다
 
-    def leaveEvent(self, event) -> None:  # noqa: N802 - Qt override
-        self._hovered = False
-        self.update()
-        super().leaveEvent(event)
+    def _show_focus_tip(self) -> None:
+        if self.hasFocus() and self.isVisible():
+            QToolTip.showText(self.mapToGlobal(QPoint(0, self.height())), self.toolTip(), self)
 
     def hideEvent(self, event) -> None:  # noqa: N802 - Qt override
         self._hovered = False  # 접으며 사라진 단추가 다시 나올 때 눌린 색으로 남지 않게
         super().hideEvent(event)
 
     def paintEvent(self, _event) -> None:  # noqa: N802 - Qt override
-        win = self.window()
-        t = win._theme if isinstance(win, VirtualPadWindow) else LIGHT_THEME
+        t = self.theme_now()
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         hot = self._hovered or self.isDown()
         closing = self._kind == BAR_CLOSE
+        focused = self.hasFocus() and self._keyboard_focus
+        disc = QRectF(self.rect()).adjusted(2, 2, -2, -2)
+        if focused:
+            p.setPen(QPen(QColor(t.focus), 2.0))
+            p.drawEllipse(disc.adjusted(-1, -1, 1, 1))
+            disc.adjust(2, 2, -2, -2)
         if hot:
+            fill = QColor(t.pad_close_hover if closing else t.pad_key_hover)
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(t.pad_close_hover if closing else t.pad_key_hover))
-            p.drawRoundedRect(QRectF(self.rect()), 8, 8)
+            p.setBrush(fill.darker(125) if self.isDown() else fill)
+            p.drawEllipse(disc)
         box = QRect(0, 0, 16, 16)
         box.moveCenter(self.rect().center())
         make_icon(self._ICONS[self._kind], t.pad_close_hover_ink if hot and closing else t.pad_ink, 16).paint(p, box)
@@ -665,7 +672,7 @@ class VirtualPadWindow(QWidget):
         self._gear_btn.clicked.connect(lambda: self.open_settings_requested.emit())
         self._min_btn = _BarKey(BAR_FOLD, "작게 접기", self)
         self._min_btn.clicked.connect(lambda: self.collapse())
-        self._close_btn = _BarKey(BAR_CLOSE, f"{APP_NAME} 끄기", self)
+        self._close_btn = _BarKey(BAR_CLOSE, f"{APP_NAME} 끄기", self, "앱을 완전히 종료합니다 · 잠시 숨기려면 Esc")
         self._close_btn.clicked.connect(lambda: self.quit_requested.emit())
 
         initial_size = config.pad_size or [406, 441]
@@ -742,6 +749,8 @@ class VirtualPadWindow(QWidget):
 
     def hideEvent(self, event) -> None:  # noqa: N802 - Qt override
         self._toast.hide()
+        if self.focusWidget() is self._close_btn:
+            self._close_btn.clearFocus()  # 다시 열었을 때 Enter 로 바로 꺼지지 않게
         super().hideEvent(event)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
@@ -982,13 +991,14 @@ class VirtualPadWindow(QWidget):
         """머리줄 왼쪽의 아이콘과 앱 이름. 자리가 모자라면 이름, 아이콘 순서로 뺀다."""
         if chrome.bar is None or chrome.bar[0] > 0:  # 오른쪽에 세운 머리줄에는 단추만 있다
             return
-        x, y, _w, h = chrome.bar
+        x, _y, _w, h = chrome.bar
         room_end = min(b[0] for b in chrome.buttons.values()) - 6
         side = 22 if h >= 32 else 18
         x += 14 if h >= 32 else 10
         if x + side > room_end:
             return
-        mid = y + h / 2 + 1
+        close = chrome.buttons[BAR_CLOSE]
+        mid = close[1] + close[3] / 2  # 오른쪽 단추들과 같은 가운데 줄
         make_app_icon().paint(p, QRect(x, round(mid - side / 2), side, side))
         x += side + 7
         p.setFont(ui_font(14 if h >= 32 else 13, 780))
@@ -1035,6 +1045,17 @@ class VirtualPadWindow(QWidget):
         """현재 창 크기에 맞춰 접힘 여부를 정하고 칸을 다시 놓는다."""
         if not getattr(self, "_buttons", None) or not hasattr(self, "_close_btn"):
             return
+        focused = self.focusWidget()
+        self._arrange()
+        if isinstance(focused, PadKey) and not focused.isVisibleTo(self):
+            # 초점이 있던 단추가 사라지면 Qt 는 다음 단추(끄기)로 넘긴다: Enter 를 두 번 눌러 꺼지지 않게 직접 정한다
+            if focused._keyboard_focus:
+                target = self._chip if self._collapsed else self._min_btn if self._chrome.buttons else self._fold_btn
+                target.setFocus(Qt.FocusReason.TabFocusReason)
+            elif self.focusWidget() is not None:
+                self.focusWidget().clearFocus()
+
+    def _arrange(self) -> None:
         if self._collapsed:
             self._key_area.hide()
             self._fold_btn.hide()

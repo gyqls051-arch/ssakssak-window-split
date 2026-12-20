@@ -71,8 +71,8 @@ def test_close_button_sits_in_the_header_and_never_over_a_slot() -> None:
             if key.isVisible():
                 at = key.geometry().translated(pad._key_area.pos())
                 assert not at.intersects(btn.geometry()), (size, key._slot.slot_id)
-    assert btn.toolTip() == "싹싹창분할 끄기" and btn.accessibleName() == "싹싹창분할 끄기"
-    assert btn.focusPolicy() == Qt.FocusPolicy.NoFocus  # Enter·Space 로 실수로 꺼지지 않는다
+    assert btn.toolTip().startswith("싹싹창분할 끄기\n앱을 완전히 종료") and btn.accessibleName() == "싹싹창분할 끄기"
+    assert btn.focusPolicy() == Qt.FocusPolicy.TabFocus  # 마우스로는 초점이 오지 않아 Enter·Space 로 실수로 꺼지지 않는다
     pad.close()
 
 
