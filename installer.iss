@@ -106,8 +106,8 @@ var
   SsakLegacyExeRel, SsakLegacyDatRel, SsakLegacyAppDir, SsakBackupRootDir: String;
   SsakLegacyArtifactsRemoved, SsakInstallFinalized, SsakInstallStarted: Boolean;
   SsakRegKeyExisted: Boolean;
-  SsakRegNames, SsakRegValues, SsakRegKinds: TArrayOfString;
-  SsakRegCount: Integer;
+  SsakRegNames, SsakRegValues, SsakRegKinds, SsakRegPreserved: TArrayOfString;
+  SsakRegCount, SsakRegPreservedCount: Integer;
   SsakRollbackTrusted: TArrayOfString;
   SsakRollbackHasTrusted: Boolean;
   SsakRollbackConflictLines: String;
