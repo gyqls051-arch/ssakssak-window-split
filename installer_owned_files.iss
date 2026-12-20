@@ -101,6 +101,49 @@ begin
   SsakBackupDir := Candidate;
 end;
 
+// 새 설치가 Inno 제거 로그를 새로 만들기 전에 옛 제거기(uninsNNN.exe/.dat)를 지운다.
+// 옛 [Files] 기록이 새 제거기에 승계되어 바뀐 파일을 지우는 것을 막는다. 지우지 못하면 설치를 멈춘다.
+function RemoveLegacyUninstallArtifacts(const AppDir: String): String;
+var
+  R: TFindRec;
+  Low, Full: String;
+begin
+  Result := '';
+  if not FindFirst(AddBackslash(AppDir) + 'unins*.*', R) then
+    Exit;
+  try
+    repeat
+      if (R.Name <> '.') and (R.Name <> '..') then
+      begin
+        Low := LowerCase(R.Name);
+        if (Length(Low) = 12) and (Copy(Low, 1, 5) = 'unins') and (Low[9] = '.')
+          and (Low[6] >= '0') and (Low[6] <= '9') and (Low[7] >= '0') and (Low[7] <= '9')
+          and (Low[8] >= '0') and (Low[8] <= '9')
+          and ((Copy(Low, 10, 3) = 'exe') or (Copy(Low, 10, 3) = 'dat')) then
+        begin
+          Full := AddBackslash(AppDir) + R.Name;
+          if PathChainHasReparse(Full) then
+          begin
+            Result := '이전 제거 프로그램 파일에 링크가 있어 설치를 멈췄습니다. 지원 안내를 확인해 주세요.';
+            Exit;
+          end;
+          if ((R.Attributes and FILE_ATTRIBUTE_DIRECTORY) = 0) and FileExists(Full) then
+          begin
+            DeleteFile(Full);
+            if FileExists(Full) then
+            begin
+              Result := '이전 제거 프로그램을 정리하지 못해 설치를 멈췄습니다. 실행 중인 제거 프로그램이나 백신을 확인해 주세요.';
+              Exit;
+            end;
+          end;
+        end;
+      end;
+    until not FindNext(R);
+  finally
+    FindClose(R);
+  end;
+end;
+
 function IsUninstallerFile(const Rel: String): Boolean;
 var
   Low: String;

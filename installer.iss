@@ -30,6 +30,8 @@
 
 [Setup]
 AppId={#MyAppIdValue}
+; 이전 버전의 제거 로그를 승계하지 않고 새 로그로 덮어쓴다(옛 [Files] 기록이 바뀐 파일을 지우지 못하게).
+UninstallLogMode=overwrite
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppPublisher={#MyAppPublisher}
