@@ -154,7 +154,7 @@ begin
     Problem := CheckInstallDir(WizardForm.DirEdit.Text);
     if Problem <> '' then
     begin
-      MsgBox(Problem, mbError, MB_OK);
+      SuppressibleMsgBox(Problem, mbError, MB_OK, IDOK);
       Result := False;
     end;
   end;
