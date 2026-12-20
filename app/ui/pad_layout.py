@@ -153,7 +153,7 @@ def compute_pad_chrome(width: int, height: int, guide: bool = False) -> PadChrom
         return compute_pad_layout(cw, ch, tight, may_fold=False)
 
     if w > h and h < SIDE_BAR_MAX_HEIGHT:
-        bw, bh, inset = 26, 24, 5
+        bw, bh, inset = 26, 26, 4
         names = (BAR_CLOSE, BAR_FOLD, BAR_SETTINGS) if h >= 92 else (BAR_CLOSE, BAR_FOLD)
         step = (h - 2 * inset - bh) // (len(names) - 1)
         x = w - inset - bw
@@ -162,11 +162,11 @@ def compute_pad_chrome(width: int, height: int, guide: bool = False) -> PadChrom
         return PadChrome((x, 0, w - x, h), buttons, content, None, fit(content[2], content[3]))
 
     roomy = w >= 200 and h >= 200
-    bar_h, bw, bh, inset = (36, 32, 28, 8) if roomy else (28, 26, 22, 5)
+    # 단추는 정사각형이고 위·오른쪽 여백이 같다: 둥근 바탕이 패드 모서리와 같은 간격으로 떨어진다
+    bar_h, side, inset = (40, 32, 7) if roomy else (28, 26, 4)
     names = (BAR_CLOSE, BAR_FOLD, BAR_SETTINGS) if w >= 96 else (BAR_CLOSE, BAR_FOLD)
-    top = (bar_h - bh + 1) // 2 + (1 if roomy else 0)
-    buttons = {name: (w - inset - bw * (i + 1), top, bw, bh) for i, name in enumerate(names)}
-    content_top = bar_h - (6 if roomy else 2)  # 칸 바깥 간격이 머리줄과 겹치는 만큼 아낀다
+    buttons = {name: (w - inset - side * (i + 1), inset, side, side) for i, name in enumerate(names)}
+    content_top = bar_h - (10 if roomy else 2)  # 칸 바깥 간격이 머리줄과 겹치는 만큼 아낀다
     if guide and w >= 300:
         guide_box = (GAP_MAX, bar_h + 2, w - 2 * GAP_MAX, GUIDE_HEIGHT)
         below = guide_box[1] + guide_box[3]

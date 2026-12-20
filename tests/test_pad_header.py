@@ -14,13 +14,14 @@ import pytest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QPoint, Qt
+from PySide6.QtGui import QImage
 from PySide6.QtTest import QTest
 
 from app.models import PAD_MAX_HEIGHT, PAD_MAX_WIDTH, PAD_MIN_HEIGHT, PAD_MIN_WIDTH, AppConfig, NormRect, WindowRule
 from app.ui.capture_dialog import windows_seen_on_screen
 from app.ui.pad import GUIDE_SAVE, VirtualPadWindow
 from app.ui.pad_layout import PAD_MODE_GRID, compute_pad_chrome, compute_pad_layout
-from app.ui.theme import get_theme
+from app.ui.theme import build_stylesheet, get_theme
 
 from test_split_v2 import _app, _dialog, _mons, _Session, _win  # noqa: E402
 from test_split_v2_fix6 import _cfg_file  # noqa: E402
@@ -257,6 +258,163 @@ def test_resizing_on_a_narrower_screen_saves_only_the_dragged_direction(tmp_path
         assert _size(ctrl) == shown and _saved_size(path) == saved
     with _areas(BIG), _Session(path) as ctrl:
         assert _size(ctrl) == tuple(saved)
+
+
+# ───────── 끄기 단추: 모서리 여백 · 상태 · 초점 · 끌기 (2026-12-21) ─────────
+
+SHAPES = [(406, 441), (640, 640), (200, 200), (640, 120), (400, 90), (130, 130), (96, 300), (64, 640), (640, 64)]
+
+
+def _picture(widget, scale: float = 1.0) -> QImage:
+    img = QImage(widget.size() * scale, QImage.Format.Format_ARGB32_Premultiplied)
+    img.setDevicePixelRatio(scale)
+    img.fill(Qt.GlobalColor.transparent)
+    widget.render(img, QPoint())
+    return img
+
+
+def test_header_buttons_are_square_evenly_spaced_and_centered_on_one_line() -> None:
+    for w in range(PAD_MIN_WIDTH, PAD_MAX_WIDTH + 1, 8):
+        for h in range(PAD_MIN_HEIGHT, PAD_MAX_HEIGHT + 1, 8):
+            chrome = compute_pad_chrome(w, h)
+            if not chrome.buttons:
+                continue
+            x, y, bw, bh = chrome.buttons["close"]
+            assert bw == bh >= 26 and y == w - x - bw >= 4, (w, h)  # 위와 오른쪽 여백이 같다
+            boxes = [chrome.buttons[k] for k in ("close", "fold", "settings") if k in chrome.buttons]
+            side = chrome.bar[0] > 0  # 오른쪽에 세운 머리줄은 세로로 나란하다
+            assert len({b[0] if side else b[1] for b in boxes}) == 1, (w, h)
+            at = [b[1] if side else b[0] for b in boxes]
+            assert len({abs(p - q) for p, q in zip(at, at[1:])}) == 1, (w, h)
+
+
+@pytest.mark.parametrize("theme", ["light", "dark"])
+@pytest.mark.parametrize("scale", [1.0, 1.25, 1.5, 2.0])
+def test_close_hover_stays_clear_of_the_rounded_corner_and_corners_stay_see_through(theme, scale) -> None:
+    app = _app()
+    app.setStyleSheet(build_stylesheet(get_theme(theme)))
+    try:
+        for size in [*SHAPES, "chip"]:
+            pad = _pad(3, theme)
+            if size == "chip":
+                pad.collapse()
+            else:
+                pad.resize(*size)
+            idle = _picture(pad, scale)
+            pad._close_btn._hovered = True
+            hot = _picture(pad, scale)
+            w, h = hot.width(), hot.height()
+            for x, y in ((0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)):
+                assert hot.pixelColor(x, y).alpha() == 0, (size, x, y)  # 둥근 모서리 바깥에 바탕이 남지 않는다
+            reach = round(4 * scale)
+            red = 0
+            for y in range(min(h, round(48 * scale))):
+                for x in range(w - round(48 * scale), w):
+                    if hot.pixelColor(x, y) == idle.pixelColor(x, y):
+                        continue
+                    red += 1
+                    # 빨간 바탕에서 사방 4px 안은 모두 패드 안쪽이다 = 테두리·둥근 모서리와 떨어져 있다
+                    for dx, dy in ((reach, 0), (0, -reach), (round(reach * 0.7), -round(reach * 0.7))):
+                        assert 0 <= x + dx < w and 0 <= y + dy < h, (size, x, y)
+                        assert idle.pixelColor(x + dx, y + dy).alpha() == 255, (size, x, y)
+            assert red > 300 * scale * scale, size
+            pad.close()
+    finally:
+        app.setStyleSheet("")
+
+
+def test_idle_hover_press_and_focus_all_look_different() -> None:
+    for theme in ("light", "dark"):
+        pad = _pad(3, theme)
+        pad.activateWindow()
+        _app().processEvents()
+        for btn in (pad._gear_btn, pad._min_btn, pad._close_btn):
+            looks = [_picture(btn)]
+            btn._hovered = True
+            looks.append(_picture(btn))
+            btn.setDown(True)
+            looks.append(_picture(btn))
+            btn.setDown(False)
+            btn._hovered = False
+            btn.setFocus(Qt.FocusReason.TabFocusReason)
+            looks.append(_picture(btn))
+            assert all(a != b for i, a in enumerate(looks) for b in looks[i + 1:]), (theme, btn._kind)
+        pad.close()
+
+
+@pytest.mark.parametrize("collapsed", [False, True])
+def test_dragging_from_the_close_button_moves_the_pad_and_never_quits(collapsed) -> None:
+    pad = _pad()
+    pad.move(100, 100)
+    if collapsed:
+        pad.collapse()
+    got: list[str] = []
+    pad.quit_requested.connect(lambda: got.append("quit"))
+    btn, size, before = pad._close_btn, pad.size(), pad.pos()
+    at = btn.rect().center()
+    QTest.mousePress(btn, LEFT, pos=at)
+    btn.window().continue_drag(QPoint())  # 아직 끌기 전: 아무 일도 없다
+    assert pad.pos() == before
+    QTest.mouseMove(btn, at + QPoint(-40, 30))
+    assert pad.pos() == before + QPoint(-40, 30) and not btn.isDown()
+    QTest.mouseRelease(btn, LEFT, pos=at)  # 패드가 따라왔으니 포인터는 여전히 단추 위다
+    assert got == [] and pad.size() == size
+    QTest.mouseClick(btn, LEFT)
+    assert got == ["quit"]
+    pad.close()
+
+
+def test_pressing_the_edge_beside_the_close_button_resizes_instead_of_quitting() -> None:
+    pad = _pad()
+    pad.resize(130, 130)  # 작은 패드에서는 단추가 크기 조절 자리와 2px 겹친다
+    got: list[str] = []
+    pad.quit_requested.connect(lambda: got.append("quit"))
+    btn = pad._close_btn
+    at = QPoint(btn.width() - 1, 10)
+    QTest.mousePress(btn, LEFT, pos=at)
+    assert pad._resize_edges == Qt.Edge.RightEdge.value
+    QTest.mouseMove(btn, at + QPoint(20, 0))
+    QTest.mouseRelease(btn, LEFT, pos=at)
+    assert got == [] and pad.width() == 150
+    pad.close()
+
+
+def test_keyboard_reaches_the_close_button_but_folding_never_lands_on_it() -> None:
+    pad = _pad()
+    pad.activateWindow()
+    _app().processEvents()
+    got: list[str] = []
+    pad.quit_requested.connect(lambda: got.append("quit"))
+    pad._min_btn.setFocus(Qt.FocusReason.TabFocusReason)
+    for collapsed in (True, False, True, False):  # Enter 를 거듭 눌러도 접기·펴기만 되풀이된다
+        QTest.keyClick(pad.focusWidget(), Qt.Key.Key_Return)
+        assert pad.is_collapsed() is collapsed
+        assert pad.focusWidget() is (pad._chip if collapsed else pad._min_btn) and got == []
+    QTest.keyClick(pad._min_btn, Qt.Key.Key_Tab)
+    assert pad.focusWidget() is pad._close_btn and got == []
+    pad.hide()
+    pad.show()
+    assert pad.focusWidget() is not pad._close_btn  # 숨겼다 열면 Enter 로 바로 꺼지지 않는다
+    pad._close_btn.setFocus(Qt.FocusReason.TabFocusReason)
+    QTest.keyClick(pad._close_btn, Qt.Key.Key_Return)
+    assert got == ["quit"]
+    pad.close()
+
+
+def test_folding_with_the_mouse_leaves_no_button_waiting_for_enter() -> None:
+    pad = _pad()
+    pad.activateWindow()
+    _app().processEvents()
+    got: list[str] = []
+    pad.quit_requested.connect(lambda: got.append("quit"))
+    pad._buttons[4].setFocus(Qt.FocusReason.MouseFocusReason)
+    QTest.mouseClick(pad._min_btn, LEFT)
+    assert pad.focusWidget() is not pad._close_btn
+    QTest.mouseClick(pad._chip, LEFT)
+    assert pad.focusWidget() is not pad._close_btn and not pad.is_collapsed()
+    QTest.keyClick(pad.focusWidget() or pad, Qt.Key.Key_Return)
+    assert got == []
+    pad.close()
 
 
 # ───────── 첫 안내와 칸 ─────────
