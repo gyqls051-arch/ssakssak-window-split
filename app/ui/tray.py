@@ -20,6 +20,7 @@ class TrayController(QObject):
     switch_slot_requested = Signal(int)
     toggle_snap_requested = Signal(bool)
     quit_requested = Signal()
+    update_requested = Signal()  # 메뉴의 '새 버전으로 업데이트' 또는 업데이트 말풍선을 눌렀을 때
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -28,6 +29,12 @@ class TrayController(QObject):
         self._menu = QMenu()
         self._tray.setContextMenu(self._menu)
         self._tray.activated.connect(self._on_activated)
+        self._tray.messageClicked.connect(self._on_message_clicked)
+        self._update_version = ""  # 새 버전이 알려져 있으면 메뉴에 항목을 남긴다
+        self._update_in_app = True
+        self._last_balloon_is_update = False
+        self._last_config: AppConfig | None = None
+        self._last_topology = ""
 
     def show(self) -> None:
         if QSystemTrayIcon.isSystemTrayAvailable():
@@ -36,13 +43,31 @@ class TrayController(QObject):
     def hide(self) -> None:
         self._tray.hide()
 
-    def show_balloon(self, title: str, message: str, is_warning: bool = False) -> None:
+    def set_update_available(self, version: str, in_app: bool = True) -> None:
+        """새 버전 번호를 알려 주면 트레이 메뉴 맨 위에 '새 버전으로 업데이트' 를 둔다(빈 문자열이면 뺀다).
+
+        앱 안에서 바꿀 수 없는 설치(무설치판 등)에서는 눌러서 하는 일이 다운로드 페이지 열기이므로 이름도 그렇게 쓴다."""
+        self._update_version = version
+        self._update_in_app = in_app
+        if self._last_config is not None:
+            self.rebuild_menu(self._last_config, self._last_topology)
+
+    def show_balloon(self, title: str, message: str, is_warning: bool = False, is_update: bool = False) -> None:
+        self._last_balloon_is_update = is_update
         if QSystemTrayIcon.isSystemTrayAvailable() and self._tray.isVisible():
             # 알림에도 Windows 기본 그림 대신 앱 아이콘을 쓴다
             self._tray.showMessage(title, message, make_app_icon(), 3500)
 
     def rebuild_menu(self, config: AppConfig, topology_key: str) -> None:
         self._menu.clear()
+        self._last_config, self._last_topology = config, topology_key
+
+        if self._update_version:
+            label = "새 버전으로 업데이트" if self._update_in_app else "새 버전 받기"
+            act_update = QAction(f"{label} (v{self._update_version})", self._menu)
+            act_update.triggered.connect(self.update_requested.emit)
+            self._menu.addAction(act_update)
+            self._menu.addSeparator()
 
         act_pad = QAction("패드 열기 / 숨기기", self._menu)
         act_pad.triggered.connect(self.toggle_pad_requested.emit)
@@ -81,6 +106,12 @@ class TrayController(QObject):
         act_quit = QAction("완전 종료", self._menu)
         act_quit.triggered.connect(self.quit_requested.emit)
         self._menu.addAction(act_quit)
+
+    def _on_message_clicked(self) -> None:
+        # 가장 최근에 띄운 말풍선이 업데이트 안내일 때만 업데이트 창을 연다
+        if self._last_balloon_is_update:
+            self._last_balloon_is_update = False
+            self.update_requested.emit()
 
     def _on_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
         if reason in (

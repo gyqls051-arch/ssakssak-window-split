@@ -249,6 +249,54 @@ def main() -> int:
             shot(name, dlg, backdrop=args.desk)
             dlg.hide()
 
+    # 앱 안 업데이트 창의 단계별 모습(가짜 진행기로 상태만 흘려 보낸다. 네트워크·설치 없음)
+    from PySide6.QtCore import QObject, Signal
+
+    class _FakeFlow(QObject):
+        state_changed = Signal(str, dict)
+        state = "idle"
+        busy = False
+
+        def start(self):
+            return True
+
+        def cancel(self):
+            pass
+
+        def confirm_install(self, minimized=False):
+            return True
+
+    steps = {
+        "update-inapp-1-first": [],
+        "update-inapp-2-checking": [("checking", {})],
+        "update-inapp-3-downloading": [("checking", {}), ("downloading", {"done": 12 * 1024 * 1024, "total": 28 * 1024 * 1024})],
+        "update-inapp-4-ready": [("ready", {"version": "1.2.0"})],
+        "update-inapp-5-installing": [("ready", {"version": "1.2.0"}), ("installing", {})],
+        "update-inapp-6-failed-offline": [("failed", {"code": "offline", "message": "인터넷에 연결하지 못했어요."})],
+        "update-inapp-7-failed-digest": [("failed", {"code": "bad_digest", "message": "받은 파일이 공식 파일과 달라서 쓰지 않았어요."})],
+        "update-inapp-8-failed-notready": [("failed", {"code": "not_ready", "message": "새 버전 파일을 아직 준비하는 중이에요. 잠시 뒤에 다시 해 보거나 다운로드 페이지에서 받아 주세요."})],
+    }
+    for name, events in steps.items():
+        if wanted(name) or wanted("dialog-update"):
+            flow = _FakeFlow()
+            dlg = UpdateDialog(new_version, APP_VERSION, theme, flow=flow)
+            dlg.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+            dlg.show()
+            for state, info in events:
+                flow.state_changed.emit(state, info)
+            shot(name, dlg, backdrop=args.desk)
+            dlg.hide()
+    if wanted("update-portable") or wanted("dialog-update"):
+        shot("update-portable-open-page", UpdateDialog(new_version, APP_VERSION, theme), backdrop=args.desk)
+    if wanted("update-tray") or wanted("dialog-update"):
+        from app.models import AppConfig as _Cfg
+        from app.ui.tray import TrayController
+
+        tray = TrayController()
+        tray.set_update_available("1.2.0")
+        tray.rebuild_menu(cfg, "2모니터")
+        shot("update-tray-menu", tray._menu, backdrop=args.desk)
+
     if wanted("snap-overlay"):
         overlay = SnapOverlayWindow(theme)
         overlay._template, overlay._active_zone_idx = cfg.active_snap_template(), 1

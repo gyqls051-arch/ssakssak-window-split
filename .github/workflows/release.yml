@@ -36,6 +36,11 @@ jobs:
             throw "Version mismatch: tag=$tag app/__init__.py=$app installer.iss=$iss"
           }
 
+      - name: Refuse trial-build leftovers in a public release
+        shell: pwsh
+        run: |
+          if (Test-Path app/_flavor.py) { throw "app/_flavor.py (시험용 표식)가 있습니다. 공개용 빌드에는 없어야 합니다." }
+
       - name: Install pinned dependencies
         run: |
           python -m pip install --upgrade pip

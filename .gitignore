@@ -11,3 +11,6 @@ dist/
 *.bak
 .DS_Store
 Thumbs.db
+
+# 시험용 빌드 표식 (scripts/build_setup.py 가 만들고 공개용 빌드는 없어야 한다)
+app/_flavor.py

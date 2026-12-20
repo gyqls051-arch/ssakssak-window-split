@@ -476,7 +476,15 @@ class _Hero(QWidget):
 
 
 class UpdateDialog(SoftDialog):
-    """공식 GitHub 배포 페이지로만 안내하는 업데이트 창."""
+    """새 버전 안내창.
+
+    flow 가 있으면(설치판 + 공개키) 주 단추가 '지금 업데이트' 이고 창 안에서 받기 → 확인 → 설치까지 이어진다.
+    flow 가 없으면(무설치판 · 공개키 없음) 예전처럼 공식 GitHub 배포 페이지만 연다.
+    """
+
+    # 다시 눌러 볼 만한 실패(네트워크·공간·취소). 서명·파일 확인 실패는 다시 눌러도 같으므로 페이지 안내만 한다.
+    RETRYABLE = ("offline", "timeout", "disk_full", "no_channel", "not_ready", "helper")
+    install_requested = Signal(bool)
 
     def __init__(
         self,
@@ -487,13 +495,20 @@ class UpdateDialog(SoftDialog):
         on_snooze: Callable[[], bool] | None = None,
         on_skip: Callable[[str], bool] | None = None,
         prefs: object | dict | None = None,
+        flow: object | None = None,
+        minimized_start: Callable[[], bool] | None = None,
     ) -> None:
         super().__init__("업데이트 안내", theme, parent)
         data = self._decision_dict(decision)
         self._on_snooze = on_snooze
         self._on_skip = on_skip
+        self._current = current_version
+        self._minimized_start = minimized_start or (lambda: False)
         kind = str(data.get("kind") or "error")
         latest = str(data.get("latest") or "")
+        self._kind = kind
+        self._flow = flow if kind in ("new_version", "force_update") else None
+        self._handed_off = False
 
         candidate_url = str(data.get("download_url") or data.get("manual_url") or LATEST_RELEASE_URL)
         self._url = candidate_url if is_allowed_release_url(candidate_url) else LATEST_RELEASE_URL
@@ -522,46 +537,103 @@ class UpdateDialog(SoftDialog):
         body.setContentsMargins(24, 20, 24, 0)
         body.setSpacing(12)
         notice = format_update_notice(current_version, data, prefs=prefs)
-        body.addWidget(
-            plain_label(notice or str(data.get("message") or "업데이트 정보를 확인하지 못했습니다."), word_wrap=True)
+        self._notice = plain_label(notice or str(data.get("message") or "업데이트 정보를 확인하지 못했습니다."), word_wrap=True)
+        body.addWidget(self._notice)
+        self._note = plain_label(
+            "지금 업데이트를 누르면 공식 파일을 받아 서명과 크기·SHA256 을 확인한 뒤 설치하고 저절로 다시 켭니다. "
+            "작업공간·설정·패드 위치는 그대로 둡니다."
+            if self._flow is not None
+            else "업데이트 파일을 자동으로 덮어쓰지 않습니다. GitHub 배포 페이지에서 직접 내려받아 설치해 주세요.",
+            role="muted",
+            word_wrap=True,
         )
-        body.addWidget(
-            plain_label(
-                "업데이트 파일을 자동으로 덮어쓰지 않습니다. GitHub 배포 페이지에서 직접 내려받아 설치해 주세요.",
-                role="muted",
-                word_wrap=True,
-            )
-        )
+        body.addWidget(self._note)
+
+        # 받는 동안·끝난 뒤·실패했을 때 보이는 줄 (처음에는 숨김)
+        self._status = plain_label("", word_wrap=True)
+        self._status.hide()
+        body.addWidget(self._status)
+        self._bar = QProgressBar()
+        self._bar.setRange(0, 100)
+        self._bar.setTextVisible(False)
+        self._bar.setAccessibleName("업데이트 내려받기 진행률")
+        self._bar.hide()
+        body.addWidget(self._bar)
         body.addSpacing(4)
 
         main_row = QHBoxLayout()
         main_row.setSpacing(8)
-        first: QPushButton | None = None
-        if kind in ("new_version", "force_update", "manual_update", "killswitch"):
-            first = _button(" GitHub에서 받기", "primary")
-            first.setIcon(make_icon("save", theme.accent_ink, 20))
-            first.clicked.connect(self._open_releases)
-            main_row.addWidget(first)
-        close_btn = _button("닫기", "" if first else "primary")
-        close_btn.clicked.connect(self.reject)
-        main_row.addWidget(close_btn)
+        self._main_row = main_row
+        self._primary: QPushButton | None = None
+        if self._flow is not None:
+            self._primary = _button(" 지금 업데이트", "primary")
+            self._primary.setIcon(make_icon("refresh", theme.accent_ink, 20))
+            self._primary.clicked.connect(self._begin_update)
+            main_row.addWidget(self._primary)
+        elif kind in ("new_version", "force_update", "manual_update", "killswitch"):
+            self._primary = _button(" GitHub에서 받기", "primary")
+            self._primary.setIcon(make_icon("save", theme.accent_ink, 20))
+            self._primary.clicked.connect(self._open_releases)
+            main_row.addWidget(self._primary)
+        self._close_btn = _button("닫기", "" if self._primary else "primary")
+        self._close_btn.clicked.connect(self.reject)
+        main_row.addWidget(self._close_btn)
         main_row.addStretch(1)
         body.addLayout(main_row)
 
+        # 받는 중·확인 뒤에 쓰는 단추들 (처음에는 숨김)
+        self._work_row = QHBoxLayout()
+        self._work_row.setSpacing(8)
+        self._cancel_btn = _button("취소")
+        self._cancel_btn.clicked.connect(self._cancel_update)
+        self._install_btn = _button(" 설치하고 다시 켜기", "primary")
+        self._install_btn.setIcon(make_icon("refresh", theme.accent_ink, 20))
+        self._install_btn.clicked.connect(self._confirm_install)
+        self._page_btn = _button("다운로드 페이지 열기", "primary")
+        self._page_btn.clicked.connect(self._open_releases)
+        self._retry_btn = _button("다시 시도")
+        self._retry_btn.clicked.connect(self._begin_update)
+        self._later_btn = _button("나중에 하기")
+        self._later_btn.clicked.connect(self._cancel_update)
+        self._done_btn = _button("닫기")
+        self._done_btn.clicked.connect(self.reject)
+        for btn in (self._install_btn, self._page_btn, self._retry_btn, self._cancel_btn, self._later_btn, self._done_btn):
+            btn.hide()
+            self._work_row.addWidget(btn)
+        self._work_row.addStretch(1)
+        body.addLayout(self._work_row)
+
+        self._later_widgets: list[QPushButton] = []
+        self._later_row_layout: QHBoxLayout | None = None
         if kind in ("new_version", "manual_update") and not bool(data.get("required", False)):
             later = QHBoxLayout()
+            self._later_row_layout = later
             snooze_btn = _button("7일 동안 안 보기", "bare", "")
             snooze_btn.clicked.connect(self._handle_snooze)
             later.addWidget(snooze_btn)
+            self._later_widgets.append(snooze_btn)
             later.addStretch(1)
             if kind == "new_version" and latest:
                 skip_btn = _button("이 버전 건너뛰기", "bare", "")
                 skip_btn.clicked.connect(lambda: self._handle_skip(latest))
                 later.addWidget(skip_btn)
+                self._later_widgets.append(skip_btn)
             body.addLayout(later)
         self.root.addLayout(body)
-        (first or close_btn).setFocus()
+        (self._primary or self._close_btn).setFocus()
         close.raise_()
+        self._close_button = close
+
+        if self._flow is not None:
+            self._flow.state_changed.connect(self._on_flow_state)
+            self.finished.connect(self._disconnect_flow)
+
+    def _disconnect_flow(self, _result: int = 0) -> None:
+        if self._flow is not None:
+            try:
+                self._flow.state_changed.disconnect(self._on_flow_state)
+            except (RuntimeError, TypeError):
+                pass
 
     @staticmethod
     def _decision_dict(decision: dict | object) -> dict:
@@ -580,6 +652,124 @@ class UpdateDialog(SoftDialog):
             "required",
         )
         return {key: getattr(decision, key, "") for key in keys}
+
+    # ---- 보이는 단추 묶음 바꾸기
+    def _resize_to_content(self) -> None:
+        height = self.layout().totalHeightForWidth(self.width())
+        if height > 0:
+            self.resize(self.width(), height)
+
+    def _show_view(self, *, info: bool, work_buttons: tuple[QPushButton, ...], status: str = "", bar: bool = False) -> None:
+        for widget in (self._notice, self._note):
+            widget.setVisible(info)
+        self._status.setVisible(bool(status))
+        self._status.setText(status)
+        self._bar.setVisible(bar)
+        for btn in (self._primary, self._close_btn):
+            if btn is not None:
+                btn.setVisible(info)
+        for btn in self._later_widgets:
+            btn.setVisible(info)
+        for btn in (self._install_btn, self._page_btn, self._retry_btn, self._cancel_btn, self._later_btn, self._done_btn):
+            btn.setVisible(btn in work_buttons)
+            btn.setEnabled(True)
+        self._resize_to_content()
+
+    # ---- 단추 동작
+    def _begin_update(self) -> None:
+        if self._flow is None or self._flow.busy:
+            return  # 두 번 눌러도 한 번만 시작한다
+        self._flow.start()
+
+    def _cancel_update(self) -> None:
+        if self._flow is None:
+            self._show_info_view()
+            return
+        busy = self._flow.state in ("checking", "downloading")
+        self._flow.cancel()
+        if busy:
+            # 받는 스레드가 멈출 때까지 잠깐 걸린다. 그 사이 한 번 더 누르지 않게 하고 알려 준다.
+            self._cancel_btn.setEnabled(False)
+            self._status.setText("취소하는 중이에요…")
+        elif self._flow.state in ("cancelled", "idle", "failed"):
+            self._show_info_view()
+
+    def _show_info_view(self) -> None:
+        self._show_view(info=True, work_buttons=())
+
+    def _confirm_install(self) -> None:
+        if self._flow is None:
+            return
+        self._install_btn.setEnabled(False)
+        self._flow.confirm_install(self._minimized_start())
+
+    def _on_flow_state(self, state: str, info: dict) -> None:
+        if self._handed_off:
+            return
+        latest = str(info.get("version") or "")
+        if state == "checking":
+            self._bar.setRange(0, 0)
+            self._show_view(info=False, work_buttons=(self._cancel_btn,), status="새 버전을 확인하는 중이에요…", bar=True)
+        elif state == "downloading":
+            total = int(info.get("total") or 0)
+            done = int(info.get("done") or 0)
+            if total > 0:
+                self._bar.setRange(0, 100)
+                self._bar.setValue(min(100, done * 100 // total))
+                text = f"내려받는 중이에요… {done // (1024 * 1024)}MB / {max(1, total // (1024 * 1024))}MB"
+            else:
+                self._bar.setRange(0, 0)
+                text = "내려받는 중이에요…"
+            if not self._cancel_btn.isVisible():
+                self._show_view(info=False, work_buttons=(self._cancel_btn,), status=text, bar=True)
+            else:
+                self._status.setText(text)
+        elif state == "ready":
+            self._bar.setRange(0, 100)
+            self._bar.setValue(100)
+            self._show_view(
+                info=False,
+                work_buttons=(self._install_btn, self._later_btn),
+                status=(
+                    f"v{latest} 내려받기와 확인을 마쳤어요. 지금 설치하면 앱이 잠깐 꺼졌다가 저절로 다시 켜져요. "
+                    "작업공간과 설정, 패드 위치는 그대로예요."
+                ),
+                bar=True,
+            )
+            self._install_btn.setFocus()
+        elif state == "installing":
+            self._bar.setRange(0, 0)
+            self._show_view(info=False, work_buttons=(), status="설치를 준비하는 중이에요. 잠시 뒤 창이 사라졌다가 다시 켜져요…", bar=True)
+        elif state == "handed_off":
+            self._handed_off = True
+            self.install_requested.emit(True)
+            self.accept()
+        elif state == "cancelled":
+            self._show_info_view()
+        elif state == "failed":
+            code = str(info.get("code") or "unknown")
+            message = str(info.get("message") or "업데이트를 마치지 못했어요.")
+            buttons = [self._page_btn]
+            if code in self.RETRYABLE:
+                buttons.append(self._retry_btn)
+            buttons.append(self._done_btn)
+            self._show_view(
+                info=False,
+                work_buttons=tuple(buttons),
+                status=(
+                    f"업데이트하지 못했어요. {message} 지금 쓰는 버전({self._current})은 그대로 켜져 있어요. "
+                    "다운로드 페이지에서 직접 받아 설치할 수 있어요."
+                ),
+            )
+
+    def reject(self) -> None:
+        # 받는 중에 창을 닫으면 취소로 본다. 설치를 넘기는 중(installing)에는 닫지 않는다.
+        if self._flow is not None:
+            if self._flow.state == "installing":
+                return
+            if self._flow.state in ("checking", "downloading", "ready"):
+                self._flow.cancel()
+        super().reject()
 
     def _handle_snooze(self) -> None:
         if self._on_snooze is None or self._on_snooze():

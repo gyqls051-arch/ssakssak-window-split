@@ -77,13 +77,16 @@ def test_package_names_are_korean_and_ids_are_unchanged() -> None:
     assert APP_NAME == "싹싹창분할"
     iss = (ROOT / "installer.iss").read_text(encoding="utf-8")
     assert '#define MyAppName "싹싹창분할"' in iss
-    assert "AppId={{8F54A3E1-9F67-4B8D-A90E-7D6C4A19E3B2}" in iss
-    assert r"DefaultDirName={localappdata}\SsakKimchi\WindowSplit" in iss
-    assert r"AppMutex=Local\SsakKimchi_WindowSplit_SingleInstance_v1" in iss
-    assert "OutputBaseFilename=SsakKimchiWindowSplit-Setup" in iss
-    assert 'ValueName: "SsakKimchiWindowSplit"' in iss
+    # 공개용 값은 installer.iss 의 #else(공개용) 쪽에 있고, [Setup] 은 그 값을 가져다 쓴다(시험용은 다른 값: tests/test_installer_guard.py)
+    public = iss.split("#else", 1)[1].split("#endif", 1)[0]
+    assert '#define MyAppIdValue "{{8F54A3E1-9F67-4B8D-A90E-7D6C4A19E3B2}"' in public and "AppId={#MyAppIdValue}" in iss
+    assert '#define MyAppDirName "WindowSplit"' in public
+    assert r"DefaultDirName={localappdata}\SsakKimchi\{#MyAppDirName}" in iss
+    assert r'#define MyAppMutex "Local\SsakKimchi_WindowSplit_SingleInstance_v1"' in public and "AppMutex={#MyAppMutex}" in iss
+    assert '#define MyOutputName "SsakKimchiWindowSplit-Setup"' in public and "OutputBaseFilename={#MyOutputName}" in iss
+    assert '#define MyRunValue "SsakKimchiWindowSplit"' in public and 'ValueName: "{#MyRunValue}"' in iss
     assert "싹싹김치 창분할.lnk" not in iss
-    assert f'#define MyAppUserModelID "{APP_USER_MODEL_ID}"' in iss
+    assert f'#define MyAppUserModelID "{APP_USER_MODEL_ID}"' in public
     assert iss.count('AppUserModelID: "{#MyAppUserModelID}"') == 2
     for pattern in re.findall(r"Wizard(?:Small)?ImageFile=(\S+)", iss):
         assert list(ROOT.glob(pattern.replace("\\", "/"))), pattern
