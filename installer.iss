@@ -30,8 +30,8 @@
 
 [Setup]
 AppId={#MyAppIdValue}
-; 이전 버전의 제거 로그를 승계하지 않고 새 로그로 덮어쓴다(옛 [Files] 기록이 바뀐 파일을 지우지 못하게).
-UninstallLogMode=overwrite
+; 공식 엔진은 항상 새 번호의 제거 로그를 만든다. 기존 제거기 쌍은 검증된 설치 기록이 있을 때만 우리가 정리한다.
+UninstallLogMode=new
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppPublisher={#MyAppPublisher}
@@ -104,7 +104,7 @@ var
   SsakManifestCount: Integer;
   SsakManifest: TArrayOfString;
   SsakBackupRootDir: String;
-  SsakInstallFinalized, SsakInstallStarted: Boolean;
+  SsakInstallFinalized, SsakInstallStarted, SsakPrepareMutated: Boolean;
   SsakRegKeyExisted: Boolean;
   SsakRegNames, SsakRegValues, SsakRegKinds, SsakRegPreserved: TArrayOfString;
   SsakRegCount, SsakRegPreservedCount: Integer;
@@ -121,6 +121,7 @@ var
   Waited: Integer;
 begin
   Result := True;
+  SsakPrepareMutated := False;
   if ExpandConstant('{param:RELAUNCH|}') <> '' then
   begin
     Waited := 0;
@@ -161,6 +162,7 @@ begin
     Exit;
   SaveStringToFile(ExpandConstant('{app}\install-complete.txt'), '{#MyAppVersion}', False);
   Log('InstallMarker: install-complete.txt written ({#MyAppVersion})');
+  WriteInstallRecord(ExpandConstant('{app}'));
   WriteOwnedManifest(ExpandConstant('{app}'));
   SsakInstallFinalized := True;
   RelaunchApp();
