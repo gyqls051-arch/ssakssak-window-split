@@ -23,7 +23,7 @@
   #define MyAppUserModelID "SsakKimchi.WindowSplit"
 #endif
 #define MyAppEnName "SsakKimchi Window Split"
-#define MyAppVersion "1.1.0"
+#define MyAppVersion "1.1.1"
 #define MyAppPublisher "싹싹김치"
 #define MyAppURL "https://www.ssakkimchi.com"
 #define MyAppExeName "SsakKimchiWindowSplit.exe"
