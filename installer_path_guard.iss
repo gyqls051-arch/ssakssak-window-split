@@ -161,12 +161,13 @@ begin
 end;
 
 function PrepareTransitionBackup(const AppDir: String): String; forward;
-function RemoveLegacyUninstallArtifacts(const AppDir: String): String; forward;
+function VerifyLegacyUninstallerAfterBackup(const AppDir: String): String; forward;
 procedure SnapshotUninstallRegistration; forward;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  AppDir, Problem: String;
+  AppDir, Problem, HookScript: String;
+  ResultCode: Integer;
 begin
   Result := '';
   AppDir := ExpandConstant('{app}');
@@ -179,5 +180,19 @@ begin
   SnapshotUninstallRegistration;
   Result := PrepareTransitionBackup(AppDir);
   if Result = '' then
-    Result := RemoveLegacyUninstallArtifacts(AppDir);
+  begin
+#ifdef SSAK_TEST_AFTER_BACKUP_HOOK
+    HookScript := GetEnv('SSAK_TEST_AFTER_BACKUP_SCRIPT');
+    if HookScript <> '' then
+    begin
+      if (not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), '-NoProfile -ExecutionPolicy Bypass -File "' + HookScript + '"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode)) or (ResultCode <> 0) then
+      begin
+        Result := '테스트 훅 실행에 실패해 설치를 멈췄습니다.';
+        Exit;
+      end;
+      Log('SSAK_TEST_AFTER_BACKUP_HOOK_DONE');
+    end;
+#endif
+    Result := VerifyLegacyUninstallerAfterBackup(AppDir);
+  end;
 end;

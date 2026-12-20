@@ -1,4 +1,4 @@
-; Inno Setup script for 싹싹창분할 (SsakKimchi Window Split) — onedir 배포본
+﻿; Inno Setup script for 싹싹창분할 (SsakKimchi Window Split) — onedir 배포본
 ;
 ; 시험용 빌드(ISCC /DTRIAL=1, scripts/build_setup.py 의 기본값)는 AppId·이름·설치 폴더·실행 잠금·자동 실행 값·바로가기가 전부 다르다.
 ; 이 PC 에서 시험 설치를 돌릴 때 실제로 쓰는 설치본의 바로가기·앱 목록 등록·자동 실행을 건드리지 않게 하려는 장치다
@@ -103,8 +103,8 @@ var
   SsakBackupDir: String;
   SsakManifestCount: Integer;
   SsakManifest: TArrayOfString;
-  SsakLegacyExeRel, SsakLegacyDatRel, SsakLegacyAppDir, SsakBackupRootDir: String;
-  SsakLegacyArtifactsRemoved, SsakInstallFinalized, SsakInstallStarted: Boolean;
+  SsakBackupRootDir: String;
+  SsakInstallFinalized, SsakInstallStarted: Boolean;
   SsakRegKeyExisted: Boolean;
   SsakRegNames, SsakRegValues, SsakRegKinds, SsakRegPreserved: TArrayOfString;
   SsakRegCount, SsakRegPreservedCount: Integer;
