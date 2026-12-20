@@ -1,4 +1,4 @@
-"""PyInstaller 결과의 _internal 안 파일 목록(keep-list.txt)을 만든다. installer.iss 가 업데이트 설치 끝에 이 목록에 없는 옛 파일만 지운다.
+"""PyInstaller 결과의 _internal 안 파일 목록(keep-list.txt)을 만든다. 빌드 결과 점검용이며 설치 중 사용자 파일 삭제에 쓰지 않는다.
 
   python scripts/make_keep_list.py [dist/SsakKimchiWindowSplit]
 

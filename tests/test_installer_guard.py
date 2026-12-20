@@ -172,7 +172,9 @@ def test_installer_does_not_delete_the_old_internal_folder_before_copying():
     text = _iss_text()
     assert "[InstallDelete]" not in text
     assert not re.search(r'^\s*Type:\s*filesandordirs;\s*Name:\s*"\{app\}\\_internal"', text, re.M)
-    assert "ssPostInstall" in text and "keep-list.txt" in text  # 정리는 새 파일을 다 놓은 뒤, 새 판 목록에 없는 옛 파일만
+    assert "ssPostInstall" in text and "keep-list.txt" in text
+    assert "SweepStale" not in text and "DelTree" not in text and "RemoveDir(" not in text
+    assert "알 수 없는 파일은 보존" in text
     assert '#if !FileExists("dist\\SsakKimchiWindowSplit\\keep-list.txt")' in text and "#error" in text  # 목록이 없으면 빌드가 실패한다
 
 
@@ -229,7 +231,8 @@ def test_installer_writes_the_completion_marker_only_at_the_very_end_and_clears_
     text = _iss_text()
     assert update_product.INSTALL_MARKER == "install-complete.txt" and "install-complete.txt" in text
     step = text.split("procedure CurStepChanged", 1)[1]
-    assert step.index("ssInstall") < step.index("DeleteFile") < step.index("SweepStale") < step.index("SaveStringToFile")
+    assert step.index("ssInstall") < step.index("DeleteFile") < step.index("SaveStringToFile")
+    assert "SweepStale" not in step
     assert "SaveStringToFile(ExpandConstant('{app}\\install-complete.txt'), '{#MyAppVersion}', False)" in step
     assert 'Type: files; Name: "{app}\\install-complete.txt"' in text.split("[UninstallDelete]", 1)[1].split("[Registry]", 1)[0]
 
