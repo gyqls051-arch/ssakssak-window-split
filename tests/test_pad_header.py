@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from unittest.mock import patch
 
@@ -148,6 +149,83 @@ def test_switching_to_one_row_near_the_right_edge_keeps_the_buttons_on_screen(tm
             assert ctrl._config.pad_position == [160, 60]
 
 
+def _areas(*areas):
+    return patch.object(VirtualPadWindow, "_work_areas", staticmethod(lambda: list(areas)))
+
+
+SMALL, NARROW, BIG = (0, 0, 683, 336), (0, 0, 600, 700), (0, 0, 1920, 1040)
+
+
+def _size(ctrl) -> tuple[int, int]:
+    return ctrl._pad.width(), ctrl._pad.height()
+
+
+def _saved_size(path) -> list[int]:
+    return json.loads(path.read_text(encoding="utf-8"))["pad_size"]
+
+
+def test_one_row_fitted_to_a_narrow_screen_saves_the_real_size_and_returns_on_a_big_one(tmp_path) -> None:
+    path = _cfg_file(tmp_path, pad_size=[406, 441], pad_position=[20, 60])
+    with _areas(NARROW), _Session(path) as ctrl:
+        ctrl._toggle_pad_layout()
+        assert _size(ctrl) == (600, 120)
+        assert _saved_size(path) == [640, 120]
+        ctrl._pad.collapse()
+        ctrl._pad.expand()
+        assert _size(ctrl) == (600, 120) and _saved_size(path) == [640, 120]
+    with _areas(BIG), _Session(path) as ctrl:
+        assert _size(ctrl) == (640, 120)
+
+
+def test_folding_a_fitted_pad_keeps_the_real_size_even_across_a_restart(tmp_path) -> None:
+    path = _cfg_file(tmp_path, pad_size=[406, 441], pad_position=[100, 0])
+    with _areas(SMALL), _Session(path) as ctrl:
+        assert _size(ctrl) == (406, 336)
+        for _ in range(2):
+            ctrl._pad.collapse()
+            ctrl._pad.expand()
+            assert _size(ctrl) == (406, 336) and _saved_size(path) == [406, 441]
+        ctrl._pad.collapse()
+    with _areas(SMALL), _Session(path) as ctrl:  # 접힌 채로 다시 켜서 작은 화면에서 편다
+        ctrl._pad.expand()
+        assert _size(ctrl) == (406, 336) and _saved_size(path) == [406, 441]
+        ctrl._pad.collapse()
+    with _areas(BIG), _Session(path) as ctrl:
+        ctrl._pad.expand()
+        assert _size(ctrl) == (406, 441)
+
+
+def test_fitted_pad_grows_back_when_a_bigger_screen_is_connected(tmp_path) -> None:
+    path = _cfg_file(tmp_path, pad_size=[406, 441], pad_position=[100, 0])
+    with _Session(path) as ctrl:
+        with _areas(SMALL):
+            ctrl._ensure_pad_on_screen()
+            assert _size(ctrl) == (406, 336)
+            ctrl._pad.move(-50, 0)  # 일부러 화면 끝에 걸쳐 둔 자리는 크기가 맞으면 건드리지 않는다
+            ctrl._ensure_pad_on_screen()
+            assert ctrl._pad.x() == -50
+        with _areas(BIG):
+            ctrl._ensure_pad_on_screen()
+            assert _size(ctrl) == (406, 441)
+
+
+def test_resizing_a_fitted_pad_by_hand_saves_only_the_side_that_was_dragged(tmp_path) -> None:
+    path = _cfg_file(tmp_path, pad_size=[406, 441], pad_position=[100, 0])
+    with _areas(SMALL), _Session(path) as ctrl:
+        pad = ctrl._pad
+        pad.show()
+
+        def drag(at: QPoint, by: QPoint) -> None:
+            QTest.mousePress(pad, LEFT, pos=at)
+            QTest.mouseMove(pad, at + by)
+            QTest.mouseRelease(pad, LEFT, pos=at + by)
+
+        drag(QPoint(404, 200), QPoint(40, 0))
+        assert _size(ctrl) == (446, 336) and _saved_size(path) == [446, 441]
+        drag(QPoint(200, 334), QPoint(0, -36))
+        assert _size(ctrl) == (446, 300) and _saved_size(path) == [446, 300]  # 직접 바꾼 크기는 그대로 저장한다
+
+
 # ───────── 첫 안내와 칸 ─────────
 
 
@@ -207,4 +285,36 @@ def test_only_windows_seen_on_screen_are_picked_first() -> None:
     dlg._all_btn.click()
     assert not any(c.isChecked() for c, _ in dlg._row_checks) and not dlg._save_btn.isEnabled()
     assert dlg._all_btn.text() == "전체 선택"
+    dlg.close()
+
+
+def test_refresh_keeps_what_the_user_picked_and_placed() -> None:
+    mons = _mons(2)
+    front, hidden, side = _win(1, "a.exe", 0, 0, 900, 900), _win(2, "b.exe", 100, 100, 500, 500), _win(3, "c.exe", 950, 0, 700, 800)
+    wins = [front, hidden, side]
+    dlg = _dialog(mons, wins)
+    dlg._windows_provider = lambda _tools: list(wins)
+
+    def picked() -> set[int]:
+        return {w.hwnd for c, w in dlg._row_checks if c.isChecked()}
+
+    assert picked() == {1, 3}
+    next(c for c, w in dlg._row_checks if w.hwnd == 3).setChecked(False)  # 보이는 창을 직접 끈다
+    dlg._place_window(hidden, 1, NormRect(0.5, 0.0, 0.5, 1.0))  # 가려진 창의 자리를 정한다(켜진다)
+    assert picked() == {1, 2}
+
+    wins += [_win(4, "new-seen.exe", 1000, 850, 600, 200), _win(5, "new-hidden.exe", 10, 10, 300, 300)]
+    dlg._reload_windows()
+    assert picked() == {1, 2, 4}  # 새로 나타난 창만 보이는지로 고른다
+    dlg._on_save()
+    rule = next(r for r in dlg.result_rules if r.exe_name == "b.exe")
+    assert {r.exe_name for r in dlg.result_rules} == {"a.exe", "b.exe", "new-seen.exe"}
+    assert rule.monitor_index == 1 and (rule.rect.x, rule.rect.w) == (0.5, 0.5)
+
+    # 같은 번호를 다른 프로그램이 다시 쓰면 새로 나타난 창이다
+    reused = _win(2, "z.exe", 100, 100, 500, 500)
+    reused.pid = 777
+    wins[1] = reused
+    dlg._reload_windows()
+    assert picked() == {1, 4} and 2 not in dlg._placements
     dlg.close()

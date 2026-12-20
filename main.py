@@ -409,7 +409,7 @@ class SsakWindowSplitController(QObject):
                 if moved is not None:
                     self._config.pad_mini_position = [moved.x(), moved.y()]
                 return moved is not None
-        if self._pad.is_larger_than_screen():
+        if self._pad.needs_fit():
             # 작은 화면·큰 배율에서 머리줄의 단추가 화면 밖으로 나가지 않게 이번 화면에만 맞춘다(저장된 크기는 그대로)
             self._pad.fit_on_screen()
         pad_rect = self._pad.frameGeometry()
@@ -740,13 +740,14 @@ class SsakWindowSplitController(QObject):
         )
         # 레이아웃은 창 크기에 따라 자동으로 결정되므로, 토글은 패드 크기를
         # 해당 형태에 맞는 표준 크기로 바꿔 자연스럽게 전환되게 한다.
-        if self._config.pad_layout == PAD_LAYOUT_STRIP:
-            self._pad.resize(PAD_STRIP_WIDTH, PAD_STRIP_HEIGHT)
-        else:
-            self._pad.resize(PAD_DEFAULT_WIDTH, PAD_DEFAULT_HEIGHT)
-        if self._pad.fit_on_screen():  # 화면 오른쪽 끝에서 한 줄로 바꿔도 접기·끄기가 화면 안에 있게
+        size = (
+            (PAD_STRIP_WIDTH, PAD_STRIP_HEIGHT)
+            if self._config.pad_layout == PAD_LAYOUT_STRIP
+            else (PAD_DEFAULT_WIDTH, PAD_DEFAULT_HEIGHT)
+        )
+        if self._pad.resize_fitted(*size):  # 화면 오른쪽 끝에서 한 줄로 바꿔도 접기·끄기가 화면 안에 있게
             self._config.pad_position = [self._pad.x(), self._pad.y()]
-        self._save_pad_size(self._pad.width(), self._pad.height())
+        self._save_pad_size(*size)  # 화면에 맞추려고 줄인 크기는 저장하지 않는다
         self._persist_and_refresh()
 
     def _toggle_pad_mode(self) -> None:
