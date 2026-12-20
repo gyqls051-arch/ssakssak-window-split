@@ -105,6 +105,13 @@ var
   SsakManifest: TArrayOfString;
   SsakLegacyExeRel, SsakLegacyDatRel, SsakLegacyAppDir, SsakBackupRootDir: String;
   SsakLegacyArtifactsRemoved, SsakInstallFinalized, SsakInstallStarted: Boolean;
+  SsakRegKeyExisted: Boolean;
+  SsakRegNames, SsakRegValues, SsakRegKinds: TArrayOfString;
+  SsakRegCount: Integer;
+  SsakRollbackTrusted: TArrayOfString;
+  SsakRollbackHasTrusted: Boolean;
+  SsakRollbackConflictLines: String;
+  SsakRollbackConflicts: Integer;
 #include "installer_path_guard.iss"
 #include "installer_owned_files.iss"
 { 앱 안 업데이트로 떠 있는 설치 프로그램은 앱이 아직 끝나지 않았을 수 있다(앱은 설치 프로그램이 뜬 것을 확인한 뒤에 끝난다).

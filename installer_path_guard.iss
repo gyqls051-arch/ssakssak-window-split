@@ -162,6 +162,7 @@ end;
 
 function PrepareTransitionBackup(const AppDir: String): String; forward;
 function RemoveLegacyUninstallArtifacts(const AppDir: String): String; forward;
+procedure SnapshotUninstallRegistration; forward;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
@@ -175,6 +176,7 @@ begin
     Result := Problem;
     Exit;
   end;
+  SnapshotUninstallRegistration;
   Result := PrepareTransitionBackup(AppDir);
   if Result = '' then
     Result := RemoveLegacyUninstallArtifacts(AppDir);
