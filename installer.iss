@@ -112,6 +112,9 @@ var
   SsakRollbackHasTrusted: Boolean;
   SsakRollbackConflictLines: String;
   SsakRollbackConflicts: Integer;
+  SsakGeneratedPairRecorded: Boolean;
+  SsakRecordedPairName, SsakRecordedPairExeHash, SsakRecordedPairDatHash: String;
+  SsakPrepareConflictCount: Integer;
 #include "installer_path_guard.iss"
 #include "installer_owned_files.iss"
 { 앱 안 업데이트로 떠 있는 설치 프로그램은 앱이 아직 끝나지 않았을 수 있다(앱은 설치 프로그램이 뜬 것을 확인한 뒤에 끝난다).
@@ -151,6 +154,9 @@ end;
 
 { 신뢰 배포 목록으로 설치 직후 해시가 일치하는 파일만 소유로 기록한다. 목록이 없거나 오류면 아무것도 소유로 기록하지 않는다. }
 procedure CurStepChanged(CurStep: TSetupStep);
+var
+  HookScript: String;
+  ResultCode: Integer;
 begin
   if CurStep = ssInstall then
   begin
@@ -160,6 +166,17 @@ begin
   end;
   if CurStep <> ssPostInstall then
     Exit;
+  RecordGeneratedUninstallerPair;
+#ifdef SSAK_TEST_AFTER_BACKUP_HOOK
+  HookScript := GetEnv('SSAK_TEST_AFTER_PAIR_RECORDED_SCRIPT');
+  if HookScript <> '' then
+  begin
+    if (not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), '-NoProfile -ExecutionPolicy Bypass -File "' + HookScript + '"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode)) or (ResultCode <> 0) then
+      RaiseException('QA pair-recorded test hook failed');
+  end;
+  if GetEnv('SSAK_TEST_FAIL_AFTER_PAIR_RECORDED') <> '' then
+    RaiseException('QA deliberate failure after pair recorded');
+#endif
   SaveStringToFile(ExpandConstant('{app}\install-complete.txt'), '{#MyAppVersion}', False);
   Log('InstallMarker: install-complete.txt written ({#MyAppVersion})');
   WriteInstallRecord(ExpandConstant('{app}'));
