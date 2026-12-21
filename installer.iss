@@ -27,7 +27,6 @@
 #define MyAppPublisher "싹싹김치"
 #define MyAppURL "https://www.ssakkimchi.com"
 #define MyAppExeName "SsakKimchiWindowSplit.exe"
-
 [Setup]
 AppId={#MyAppIdValue}
 ; 공식 엔진은 항상 새 번호의 제거 로그를 만든다. 기존 제거기 쌍은 검증된 설치 기록이 있을 때만 우리가 정리한다.
@@ -60,44 +59,35 @@ SolidCompression=yes
 WizardStyle=modern
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
-
 [Languages]
 Name: "korean"; MessagesFile: "compiler:Languages\Korean.isl"
-
 [Tasks]
 #ifdef TRIAL
 Name: "desktopicon"; Description: "바탕 화면에 바로 가기 만들기"; GroupDescription: "추가 아이콘:"; Flags: unchecked
 #else
 Name: "desktopicon"; Description: "바탕 화면에 바로 가기 만들기"; GroupDescription: "추가 아이콘:"
 #endif
-
 ; 설치 폴더에서 실행 중인 파일을 미리 지우지 않는다. keep-list.txt 는 빌드 결과 점검용이며,
 ; 이전 파일의 소유권을 증명하지 않아 설치 중 삭제 판단에 쓰지 않는다(사용자 파일 보존).
 #if !FileExists("dist\SsakKimchiWindowSplit\keep-list.txt")
   #error dist\SsakKimchiWindowSplit\keep-list.txt 가 없습니다. python scripts/make_keep_list.py 를 먼저 돌리세요.
 #endif
-
 [Files]
 Source: "dist\SsakKimchiWindowSplit\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs uninsneveruninstall
 Source: "FREEWARE_LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion uninsneveruninstall
 Source: "THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion uninsneveruninstall
 Source: "LICENSES\*"; DestDir: "{app}\LICENSES"; Flags: ignoreversion recursesubdirs createallsubdirs uninsneveruninstall
-
-
 [Registry]
 ; 앱 제거 시 사용자가 등록한 Windows 자동 실행 항목도 함께 정리
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "{#MyRunValue}"; Flags: dontcreatekey uninsdeletevalue
-
 [Icons]
 ; Comment 는 바로가기 설명이다. '창분할'(붙여 쓴 말)로 검색해도 찾히게 이 낱말을 넣었다. 바로가기는 하나만 둔다.
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; AppUserModelID: "{#MyAppUserModelID}"; Comment: "창분할 · 화면 분할 · 작업공간 전환"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; AppUserModelID: "{#MyAppUserModelID}"; Comment: "창분할 · 화면 분할 · 작업공간 전환"; Tasks: desktopicon
-
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{#MyAppName} 지금 실행"; Flags: nowait postinstall skipifsilent
 ; 앱 안 업데이트(/RELAUNCH=normal|minimized)의 앱 다시 켜기는 [Run] 이 아니라 [Code] 의 RelaunchApp 이 한다:
 ; Inno 는 [Run] 을 ssPostInstall(완료 표시)보다 먼저 하므로, 완료 표시를 쓴 바로 다음에 켜야 새 앱이 표시 없이 켜지는 틈이 없다.
-
 [Code]
 var
   SsakBackupDir: String;
@@ -112,8 +102,6 @@ var
   SsakRollbackHasTrusted: Boolean;
   SsakRollbackConflictLines: String;
   SsakRollbackConflicts: Integer;
-  SsakGeneratedPairRecorded: Boolean;
-  SsakRecordedPairName, SsakRecordedPairExeHash, SsakRecordedPairDatHash: String;
   SsakPrepareConflictCount: Integer;
 #include "installer_path_guard.iss"
 #include "installer_owned_files.iss"
@@ -135,7 +123,6 @@ begin
     end;
   end;
 end;
-
 { 앱 안 업데이트일 때만(/RELAUNCH 가 있을 때) 앱을 다시 켠다. 반드시 완료 표시를 쓴 뒤에 부른다. }
 procedure RelaunchApp();
 var
@@ -151,7 +138,6 @@ begin
   Log('RelaunchApp: starting the app (mode ' + Mode + ')');
   Exec(ExpandConstant('{app}\{#MyAppExeName}'), Args, '', SW_SHOWNORMAL, ewNoWait, ResultCode);
 end;
-
 { 신뢰 배포 목록으로 설치 직후 해시가 일치하는 파일만 소유로 기록한다. 목록이 없거나 오류면 아무것도 소유로 기록하지 않는다. }
 procedure CurStepChanged(CurStep: TSetupStep);
 var
@@ -166,16 +152,15 @@ begin
   end;
   if CurStep <> ssPostInstall then
     Exit;
-  RecordGeneratedUninstallerPair;
 #ifdef SSAK_TEST_AFTER_BACKUP_HOOK
-  HookScript := GetEnv('SSAK_TEST_AFTER_PAIR_RECORDED_SCRIPT');
+  HookScript := GetEnv('SSAK_TEST_BEFORE_FINALIZE_SCRIPT');
   if HookScript <> '' then
   begin
     if (not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), '-NoProfile -ExecutionPolicy Bypass -File "' + HookScript + '"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode)) or (ResultCode <> 0) then
-      RaiseException('QA pair-recorded test hook failed');
+      RaiseException('QA before-finalize test hook failed');
   end;
-  if GetEnv('SSAK_TEST_FAIL_AFTER_PAIR_RECORDED') <> '' then
-    RaiseException('QA deliberate failure after pair recorded');
+  if GetEnv('SSAK_TEST_FAIL_BEFORE_FINALIZE') <> '' then
+    RaiseException('QA deliberate failure before finalize');
 #endif
   SaveStringToFile(ExpandConstant('{app}\install-complete.txt'), '{#MyAppVersion}', False);
   Log('InstallMarker: install-complete.txt written ({#MyAppVersion})');

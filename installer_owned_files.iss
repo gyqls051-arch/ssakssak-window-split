@@ -2,7 +2,6 @@
 // 빌드가 실제로 배포하는 파일 목록(.ssak-package-files.txt)의 경로와 예상 SHA-256을 기준으로
 // 설치 직후 현재 파일의 해시가 그대로인 것만 소유로 기록한다. 설치 폴더를 훑어 추정하지 않는다.
 // 제거는 해시가 일치하는 소유 파일만 지우며, 목록이 없거나 읽지 못하면 모든 파일을 보존한다.
-
 const
   SSAK_MANIFEST_NAME = '.ssak-owned-files.txt';
   SSAK_PACKAGE_LIST_NAME = '.ssak-package-files.txt';
@@ -12,7 +11,6 @@ const
   SSAK_INSTALL_MARKER_NAME = 'install-complete.txt';
   SSAK_INSTALL_RECORD_NAME = '.ssak-install-record.txt';
   SSAK_INSTALL_RECORD_HEADER = '# ssak-install-record-v1';
-
 function BackupBaseDir: String;
 begin
 #ifdef TestBackupDir
@@ -21,7 +19,6 @@ begin
   Result := AddBackslash(ExpandConstant('{localappdata}')) + 'SsakKimchi\InstallBackup';
 #endif
 end;
-
 function CopyBackupTree(const Src, Dst: String): Boolean;
 var
   R: TFindRec;
@@ -55,7 +52,6 @@ begin
   end;
   Result := True;
 end;
-
 function PrepareTransitionBackup(const AppDir: String): String;
 var
   Base, Stamp, Candidate, Info: String;
@@ -103,16 +99,12 @@ begin
   SsakBackupDir := Candidate;
   SsakBackupRootDir := AppDir;
 end;
-
 function IsUninstallerFile(const Rel: String): Boolean; forward;
 function IsSafeRelativePath(const Rel: String): Boolean; forward;
 function IsHexHash(const Hash: String): Boolean; forward;
 function IsReservedControlPath(const Rel: String): Boolean; forward;
-
 procedure AddRollbackConflict(const Message: String); forward;
-procedure RecordGeneratedUninstallerPair; forward;
 function IsRegularNoReparse(const Path: String): Boolean; forward;
-
 function IsLegacyUninstallName(const Name: String): Boolean;
 var
   Low: String;
@@ -126,7 +118,6 @@ begin
       if (Low[I] < '0') or (Low[I] > '9') then
         Result := False;
 end;
-
 function ExtractCommandExe(const Command: String): String;
 var
   S: String;
@@ -156,7 +147,6 @@ begin
     Result := S;
   end;
 end;
-
 function ContainsAnsi(const Data, Needle: AnsiString): Boolean;
 var
   I, J, N: Integer;
@@ -183,7 +173,6 @@ begin
       end;
     end;
 end;
-
 function ContainsWideAsciiInTail(const Data: AnsiString; const Text: String; TailBytes: Integer): Boolean;
 var
   I, J, Start, N: Integer;
@@ -216,7 +205,6 @@ begin
       end;
     end;
 end;
-
 function IsOurInnoDat(const DatPath: String): Boolean;
 var
   DatData: AnsiString;
@@ -232,7 +220,6 @@ begin
     Exit;
   Result := True;
 end;
-
 function IsInnoUninstallerExe(const ExePath: String): Boolean;
 var
   ExeData: AnsiString;
@@ -248,8 +235,6 @@ begin
     Exit;
   Result := True;
 end;
-
-
 procedure SnapshotUninstallRegistration;
 var
   Key, Name, SVal: String;
@@ -299,7 +284,6 @@ begin
     end;
   end;
 end;
-
 function IsManagedUninstallValue(const Name: String): Boolean;
 var
   Low: String;
@@ -314,7 +298,6 @@ begin
     or (Low = 'urlinfoabout') or (Low = 'urlupdateinfo') or (Low = 'helplink')
     or (Low = 'versionmajor') or (Low = 'versionminor') or (Low = 'appversion');
 end;
-
 procedure RestoreUninstallRegistration;
 var
   Key, Name: String;
@@ -366,10 +349,9 @@ begin
       AddRollbackConflict('Registry restore failed for value: ' + SsakRegNames[I]);
   end;
 end;
-
 procedure DisableUninstallRegistration;
 var
-  Key, Name: String;
+  Key, Name, Val: String;
   Names: TArrayOfString;
   I, J, DVal: Integer;
   Found: Boolean;
@@ -421,17 +403,19 @@ begin
   if RegKeyExists(HKEY_CURRENT_USER, Key) then
   begin
     RegDeleteValue(HKEY_CURRENT_USER, Key, 'UninstallString');
+    if RegQueryStringValue(HKEY_CURRENT_USER, Key, 'UninstallString', Val) then
+      AddRollbackConflict('Could not remove UninstallString registry value');
     RegDeleteValue(HKEY_CURRENT_USER, Key, 'QuietUninstallString');
+    if RegQueryStringValue(HKEY_CURRENT_USER, Key, 'QuietUninstallString', Val) then
+      AddRollbackConflict('Could not remove QuietUninstallString registry value');
   end;
 end;
-
 procedure AddRollbackConflict(const Message: String);
 begin
   SsakRollbackConflicts := SsakRollbackConflicts + 1;
   SsakRollbackConflictLines := SsakRollbackConflictLines + Message + #13#10;
   Log('Rollback conflict: ' + Message);
 end;
-
 function RollbackPackageHash(const Rel: String): String;
 var
   I: Integer;
@@ -451,7 +435,6 @@ begin
       end;
   end;
 end;
-
 function ActiveRegisteredUninstallerExeName(const AppDir: String): String;
 var
   Key, Value, ExePath, ExeName: String;
@@ -475,7 +458,6 @@ begin
     Exit;
   Result := ExeName;
 end;
-
 function LoadInstallRecord(const AppDir: String; var ExeName, DatName, ExeHash, DatHash: String): Boolean;
 var
   RecordPath, Line, K, V, AppIdValue: String;
@@ -526,7 +508,6 @@ begin
     Exit;
   Result := True;
 end;
-
 procedure WriteInstallRecord(const AppDir: String);
 var
   RecordPath, ExeName, DatName, ExeFull, DatFull, ExeHash, DatHash, Text: String;
@@ -576,33 +557,6 @@ begin
       DeleteFile(RecordPath);
   end;
 end;
-
-procedure RecordGeneratedUninstallerPair;
-var
-  AppDir, ExeName, ExeFull, DatFull, ExeHash, DatHash: String;
-begin
-  if SsakGeneratedPairRecorded then Exit;
-  AppDir := ExpandConstant('{app}');
-  ExeName := ActiveRegisteredUninstallerExeName(AppDir);
-  if (ExeName = '') or (not IsLegacyUninstallName(ExeName)) then Exit;
-  ExeFull := AddBackslash(AppDir) + ExeName;
-  DatFull := Copy(ExeFull, 1, Length(ExeFull) - 4) + '.dat';
-  if (not FileExists(ExeFull)) or (not FileExists(DatFull)) or DirExists(ExeFull) or DirExists(DatFull)
-    or PathChainHasReparse(ExeFull) or PathChainHasReparse(DatFull) then Exit;
-  if (not IsInnoUninstallerExe(ExeFull)) or (not IsOurInnoDat(DatFull)) then Exit;
-  try
-    ExeHash := LowerCase(GetSHA256OfFile(ExeFull));
-    DatHash := LowerCase(GetSHA256OfFile(DatFull));
-  except
-    Exit;
-  end;
-  SsakRecordedPairName := LowerCase(ExeName);
-  SsakRecordedPairExeHash := ExeHash;
-  SsakRecordedPairDatHash := DatHash;
-  SsakGeneratedPairRecorded := True;
-  Log('GeneratedPair: recorded ' + ExeName + ' exe=' + ExeHash + ' dat=' + DatHash);
-end;
-
 procedure AddPrepareConflict(const Message: String);
 var
   ConflictPath: String;
@@ -615,7 +569,6 @@ begin
     SaveStringToFile(ConflictPath, Message + #13#10, True);
   end;
 end;
-
 function ProbeReplaceable(const Path: String): Boolean;
 var
   Temp: String;
@@ -664,7 +617,6 @@ begin
     AddPrepareConflict('Lock probe: could not restore original name; kept probe copy: ' + Temp);
   end;
 end;
-
 function UndoQuarantinedDat(const DatFull, Side, PlacedHash: String; HadDat: Boolean): Boolean;
 var
   CurHash, HookScript: String;
@@ -729,7 +681,6 @@ begin
     end;
   end;
 end;
-
 function RestorePairFromBackup(const ExeFull, DatFull, BExe, BDat: String): Boolean;
 var
   Dest, Backup: String;
@@ -788,7 +739,6 @@ begin
   if not Result then
     Log('Prepare rollback: could not safely restore legacy uninstaller pair from backup');
 end;
-
 function RemoveVerifiedLegacyPair(const AppDir, ExeName, DatName, BExe, BDat: String): String;
 var
   ExeFull, DatFull, HookScript: String;
@@ -854,7 +804,6 @@ begin
   end;
   Log('Legacy uninstaller: verified pair removed for fresh install: ' + ExeName + ' / ' + DatName);
 end;
-
 function VerifyLegacyUninstallerAfterBackup(const AppDir: String): String;
 var
   RegisteredExe, ExeName, DatName, ExeFull, DatFull, BExe, BDat, Side: String;
@@ -927,7 +876,6 @@ begin
     Log('Legacy uninstaller: EXE changed since trusted install record; preserving untouched and creating fresh pair');
     Exit;
   end;
-
   // Trusted install record, pre-install backup and current EXE agree. This pair is ours.
   SsakPrepareMutated := True;
   try
@@ -968,7 +916,9 @@ begin
     if not CopyOk then
     begin
       if UndoQuarantinedDat(DatFull, Side, BDatHash, HadDat) then
-        SsakPrepareMutated := False
+      begin
+        if SsakPrepareConflictCount = 0 then SsakPrepareMutated := False
+      end
       else
         Log('Prepare rollback: quarantine undo failed; backup kept: ' + SsakBackupDir);
       Result := '백업 뒤 바뀐 제거 로그 원본을 되돌리지 못해 설치를 멈췄습니다. 기존 파일은 그대로 두었습니다.';
@@ -986,7 +936,9 @@ begin
     if not HashOk then
     begin
       if UndoQuarantinedDat(DatFull, Side, BDatHash, HadDat) then
-        SsakPrepareMutated := False
+      begin
+        if SsakPrepareConflictCount = 0 then SsakPrepareMutated := False
+      end
       else
         Log('Prepare rollback: quarantine undo failed; backup kept: ' + SsakBackupDir);
       Result := '제거 로그 복원 확인에 실패해 설치를 멈췄습니다. 기존 파일은 그대로 두었습니다.';
@@ -998,7 +950,9 @@ begin
   begin
     if Quarantined then
       if UndoQuarantinedDat(DatFull, Side, BDatHash, HadDat) then
-        SsakPrepareMutated := False
+      begin
+        if SsakPrepareConflictCount = 0 then SsakPrepareMutated := False
+      end
       else
         Log('Prepare rollback: quarantine undo failed; backup kept: ' + SsakBackupDir);
     Result := '기존 제거 로그가 이 앱의 Inno 기록인지 확인하지 못해 설치를 멈췄습니다. 기존 파일은 그대로 두었습니다.';
@@ -1008,7 +962,9 @@ begin
   begin
     if Quarantined then
       if UndoQuarantinedDat(DatFull, Side, BDatHash, HadDat) then
-        SsakPrepareMutated := False
+      begin
+        if SsakPrepareConflictCount = 0 then SsakPrepareMutated := False
+      end
       else
         Log('Prepare rollback: quarantine undo failed; backup kept: ' + SsakBackupDir);
     Result := '기존 제거 실행 파일이 Inno 제거기인지 확인하지 못해 설치를 멈췄습니다. 기존 파일은 그대로 두었습니다.';
@@ -1018,7 +974,9 @@ begin
   begin
     if Quarantined then
       if UndoQuarantinedDat(DatFull, Side, BDatHash, HadDat) then
-        SsakPrepareMutated := False
+      begin
+        if SsakPrepareConflictCount = 0 then SsakPrepareMutated := False
+      end
       else
         Log('Prepare rollback: quarantine undo failed; backup kept: ' + SsakBackupDir);
     Result := '기존 제거 로그가 사용 중이어서 설치를 멈췄습니다. 기존 파일은 그대로 두었습니다.';
@@ -1028,7 +986,9 @@ begin
   begin
     if Quarantined then
       if UndoQuarantinedDat(DatFull, Side, BDatHash, HadDat) then
-        SsakPrepareMutated := False
+      begin
+        if SsakPrepareConflictCount = 0 then SsakPrepareMutated := False
+      end
       else
         Log('Prepare rollback: quarantine undo failed; backup kept: ' + SsakBackupDir);
     Result := '기존 제거 프로그램이 사용 중이어서 설치를 멈췄습니다. 기존 파일은 그대로 두었습니다.';
@@ -1038,12 +998,13 @@ begin
   if (Result <> '') and Quarantined then
   begin
     if UndoQuarantinedDat(DatFull, Side, BDatHash, HadDat) then
-      SsakPrepareMutated := False
+    begin
+      if SsakPrepareConflictCount = 0 then SsakPrepareMutated := False
+    end
     else
       Log('Prepare rollback: quarantine undo failed; backup kept: ' + SsakBackupDir);
   end;
 end;
-
 // 설치 프로그램이 스스로 쓰는 제어 파일과 Inno가 새로 만든 제거기 파일은 사용자 편집본과 구분한다.
 function IsInstallerControlFile(const Rel: String): Boolean;
 begin
@@ -1052,52 +1013,10 @@ begin
     or (CompareText(Rel, SSAK_INSTALL_MARKER_NAME) = 0)
     or (CompareText(Rel, SSAK_INSTALL_RECORD_NAME) = 0);
 end;
-
 function IsRegularNoReparse(const Path: String): Boolean;
 begin
   Result := FileExists(Path) and (not DirExists(Path)) and (not PathChainHasReparse(Path));
 end;
-
-function IsRecordedGeneratedPairAt(const ExePath, DatPath: String): Boolean;
-var
-  ExeName: String;
-begin
-  Result := False;
-  if not SsakGeneratedPairRecorded then Exit;
-  if (not IsRegularNoReparse(ExePath)) or (not IsRegularNoReparse(DatPath)) then Exit;
-  if PathChainHasReparse(ExtractFileDir(ExePath)) or PathChainHasReparse(ExtractFileDir(DatPath)) then Exit;
-  ExeName := LowerCase(ExtractFileName(ExePath));
-  if ExeName <> SsakRecordedPairName then Exit;
-  if LowerCase(ExtractFileName(DatPath)) <> Copy(ExeName, 1, Length(ExeName) - 4) + '.dat' then Exit;
-  if (ExtractFileDir(ExePath) <> ExtractFileDir(DatPath)) then Exit;
-  try
-    Result := (LowerCase(GetSHA256OfFile(ExePath)) = SsakRecordedPairExeHash)
-      and (LowerCase(GetSHA256OfFile(DatPath)) = SsakRecordedPairDatHash);
-  except
-    Result := False;
-  end;
-end;
-
-function TryRestoreRecordedGeneratedPair(const Cur, Back: String): Boolean;
-var
-  CurExe, CurDat, BExe, BDat: String;
-begin
-  Result := False;
-  CurExe := Copy(Cur, 1, Length(Cur) - 4) + '.exe';
-  CurDat := Copy(Cur, 1, Length(Cur) - 4) + '.dat';
-  BExe := Copy(Back, 1, Length(Back) - 4) + '.exe';
-  BDat := Copy(Back, 1, Length(Back) - 4) + '.dat';
-  if (not IsRecordedGeneratedPairAt(CurExe, CurDat)) or (not IsRegularNoReparse(BExe)) or (not IsRegularNoReparse(BDat)) then Exit;
-  if (not FileCopy(BExe, CurExe, False)) or (not FileCopy(BDat, CurDat, False)) then Exit;
-  try
-    Result := (LowerCase(GetSHA256OfFile(CurExe)) = LowerCase(GetSHA256OfFile(BExe)))
-      and (LowerCase(GetSHA256OfFile(CurDat)) = LowerCase(GetSHA256OfFile(BDat)));
-  except
-    Result := False;
-  end;
-  if Result then Log('Restored installer-generated uninstaller pair from backup: ' + ExtractFileName(CurExe));
-end;
-
 procedure RestoreBackupFilesBestEffort(const Src, Dst, RelDir: String);
 var
   R: TFindRec;
@@ -1133,14 +1052,16 @@ begin
         begin
           if FileExists(S) and PathChainHasReparse(S) then
             Continue;
-          if DirExists(D) or (FileExists(D) and PathChainHasReparse(D)) then
+          if DirExists(D) or (FileExists(D) and PathChainHasReparse(D)) or PathChainHasReparse(ExtractFileDir(D)) then
           begin
             AddRollbackConflict('KEPT current directory/link instead of restoring: ' + Rel);
             Continue;
           end;
           if not FileExists(D) then
           begin
-            if not FileCopy(S, D, True) then
+            if not IsRegularNoReparse(S) then
+              AddRollbackConflict('Could not restore backup file: source missing or linked: ' + Rel)
+            else if not FileCopy(S, D, True) then
               AddRollbackConflict('Could not restore backup file without overwrite: ' + Rel);
           end
           else
@@ -1154,19 +1075,15 @@ begin
             end;
             if CurHash = OldHash then
               Continue;
-            // 제어 파일과, 이번 설치가 EXE·DAT 쌍 둘 다 새로 만든 것이 증명된 제거기만 되돌린다.
+            // 제어 파일만 되돌린다. unins* 파일은 실패 원복 중 절대 덮어쓰거나 지우지 않는다.
             if IsInstallerControlFile(Rel) then
             begin
               if not FileCopy(S, D, False) then
                 AddRollbackConflict('Could not restore installer control file (write failed); old copy remains in backup: ' + Rel);
             end
-            else if IsUninstallerFile(Rel) and TryRestoreRecordedGeneratedPair(D, S) then
-            begin
-              // 기록된 이번 실행 생성 쌍(EXE+DAT 모두 해시 일치)만 쌍 단위로 복원했다.
-            end
             else if IsUninstallerFile(Rel) then
             begin
-              AddRollbackConflict('KEPT changed existing uninstaller file; old copy remains in backup: ' + Rel);
+              AddRollbackConflict('KEPT changed existing uninstaller file (never overwrite or delete during rollback); old copy remains in backup: ' + Rel);
             end
             else
             begin
@@ -1187,63 +1104,26 @@ begin
     FindClose(R);
   end;
 end;
-
 procedure RemoveNewUninstallerArtifacts(const AppDir, BackupDir: String);
 var
   R: TFindRec;
-  Full, Rel, Base, ExePath, DatPath, BExe, BDat: String;
+  Rel: String;
 begin
   if not FindFirst(AddBackslash(AppDir) + 'unins*.*', R) then
     Exit;
   try
     repeat
-      if (R.Name <> '.') and (R.Name <> '..') and ((R.Attributes and FILE_ATTRIBUTE_DIRECTORY) = 0)
-        and ((R.Attributes and FILE_ATTRIBUTE_REPARSE_POINT) = 0) and IsUninstallerFile(R.Name) then
+      if (R.Name <> '.') and (R.Name <> '..') and ((R.Attributes and FILE_ATTRIBUTE_DIRECTORY) = 0) and IsUninstallerFile(R.Name) then
       begin
         Rel := R.Name;
-        Full := AddBackslash(AppDir) + Rel;
-        if (LowerCase(ExtractFileExt(Rel)) = '.exe') and FileExists(Full) then
-        begin
-          Base := Copy(Rel, 1, Length(Rel) - 4);
-          ExePath := AddBackslash(AppDir) + Base + '.exe';
-          DatPath := AddBackslash(AppDir) + Base + '.dat';
-          BExe := AddBackslash(BackupDir) + Base + '.exe';
-          BDat := AddBackslash(BackupDir) + Base + '.dat';
-          if FileExists(BExe) then
-            Continue;
-          if FileExists(BDat) then
-          begin
-            AddRollbackConflict('KEPT uninstaller pair with existing backed-up sibling (never delete old DAT or late EXE): ' + Rel);
-            Continue;
-          end;
-          if not IsRecordedGeneratedPairAt(ExePath, DatPath) then
-          begin
-            AddRollbackConflict('KEPT unverified uninstaller pair (no exact recorded EXE+DAT hashes): ' + Rel);
-            Continue;
-          end;
-          if not DeleteFile(ExePath) then
-            AddRollbackConflict('Could not remove recorded new uninstaller EXE: ' + Rel)
-          else if FileExists(DatPath) and (not DeleteFile(DatPath)) then
-            AddRollbackConflict('Could not remove recorded new uninstaller DAT: ' + ExtractFileName(DatPath))
-          else
-            Log('Removed recorded installer-generated uninstaller pair: ' + Base);
-        end
-        else if (LowerCase(ExtractFileExt(Rel)) = '.dat') and FileExists(Full) then
-        begin
-          if not FileExists(AddBackslash(BackupDir) + Rel) then
-          begin
-            Base := Copy(Rel, 1, Length(Rel) - 4);
-            if not IsRecordedGeneratedPairAt(AddBackslash(AppDir) + Base + '.exe', Full) then
-              AddRollbackConflict('KEPT unverified uninstaller data (no exact recorded EXE+DAT hashes): ' + Rel);
-          end;
-        end;
+        if not FileExists(AddBackslash(BackupDir) + Rel) then
+          AddRollbackConflict('KEPT new uninstaller file (never delete during rollback): ' + Rel);
       end;
     until not FindNext(R);
   finally
     FindClose(R);
   end;
 end;
-
 procedure RemoveUnbackedControlFile(const AppDir, BackupDir, Name: String);
 var
   D: String;
@@ -1256,7 +1136,6 @@ begin
       AddRollbackConflict('Could not remove new installer control file from failed install: ' + Name);
   end;
 end;
-
 procedure RemoveNewInstallerControlFiles(const AppDir, BackupDir: String);
 begin
   RemoveUnbackedControlFile(AppDir, BackupDir, SSAK_MANIFEST_NAME);
@@ -1264,7 +1143,6 @@ begin
   RemoveUnbackedControlFile(AppDir, BackupDir, SSAK_INSTALL_MARKER_NAME);
   RemoveUnbackedControlFile(AppDir, BackupDir, SSAK_INSTALL_RECORD_NAME);
 end;
-
 procedure RemoveNewPackageFiles(const AppDir: String);
 var
   I: Integer;
@@ -1303,12 +1181,11 @@ begin
     end;
   end;
 end;
-
 procedure DeinitializeSetup();
 var
   RollbackRoot, ConflictPath: String;
 begin
-  if not SsakInstallFinalized and (SsakInstallStarted or SsakPrepareMutated) then
+  if not SsakInstallFinalized and (SsakInstallStarted or SsakPrepareMutated or (SsakPrepareConflictCount > 0)) then
   begin
     RollbackRoot := SsakBackupRootDir;
     SsakRollbackConflicts := 0;
@@ -1352,7 +1229,6 @@ begin
   Result := (ExtractFileDir(Rel) = '') and (Copy(Low, 1, 5) = 'unins')
     and ((ExtractFileExt(Low) = '.exe') or (ExtractFileExt(Low) = '.dat'));
 end;
-
 // Inno 6.7 의 Pos 는 비ASCII 문자가 앞에 있으면 위치가 어긋난다. Pos 없이 문자 단위로 검사한다.
 function IsSafeRelativePath(const Rel: String): Boolean;
 var
@@ -1384,7 +1260,6 @@ begin
     Exit;
   Result := True;
 end;
-
 function IsHexHash(const Hash: String): Boolean;
 var
   I: Integer;
@@ -1403,7 +1278,6 @@ begin
     end;
   end;
 end;
-
 function IsReservedControlPath(const Rel: String): Boolean;
 begin
   Result := (CompareText(Rel, SSAK_MANIFEST_NAME) = 0)
@@ -1411,14 +1285,12 @@ begin
     or (CompareText(Rel, SSAK_INSTALL_RECORD_NAME) = 0)
     or IsUninstallerFile(Rel);
 end;
-
 procedure AddOwnedLine(const Rel, Hash: String);
 begin
   SetArrayLength(SsakManifest, SsakManifestCount + 1);
   SsakManifest[SsakManifestCount] := Rel + #9 + Hash;
   SsakManifestCount := SsakManifestCount + 1;
 end;
-
 procedure DiscardOwnedManifest(const ManifestPath: String);
 begin
   if FileExists(ManifestPath) and (not PathChainHasReparse(ManifestPath)) then
@@ -1429,7 +1301,6 @@ begin
       Log('Manifest: could not remove stale ownership list');
   end;
 end;
-
 procedure WriteOwnedManifest(const AppDir: String);
 var
   ManifestPath, PackagePath, MarkerPath, Line, Rel, Hash, Full, CurrentHash: String;
@@ -1446,7 +1317,6 @@ begin
   SetArrayLength(SsakManifest, 1);
   SsakManifest[0] := SSAK_OWNED_HEADER_V2;
   SsakManifestCount := 1;
-
   if (not FileExists(PackagePath)) or PathChainHasReparse(PackagePath) then
   begin
     Log('Manifest: trusted package list missing or linked; files kept');
@@ -1465,7 +1335,6 @@ begin
     DiscardOwnedManifest(ManifestPath);
     Exit;
   end;
-
   ValidEntries := 0;
   for I := 1 to GetArrayLength(Trusted) - 1 do
   begin
@@ -1512,7 +1381,6 @@ begin
     DiscardOwnedManifest(ManifestPath);
     Exit;
   end;
-
   MarkerPath := AddBackslash(AppDir) + SSAK_INSTALL_MARKER_NAME;
   if FileExists(MarkerPath) and (not PathChainHasReparse(MarkerPath)) then
   begin
@@ -1524,7 +1392,6 @@ begin
     if CurrentHash <> '' then
       AddOwnedLine(SSAK_INSTALL_MARKER_NAME, CurrentHash);
   end;
-
   if SaveStringsToUTF8File(ManifestPath, SsakManifest, False) then
     Log('Manifest: wrote UTF-8 ownership list (' + IntToStr(SsakManifestCount - 1) + ' entries)')
   else
@@ -1533,7 +1400,6 @@ begin
     DiscardOwnedManifest(ManifestPath);
   end;
 end;
-
 procedure RemoveEmptyDirs(const Dir: String);
 var
   R: TFindRec;
@@ -1568,7 +1434,6 @@ begin
   if not HasEntries then
     RemoveDir(Dir);
 end;
-
 procedure RemoveOwnedInstalledFiles(const AppDir: String);
 var
   Lines: TArrayOfString;
@@ -1652,7 +1517,6 @@ begin
   if not PathChainHasReparse(AppDir) then
     RemoveEmptyDirs(AppDir);
 end;
-
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usUninstall then
