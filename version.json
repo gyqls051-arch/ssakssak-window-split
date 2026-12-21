@@ -1,8 +1,8 @@
 {
-  "latest_version": "1.1.0",
+  "latest_version": "1.1.1",
   "min_supported_version": "1.0.0",
   "killswitch": false,
   "killswitch_message": "",
-  "download_url": "https://github.com/gyqls051-arch/ssakssak-window-split/releases/latest",
-  "release_notes": "싹싹창분할 v1.1.0 — 작게 접기 알약과 끄기(X) 단추, 칸 우클릭 메뉴(이름 바꾸기·덮어쓰기·지우기), 저장 창에서 모니터 사이 끌기, 한 화면 반·3·4 분할, 최소화 깨짐 수정."
+  "download_url": "https://github.com/gyqls051-arch/ssakssak-window-split/releases/tag/v1.1.1",
+  "release_notes": "싹싹창분할 v1.1.1 — 설치 전환 시 사용자 파일 보존 및 복구를 개선하고 서명된 앱 내 업데이트를 추가했습니다."
 }

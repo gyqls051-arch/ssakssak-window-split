@@ -18,7 +18,7 @@ ASSET_NAME = "SsakKimchiWindowSplit-Setup.exe"  # 릴리스에 올리는 설치 
 EXE_NAME = "SsakKimchiWindowSplit.exe"  # 설치 폴더 안의 앱 실행 파일 이름
 CHANNEL_URL = f"https://raw.githubusercontent.com/{REPOSITORY}/main/updates/stable.json"
 # 64자리 16진수 Ed25519 공개키. 비어 있으면 앱 안 업데이트 꺼짐(다운로드 페이지 열기로만 동작).
-PUBLIC_KEY = ""
+PUBLIC_KEY = "9fb064f16f9a144f730aee76049d8a518c67d0f021c9c312417ab0f034079c07"
 # 설치 프로그램(Inno)에 넘기는 인자. 앱마다 설치 프로그램이 다르므로 공용 파일이 아니라 여기에 둔다.
 # 오류 창을 숨기지 않는다(/SUPPRESSMSGBOXES 없음): 설치 도중 파일이 잠기면 '다시 시도'를 사용자가 고를 수 있어야 한다.
 SETUP_ARGS = ("/SILENT", "/NORESTART", "/CLOSEAPPLICATIONS")
