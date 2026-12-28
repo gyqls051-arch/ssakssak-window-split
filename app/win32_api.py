@@ -782,6 +782,21 @@ class Win32Backend:
         _user32.EnumWindows(cb, 0)
         return found
 
+    @staticmethod
+    def _show_async_denied(h, command: int) -> bool:
+        """ShowWindowAsync 를 부르고, 관리자 권한 창이라 거부됐는지 돌려준다."""
+        ctypes.set_last_error(0)
+        return not _user32.ShowWindowAsync(h, command) and ctypes.get_last_error() == ERROR_ACCESS_DENIED
+
+    @staticmethod
+    def _restore_denied() -> WindowOpResult:
+        return WindowOpResult(
+            ok=False,
+            access_denied=True,
+            error_code=ERROR_ACCESS_DENIED,
+            message="관리자 권한으로 실행된 프로그램이라 이동할 수 없습니다.",
+        )
+
     def restore_window(self, hwnd: int) -> WindowOpResult:
         """최소화 또는 최대화 상태의 창을 일반(normal) 상태로 안전하게 비동기 복원한다.
 
@@ -801,7 +816,8 @@ class Win32Backend:
             )
 
         if _user32.IsIconic(h):
-            _user32.ShowWindowAsync(h, SW_RESTORE)
+            if self._show_async_denied(h, SW_RESTORE):
+                return self._restore_denied()
             deadline = time.monotonic() + 1.2
             while _user32.IsIconic(h) and time.monotonic() < deadline:
                 if not _user32.IsWindow(h):
@@ -815,7 +831,8 @@ class Win32Backend:
                 time.sleep(0.02)
 
         if _user32.IsZoomed(h):
-            _user32.ShowWindowAsync(h, SW_RESTORE)
+            if self._show_async_denied(h, SW_RESTORE):
+                return self._restore_denied()
             deadline = time.monotonic() + 1.2
             while _user32.IsZoomed(h) and time.monotonic() < deadline:
                 if not _user32.IsWindow(h):

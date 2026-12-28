@@ -152,3 +152,24 @@ def test_n8_inspect_window_skips_own_pid_before_reading_title() -> None:
     assert result is None
     mock_text_len.assert_not_called()
     mock_text_get.assert_not_called()
+
+
+@pytest.mark.parametrize("iconic, zoomed", [(1, 0), (0, 1)])
+def test_restore_of_admin_window_reports_denied_at_once(iconic: int, zoomed: int) -> None:
+    """최소화·최대화된 관리자 권한 창은 제한 시간을 기다리지 않고 바로 권한 문제로 알린다."""
+    backend = Win32Backend()
+    sleep = MagicMock()
+    clock = iter(range(1000))
+    with patch.object(win32_api._user32, "IsWindow", return_value=1), \
+         patch.object(win32_api._user32, "IsHungAppWindow", return_value=0), \
+         patch.object(win32_api._user32, "IsIconic", return_value=iconic), \
+         patch.object(win32_api._user32, "IsZoomed", return_value=zoomed), \
+         patch.object(win32_api._user32, "ShowWindowAsync", return_value=0), \
+         patch("ctypes.get_last_error", return_value=ERROR_ACCESS_DENIED), \
+         patch("app.win32_api.time.monotonic", side_effect=lambda: next(clock)), \
+         patch("app.win32_api.time.sleep", sleep):
+        res = backend.restore_window(4321)
+
+    assert res.ok is False
+    assert res.access_denied is True
+    sleep.assert_not_called()
