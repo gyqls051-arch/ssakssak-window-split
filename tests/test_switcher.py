@@ -19,7 +19,7 @@ from app.models import (
     WindowRule,
     WorkspaceSlot,
 )
-from app.switcher import SwitchReport, SwitchWorker, WorkspaceSwitcher
+from app.switcher import SwitchReport, SwitchWorker, WorkspaceSwitcher, keep_app_settings
 from app.win32_api import WindowOpResult
 
 
@@ -469,3 +469,25 @@ def test_switch_reports_access_denied_issue_clearly() -> None:
     assert len(report.issues) == 1
     assert "관리자 권한" in report.issues[0].cause
     assert "실패 1개" in report.summary_text()
+
+
+def test_overwrite_keeps_launch_and_title_settings_of_same_app() -> None:
+    """덮어써도 같은 앱의 자동 실행·제목 설정은 남고, 자리만 새 배치를 따른다."""
+    old = [
+        WindowRule("메모장", "notepad.exe", title_contains="회의", title_hint="회의 1", pinned=False,
+                   launch_policy=LAUNCH_POLICY_AUTO_LAUNCH, rect=NormRect(0.0, 0.0, 0.5, 1.0)),
+        WindowRule("Word", "WINWORD.EXE", title_hint="보고서", pinned=True, launch_policy=LAUNCH_POLICY_RUNNING_ONLY),
+        WindowRule("Word", "WINWORD.EXE", title_contains="없는 글", title_hint="옛 문서"),
+    ]
+    moved = NormRect(0.5, 0.0, 0.5, 1.0)
+    new = [
+        WindowRule("메모장", "notepad.exe", title_hint="회의 2", rect=moved),
+        WindowRule("Word", "WINWORD.EXE", title_hint="새 문서"),
+        WindowRule("Word", "WINWORD.EXE", title_hint="보고서"),
+        WindowRule("Chrome", "chrome.exe", title_hint="뉴스"),
+    ]
+    memo, fresh, report, chrome = keep_app_settings(old, new)
+    assert (memo.launch_policy, memo.title_contains, memo.rect) == (LAUNCH_POLICY_AUTO_LAUNCH, "회의", moved)
+    assert (report.launch_policy, report.pinned) == (LAUNCH_POLICY_RUNNING_ONLY, True)
+    assert (fresh.launch_policy, fresh.title_contains, fresh.pinned) == ("inherit", "", False)
+    assert (chrome.launch_policy, chrome.title_contains) == ("inherit", "")

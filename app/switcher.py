@@ -15,6 +15,7 @@ from PySide6.QtCore import QThread, Signal
 from app.matcher import (
     assign_order_indices,
     find_windows_to_minimize,
+    title_key,
     is_protected_window,
     match_rules,
     match_rules_to_windows,
@@ -155,6 +156,50 @@ def capture_windows_to_rules(
             )
         )
     return rules
+
+
+def keep_app_settings(old_rules: list[WindowRule], new_rules: list[WindowRule]) -> list[WindowRule]:
+    """덮어쓸 때 같은 앱의 자동 실행·제목 구분·창 지정 설정을 새 배치로 이어받는다 (자리는 새 배치 그대로).
+
+    제목이 같은 칸끼리 먼저 잇고, 적어 둔 글은 새 창 제목에도 들어 있을 때만 잇는다. 맞지 않는 글을 이으면 그 창을 못 찾는다.
+    """
+    left = list(old_rules)
+
+    def _take(new: WindowRule, fits: Callable[[WindowRule], bool]) -> WindowRule | None:
+        for i, old in enumerate(left):
+            if _is_same_app(old, new) and fits(old):
+                return left.pop(i)
+        return None
+
+    def _same_title(old: WindowRule, new: WindowRule) -> bool:
+        key = title_key(new.title_hint, new.exe_name)
+        return bool(key) and title_key(old.title_hint, new.exe_name) == key
+
+    def _has_text(old: WindowRule, new: WindowRule) -> bool:
+        text = old.title_contains.strip().lower()
+        return bool(text) and text in new.title_hint.lower()
+
+    pairs: dict[int, WindowRule] = {}
+    for fits in (_same_title, _has_text):
+        for i, new in enumerate(new_rules):
+            if i not in pairs:
+                old = _take(new, lambda o, n=new, f=fits: f(o, n))
+                if old is not None:
+                    pairs[i] = old
+
+    for i, new in enumerate(new_rules):
+        old = pairs.get(i)
+        if old is not None:
+            new.launch_policy = old.launch_policy
+            new.pinned = old.pinned and _same_title(old, new)
+            if _has_text(old, new):
+                new.title_contains = old.title_contains
+            continue
+        # 어느 칸이었는지 모르면 그 앱의 칸들이 모두 같은 값일 때만 잇는다
+        policies = {o.launch_policy for o in old_rules if _is_same_app(o, new)}
+        if len(policies) == 1:
+            new.launch_policy = policies.pop()
+    return new_rules
 
 
 def build_clean_launch_env(
