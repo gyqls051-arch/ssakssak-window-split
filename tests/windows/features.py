@@ -136,6 +136,12 @@ def close_opened() -> None:
     time.sleep(0.2)
 
 
+def pad_spots() -> dict[int, tuple[int, int]]:
+    """패드 번호 단추의 가운데 점. 창이 멈춘 뒤에는 UI Automation 도 멈출 수 있어 미리 읽어 둔다."""
+    return {int(n[0]): ((q[0] + q[2]) // 2, (q[1] + q[3]) // 2)
+            for k, n, q in wl.ui_items(app.pid) if k == "Button" and n[:1].isdigit() and n[1:2] == " "}
+
+
 def go(n: int) -> None:
     wl.press("ctrl", "alt", str(n))
 
@@ -283,7 +289,8 @@ def test_odd_windows() -> None:
     hang = wl.build_test_app(APPS, "멈추는앱", title="멈추는앱", hangflag=str(flag), x=333, y=222)
     third = TEMPLATES["split_3"]
     start_app([slot(1, [rule(big, third[0]), rule(A, third[1])]), slot(2, [rule(hang, LEFT), rule(A, RIGHT)]),
-               slot(3, [rule(big, third[2])])])
+               slot(3, [rule(big, third[2])])], show=True, pad_position=[wl.work_area()[2] - 430, wl.work_area()[3] - 460])
+    spots = pad_spots()
     g, a = open_app(big), open_app(A)
     go(1)
     worst = settled([(a, expect(third[1]))])
@@ -299,14 +306,12 @@ def test_odd_windows() -> None:
     flag.write_text("x")
     wl.wait(lambda: wl.u32.IsHungAppWindow(wl.w.HWND(h)), 12, 0.2)
     wl.move(a, 50, 50, 300, 200)
-    wl.click(200, 60)  # 응답하는 창을 앞에 둔다. 멈춘 창이 앞에 있는 경우는 test_hung_foreground 가 본다
-    time.sleep(0.5)
     t0 = time.monotonic()
-    go(2)
+    wl.click(*spots[2])
     dlg = wl.wait(lambda: app_window("전환 중 확인이 필요한 항목"), 12)
     took = time.monotonic() - t0
     worst = off(a, expect(RIGHT))
-    text = [n for k, n, _ in wl.ui_items(app.pid) if "응답" in n][:2] if dlg else []
+    text = wl.title(dlg)
     if dlg:
         R.add("실패 안내 창이 다른 창에 가려지지 않음", not wl.on_top(dlg), f"가린 창 {wl.on_top(dlg)!r}, 맨 앞 {wl.title(wl.fg())!r}")
     R.add("응답 없는 창은 건너뛰고 알려 줌", bool(dlg) and worst == 0 and wl.visible_rect(h) == at,
@@ -329,6 +334,7 @@ def test_hung_foreground() -> None:
     hang = wl.build_test_app(APPS, "앞에서멈춤", title="앞에서멈춤", hangflag=str(flag))
     l, t, r, b = wl.work_area()
     start_app([slot(1, [rule(A, LEFT), rule(B, RIGHT)])], show=True, pad_position=[r - 430, b - 460])
+    spots = pad_spots()
     a, b = open_app(A), open_app(B)
     h = open_app(hang)
     wl.click(*[(p + q) // 2 for p, q in zip(wl.visible_rect(h)[:2], wl.visible_rect(h)[2:])])
@@ -338,12 +344,7 @@ def test_hung_foreground() -> None:
     ours = wl.hotkey_reaches_us()
     print("KEYS 멈춘 창이 앞일 때 이 스크립트의 단축키가 오는지:", ours, flush=True)
     t0 = time.monotonic()
-    if ours:
-        go(1)
-    else:  # 이 환경에서는 어떤 프로그램의 단축키도 오지 않는다. 패드를 눌러 전환한다
-        q = next(q for _, n, q in wl.ui_items(app.pid) if n.startswith("1 "))
-        t0 = time.monotonic()
-        wl.click((q[0] + q[2]) // 2, (q[1] + q[3]) // 2)
+    wl.click(*spots[1])  # 멈춘 창이 앞이면 이 환경에서는 어떤 프로그램의 단축키도 오지 않아 패드로 누른다
     pairs = [(a, expect(LEFT)), (b, expect(RIGHT))]
     wl.wait(lambda: all(off(x, y) == 0 for x, y in pairs), 15)
     took = time.monotonic() - t0
@@ -366,6 +367,9 @@ def test_admin_window() -> None:
         dlg = wl.wait(lambda: app_window("전환 중 확인이 필요한 항목"), 6)
         took = time.monotonic() - t0
         text = [n for k, n, _ in wl.ui_items(app.pid) if "관리자" in n or "제한 시간" in n][:2] if dlg else []
+        if dlg and name == "보통":
+            cover = wl.on_top(dlg)
+            R.add("실패 안내 창이 다른 창에 가려지지 않음", not cover, f"가린 창 {cover!r}, 맨 앞 {wl.title(wl.fg())!r}")
         if dlg:
             wl.close(dlg)
             wl.wait(lambda: not app_window("전환 중 확인이 필요한 항목"), 3)
@@ -501,16 +505,15 @@ def test_snap() -> None:
     def look() -> None:
         overlay[:] = [wl.visible_rect(x) for x in wl.windows() if wl.pid_of(x) == app.pid]
 
-    out = TMP / "keys.txt"
+    # '끄는 동안 창 내용 표시'가 꺼져 있으면 놓을 때까지 창 좌표가 그대로다 (Windows 10/11 기본값은 켜짐, 이 러너는 꺼짐)
+    wl.u32.SystemParametersInfoW(0x25, 0, None, 0)
+    start_app([], snap_enabled=True, snap_template_id="split_2")
     h = open_app(A)
     wl.move(h, l + 600, t + 300, 420, 300)
-    x0, y0 = grab(h)
-    wl.click(x0, y0)
-    wl.start([sys.executable, str(Path(__file__).with_name("key_probe.py")), str(out)])
-    time.sleep(1)
-    wl.drag(x0, y0, x0 + 200, y0 + 100, shift=True)
-    time.sleep(5)
-    print("KEYS 보통 권한에서 본 (시각, 왼쪽 단추, Shift, 앞 창):", out.read_text() if out.exists() else "없음", "창", h, flush=True)
+    time.sleep(0.6)
+    wl.drag(*grab(h), l + 300, t + 500, shift=True)
+    R.add("'끄는 동안 창 내용 표시'를 꺼 둔 PC의 자석 스냅", None, f"왼쪽 칸에서 {settled([(h, expect(LEFT))], 0, 2)}px (0이면 붙음)")
+    wl.u32.SystemParametersInfoW(0x25, 1, None, 0)
     close_opened()
 
     for name, zones in zones_of.items():
