@@ -260,6 +260,10 @@ def test_pad_edge_hit_test_zones() -> None:
     assert pad._hit_edges(QPoint(2, 2)) == le | te
     assert pad._hit_edges(QPoint(398, 398)) == re_ | be
     assert pad._hit_edges(QPoint(200, 200)) == 0
+    # 모서리는 둥글어 (398, 398) 은 비어 있다. 실제로 누를 수 있는 곡선 바로 안쪽도 대각선 조절이다
+    assert pad._hit_edges(QPoint(391, 391)) == re_ | be
+    assert pad._hit_edges(QPoint(8, 8)) == le | te
+    assert pad._hit_edges(pad._close_btn.geometry().center()) == 0
 
 
 def test_pad_cursor_shape_mapping() -> None:
