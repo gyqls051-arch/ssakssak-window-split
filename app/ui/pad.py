@@ -839,7 +839,15 @@ class VirtualPadWindow(QWidget):
             edges |= Qt.Edge.TopEdge.value
         elif y >= h - m:
             edges |= Qt.Edge.BottomEdge.value
+        # 둥근 모서리 바깥은 비어 있어 누를 수 없다. 곡선 바로 안쪽까지를 모서리로 본다
+        if min(x, w - 1 - x) + min(y, h - 1 - y) < self._corner_radius() * 0.586 + m:
+            edges = Qt.Edge.LeftEdge.value if x < w / 2 else Qt.Edge.RightEdge.value
+            edges |= Qt.Edge.TopEdge.value if y < h / 2 else Qt.Edge.BottomEdge.value
         return edges
+
+    def _corner_radius(self) -> float:
+        """패드 바탕의 모서리 반경. 머리줄 단추가 모서리에 걸리지 않는 크기."""
+        return max(14.0, min(min(self.width(), self.height()) * 0.08, 24.0))
 
     @staticmethod
     def _cursor_for_edges(edges: int) -> Qt.CursorShape:
@@ -982,7 +990,7 @@ class VirtualPadWindow(QWidget):
             return
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        radius = max(14.0, min(min(self.width(), self.height()) * 0.08, 24.0))  # 머리줄 단추가 모서리에 걸리지 않는 크기
+        radius = self._corner_radius()
         p.setPen(QPen(QColor(self._theme.pad_edge), 1.0))
         p.setBrush(QColor(self._theme.pad_bg))
         p.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), radius, radius)
