@@ -7,6 +7,8 @@ import shutil
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 from app import MUTEX_NAME
 from app.hotkeys import GlobalHotkeyManager, parse_hotkey_string
 from app.models import AppConfig, NormRect, WindowRule
@@ -80,6 +82,28 @@ def test_config_saved_with_a_bom_is_not_treated_as_corrupt(tmp_path: Path) -> No
     assert res.recovered_from_corrupt is False
     assert res.config.get_slot(1).active_rule_count("1모니터") == 1
     assert [p.name for p in tmp_path.iterdir()] == ["config.json"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["[" * 200_000, '{"launch_timeout_sec": 1' + "0" * 400 + "}"],
+    ids=["nesting", "number"],
+)
+def test_unreadable_numbers_and_nesting_recover_instead_of_crashing(tmp_path: Path, text: str) -> None:
+    """괄호가 끝없이 겹치거나 수가 너무 커도 시작이 막히지 않고, 원본을 백업한 뒤 기본 설정으로 켜진다."""
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(text, encoding="utf-8")
+
+    res = load_config(cfg_path)
+
+    assert res.recovered_from_corrupt is True
+    assert Path(res.backup_path).read_text(encoding="utf-8") == text
+
+
+def test_layout_key_with_odd_digits_does_not_crash() -> None:
+    slot = AppConfig().get_slot(1)
+    slot.set_rules_for_topology("²모니터", [WindowRule("메모장", "notepad.exe")])
+    assert slot.active_rule_count("2모니터") == 1
 
 
 def test_corrupt_config_creates_bak_and_recovers(tmp_path: Path) -> None:

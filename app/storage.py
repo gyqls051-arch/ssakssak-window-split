@@ -183,10 +183,9 @@ def load_config(
         parsed = json.loads(raw_text)
         if not isinstance(parsed, dict):
             raise ValueError("설정 루트가 JSON 객체가 아닙니다.")
-    except (json.JSONDecodeError, ValueError) as exc:
+        cfg = AppConfig.from_dict(parsed)
+    except (ValueError, OverflowError, RecursionError) as exc:  # 너무 큰 수나 끝없이 겹친 괄호도 손상이다
         return _recover_corrupt_file(path, exc)
-
-    cfg = AppConfig.from_dict(parsed)
 
     # n10: JSON 문법은 유효하지만 일부 손상된 규칙/슬롯을 버리고 로드한 경우,
     # 다음 저장으로 영구 유실되기 전에 원본을 먼저 .bak 백업한다.
