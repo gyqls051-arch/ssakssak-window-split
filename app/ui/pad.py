@@ -976,7 +976,9 @@ class VirtualPadWindow(QWidget):
         if event.buttons() & Qt.MouseButton.LeftButton:
             self.continue_drag(event.globalPosition().toPoint())
             return
-        self._resize_edges = 0
+        # 누르고 있던 칸이 숨으면 Qt 가 '단추 없음'으로 된 이동을 만들어 보낸다. 실제로 놓았을 때만 끌기를 끝낸다
+        if not QApplication.mouseButtons() & Qt.MouseButton.LeftButton:
+            self._resize_edges = 0
         self.setCursor(self._cursor_for_edges(self._hit_edges(event.position().toPoint())))
         super().mouseMoveEvent(event)
 

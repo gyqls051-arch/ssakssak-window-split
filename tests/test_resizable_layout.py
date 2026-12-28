@@ -535,10 +535,14 @@ def test_qtest_move_drag_is_exact_and_emits_position() -> None:
     assert moves == [(530, 320)]
 
 
-def test_shrinking_to_one_icon_keeps_following_the_mouse_and_is_saved() -> None:
+def test_shrinking_to_one_icon_keeps_following_the_mouse_and_is_saved(monkeypatch) -> None:
     """줄이다가 아이콘 하나로 접히면 누르고 있던 칸이 숨는다. 남은 끌기와 놓기는 펼치기 단추로 온다."""
+    from PySide6.QtCore import QEvent, QPointF
+    from PySide6.QtGui import QMouseEvent
     from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QApplication
 
+    monkeypatch.setattr(QApplication, "mouseButtons", staticmethod(lambda: Qt.MouseButton.LeftButton))
     pad = _make_pad()
     pad.resize(200, 110)
     pad.show()
@@ -547,6 +551,9 @@ def test_shrinking_to_one_icon_keeps_following_the_mouse_and_is_saved() -> None:
     QTest.mousePress(pad, Qt.MouseButton.LeftButton, _KM, QPoint(198, 60))
     QTest.mouseMove(pad, QPoint(108, 60))
     assert pad._fold_btn.isVisible() and pad.width() == 110
+    # 칸이 숨을 때 Qt 가 스스로 보내는 이동 (단추 없음)
+    none, at = Qt.MouseButton.NoButton, QPointF(100, 60)
+    pad.mouseMoveEvent(QMouseEvent(QEvent.Type.MouseMove, at, QPointF(pad.mapToGlobal(at.toPoint())), none, none, _KM))
     QTest.mouseMove(pad._fold_btn, QPoint(62, 60))
     assert pad.width() == 64
     QTest.mouseRelease(pad._fold_btn, Qt.MouseButton.LeftButton, _KM, QPoint(62, 60))
