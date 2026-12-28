@@ -641,6 +641,8 @@ class WorkspaceSwitcher:
                         res, used_fallback = self.apply_rule_to_window(
                             rule, win, monitors, bring_to_front=True, raise_zorder=True
                         )
+                        if res.is_hung:  # 막 켠 무거운 앱은 불러오는 동안 응답이 없다. 남은 시간 안에서 다시 해 본다
+                            continue
                         matched_hwnds.add(win.hwnd)
                         placed_rules.add(id(rule))
                         self._forget_launch(rule)

@@ -521,3 +521,45 @@ def test_closed_apps_are_offered_and_launched_only_when_asked(tmp_path: Path) ->
     assert (report.moved_count, report.launchable_labels, launched) == (0, ["메모"], [])
     report = sw.switch_slot(slot, AppConfig(), launch_closed=True)
     assert launched == [[str(app_exe)]] and report.moved_count == 1 and report.skipped_closed_count == 1
+
+
+def test_launched_app_that_hangs_while_loading_is_placed_once_it_responds(tmp_path: Path) -> None:
+    """자동으로 켠 앱이 불러오는 동안 응답이 없어도 제한 시간 안에 풀리면 제자리에 놓고, 끝까지 안 풀리면 그때 알린다."""
+    exe = tmp_path / "Heavy.exe"
+    exe.write_bytes(b"MZ")
+    slot = WorkspaceSlot(1, "편집")
+    slot.set_rules_for_topology(
+        "1모니터", [WindowRule("Heavy", "Heavy.exe", exe_path=str(exe), launch_policy=LAUNCH_POLICY_AUTO_LAUNCH)]
+    )
+
+    def _switch(responds_at: float) -> tuple[_MockBackend, SwitchReport]:
+        backend = _MockBackend([])
+        clock = [0.0]
+
+        def _sleep(dt: float) -> None:
+            clock[0] += dt
+            if clock[0] >= responds_at:
+                backend.hung_hwnds.clear()
+
+        def _popen(*_a, **_kw):
+            backend.windows.append(_live(70, "Heavy.exe", "Heavy"))
+            backend.hung_hwnds.add(70)
+            return object()
+
+        switcher = WorkspaceSwitcher(
+            backend,
+            popen_factory=_popen,
+            sleep_fn=_sleep,
+            monotonic_fn=lambda: clock[0],
+            is_elevated_fn=lambda: False,
+        )
+        return backend, switcher.switch_slot(slot, AppConfig(launch_timeout_sec=10.0))
+
+    backend, report = _switch(responds_at=4.0)
+    assert [m[0] for m in backend.moved] == [70]
+    assert (report.moved_count, report.launched_count, report.issues) == (1, 1, [])
+
+    backend, report = _switch(responds_at=999.0)
+    assert backend.moved == []
+    assert len(report.issues) == 1
+    assert "응답하지 않아" in report.issues[0].reason_title
