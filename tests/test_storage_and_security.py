@@ -52,6 +52,21 @@ def test_config_roundtrip_and_korean_paths_and_empty_hotkeys(tmp_path: Path) -> 
     assert len(loaded.config.get_slot(1).rules_for_topology("2모니터")) == 1
 
 
+def test_title_with_half_an_emoji_is_saved_and_read_back(tmp_path: Path) -> None:
+    """이모지 중간에서 잘린 창 제목(짝 없는 서로게이트)이 있어도 설정이 저장되고 제목이 그대로 되읽힌다."""
+    cfg_path = tmp_path / "config.json"
+    cfg = AppConfig()
+    title = "단체 채팅방 \ud83d"
+    cfg.get_slot(1).set_rules_for_topology("1모니터", [WindowRule("메신저", "chat.exe", title_hint=title)])
+
+    save_config(cfg, cfg_path)
+    res = load_config(cfg_path)
+
+    assert res.recovered_from_corrupt is False
+    assert res.config.get_slot(1).rules_for_topology("1모니터")[0].title_hint == title
+    assert [p.name for p in tmp_path.iterdir()] == ["config.json"]
+
+
 def test_corrupt_config_creates_bak_and_recovers(tmp_path: Path) -> None:
     cfg_path = tmp_path / "config.json"
     cfg_path.write_text("{broken json!!!", encoding="utf-8")

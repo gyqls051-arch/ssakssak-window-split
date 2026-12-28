@@ -330,6 +330,10 @@ def save_config(config: AppConfig, config_path: Path | None = None) -> Path:
     path = config_path or default_config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(config.to_dict(), ensure_ascii=False, indent=2)
+    try:
+        payload.encode("utf-8")
+    except UnicodeEncodeError:  # 창 제목이 이모지 중간에서 잘려 반쪽 글자가 남은 경우: \ud83d 꼴로 적으면 그대로 되읽힌다
+        payload = json.dumps(config.to_dict(), ensure_ascii=True, indent=2)
 
     fd, tmp_name = tempfile.mkstemp(
         prefix=".config_", suffix=".tmp", dir=str(path.parent)
