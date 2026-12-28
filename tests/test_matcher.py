@@ -438,3 +438,53 @@ def test_auto_place_m15_rules_empty_tray_hide_owned_dialog_and_pause() -> None:
     backend.alive_hwnds.add(40)
     assert watcher.poll_once() == 1
     assert backend.moved == [20, 40]
+
+
+def test_auto_place_places_main_window_after_login_window_is_hidden() -> None:
+    """로그인 창을 닫지 않고 숨긴 뒤 본 창을 띄우는 앱도 본 창을 놓고, 그 뒤 새로 연 창은 그대로 둔다."""
+
+    class _FakeBackend:
+        def __init__(self) -> None:
+            self.windows: list[LiveWindow] = []
+            self.shown: set[int] = set()
+            self.moved: list[int] = []
+
+        def get_own_pid(self) -> int:
+            return 9999
+
+        def is_window_alive(self, hwnd: int) -> bool:
+            return True
+
+        def is_window_shown(self, hwnd: int) -> bool:
+            return hwnd in self.shown
+
+        def enumerate_monitors(self) -> list[MonitorInfo]:
+            return []
+
+        def enumerate_windows(self, include_tool_windows: bool = False) -> list[LiveWindow]:
+            return list(self.windows)
+
+        def get_window_rects(self, hwnd: int):
+            return None
+
+        def move_and_show_window(self, hwnd: int, **_kw) -> WindowOpResult:
+            self.moved.append(hwnd)
+            return WindowOpResult(ok=True)
+
+    cfg = AppConfig(
+        auto_place_rules=[AutoPlaceRule(rule_id="r1", app_label="메신저", exe_name="chat.exe")]
+    )
+    backend = _FakeBackend()
+    watcher = AutoPlaceWatcher(backend, lambda: cfg)
+    assert watcher.poll_once() == 0
+
+    def _show(*hwnds: int, listed: tuple[int, ...] | None = None) -> int:
+        backend.shown = set(hwnds)
+        backend.windows = [_win(h, "chat.exe", f"메신저 {h}") for h in (hwnds if listed is None else listed)]
+        return watcher.poll_once()
+
+    assert _show(50) == 1  # 로그인 창
+    assert _show(51) == 1  # 로그인 창(50)은 숨기고 본 창을 띄움
+    assert _show(51, 52) == 0  # 그 앱이 켜져 있는 동안 새로 연 창
+    assert _show(51, 52, 53, listed=(53,)) == 0  # 앞의 창들이 다른 가상 데스크톱에 있어도 마찬가지
+    assert backend.moved == [50, 51]

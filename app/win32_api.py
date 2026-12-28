@@ -506,6 +506,12 @@ class Win32Backend:
             return False
         return bool(_user32.IsWindow(wintypes.HWND(hwnd)))
 
+    def is_window_shown(self, hwnd: int) -> bool:
+        """숨기지 않은 창인지. 최소화했거나 다른 가상 데스크톱에 있는 창도 숨긴 창은 아니다."""
+        if not IS_WINDOWS or not hwnd:
+            return False
+        return bool(_user32.IsWindowVisible(wintypes.HWND(hwnd)))
+
     def is_window_hung(self, hwnd: int) -> bool:
         if not IS_WINDOWS or not hwnd:
             return False

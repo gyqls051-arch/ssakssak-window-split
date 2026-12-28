@@ -354,8 +354,11 @@ class AutoPlaceWatcher(QObject):
         return f"{rule.rule_id}|{rule.exe_name.lower()}|{rule.title_contains.lower()}"
 
     def _already_placed(self, rule: AutoPlaceRule, hwnd: int) -> bool:
-        """이 앱을 켠 뒤 이미 한 번 놓았는가. 그렇다면 새 창도 같은 실행의 창으로 기억하고 그대로 둔다."""
-        is_alive_fn = getattr(self._backend, "is_window_alive", None)
+        """이 앱을 켠 뒤 이미 한 번 놓았는가. 그렇다면 새 창도 같은 실행의 창으로 기억하고 그대로 둔다.
+
+        로그인 창처럼 놓은 뒤 닫지 않고 숨기기만 한 창은 세지 않는다. 세면 뒤이어 뜬 본 창을 영영 놓지 못한다.
+        """
+        is_alive_fn = getattr(self._backend, "is_window_shown", None) or getattr(self._backend, "is_window_alive", None)
         key = self._rule_key(rule)
         with self._lock:
             opened = self._placed_apps.get(key, set())
