@@ -720,3 +720,19 @@ def test_update_snooze_and_skip_actually_suppress_auto_alerts() -> None:
         finally:
             dlg_mod.UpdateDialog.exec = orig_exec
             ctrl._quitting = True
+
+
+def test_dialogs_after_a_switch_are_not_hidden_behind_other_apps() -> None:
+    """단축키로 전환하면 앞 창은 다른 앱이다. 앱을 켤지 묻는 창과 실패 안내가 그 뒤에 깔리지 않아야 한다."""
+    import inspect
+
+    from main import SsakWindowSplitController as Controller
+
+    theme = get_theme("light")
+    for dlg in (ConfirmDialog("앱을 켤까요?", "꺼진 앱", "앱 켜기", theme=theme), ErrorReportDialog("실패", "요약", [], theme)):
+        Controller._keep_in_sight(dlg)
+        assert dlg.windowFlags() & Qt.WindowType.WindowStaysOnTopHint
+        assert dlg.windowFlags() & Qt.WindowType.FramelessWindowHint
+        dlg.deleteLater()
+    for method in (Controller._ask_launch_closed, Controller._on_switch_finished):
+        assert "self._keep_in_sight(" in inspect.getsource(method)
