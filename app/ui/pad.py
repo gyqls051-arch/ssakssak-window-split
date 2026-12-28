@@ -750,6 +750,9 @@ class VirtualPadWindow(QWidget):
     def hideEvent(self, event) -> None:  # noqa: N802 - Qt override
         self._toast.hide()
         self._release_close_focus()
+        if self._resize_edges:
+            self._resize_edges = 0
+            self.releaseMouse()
         super().hideEvent(event)
 
     def _release_close_focus(self) -> None:
@@ -921,6 +924,8 @@ class VirtualPadWindow(QWidget):
         self._resize_start_wanted = self.wanted_size()
         self._resize_wanted = None
         self._drag_offset = None
+        # 줄이다가 누르고 있던 칸이 숨으면 Qt 는 남은 이동과 놓기를 버린다. 놓을 때까지 패드가 직접 받는다
+        self.grabMouse()
         return True
 
     def begin_move(self, global_pos: QPoint) -> None:
@@ -934,6 +939,7 @@ class VirtualPadWindow(QWidget):
 
     def end_drag(self) -> None:
         if self._resize_edges:
+            self.releaseMouse()
             start = self._resize_start_geom
             wanted = self._resize_wanted or self._resize_start_wanted or self.size()
             moved = start is not None and start.topLeft() != self.pos()
@@ -970,7 +976,9 @@ class VirtualPadWindow(QWidget):
         if event.buttons() & Qt.MouseButton.LeftButton:
             self.continue_drag(event.globalPosition().toPoint())
             return
-        self._resize_edges = 0
+        if self._resize_edges and not QApplication.mouseButtons() & Qt.MouseButton.LeftButton:
+            self._resize_edges = 0
+            self.releaseMouse()
         self.setCursor(self._cursor_for_edges(self._hit_edges(event.position().toPoint())))
         super().mouseMoveEvent(event)
 
