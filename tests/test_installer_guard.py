@@ -178,6 +178,7 @@ def test_installer_does_not_delete_the_old_internal_folder_before_copying():
     owned = (ROOT / "installer_owned_files.iss").read_text(encoding="utf-8-sig")
     for token in ("SSAK_PACKAGE_LIST_NAME", ".ssak-package-files.txt", "WriteOwnedManifest", "RemoveOwnedInstalledFiles", "SaveStringsToUTF8File", "LowerCase(GetSHA256OfFile(Full)) = Hash", "# ssak-owned-v1"):
         assert token in owned, token
+    assert '#if !FileExists("dist\\SsakKimchiWindowSplit\\.ssak-package-files.txt")' in text  # 이 목록이 없으면 제거해도 앱 파일이 남는다
     assert '#if !FileExists("dist\\SsakKimchiWindowSplit\\keep-list.txt")' in text and "#error" in text  # 목록이 없으면 빌드가 실패한다
 
 
