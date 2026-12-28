@@ -158,7 +158,7 @@ def load_config(
     attempts = max(1, retries)
     for attempt in range(attempts):
         try:
-            raw_text = path.read_text(encoding="utf-8")
+            raw_text = path.read_text(encoding="utf-8-sig")  # 메모장 등이 붙인 BOM 은 손상이 아니다
             last_os_err = None
             break
         except UnicodeDecodeError as exc:

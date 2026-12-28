@@ -67,6 +67,21 @@ def test_title_with_half_an_emoji_is_saved_and_read_back(tmp_path: Path) -> None
     assert [p.name for p in tmp_path.iterdir()] == ["config.json"]
 
 
+def test_config_saved_with_a_bom_is_not_treated_as_corrupt(tmp_path: Path) -> None:
+    """편집기가 앞에 BOM 을 붙여 저장한 설정도 그대로 읽고, 작업공간을 초기화하지 않는다."""
+    cfg_path = tmp_path / "config.json"
+    cfg = AppConfig()
+    cfg.get_slot(1).set_rules_for_topology("1모니터", [WindowRule("메모장", "notepad.exe")])
+    save_config(cfg, cfg_path)
+    cfg_path.write_bytes(b"\xef\xbb\xbf" + cfg_path.read_bytes())
+
+    res = load_config(cfg_path)
+
+    assert res.recovered_from_corrupt is False
+    assert res.config.get_slot(1).active_rule_count("1모니터") == 1
+    assert [p.name for p in tmp_path.iterdir()] == ["config.json"]
+
+
 def test_corrupt_config_creates_bak_and_recovers(tmp_path: Path) -> None:
     cfg_path = tmp_path / "config.json"
     cfg_path.write_text("{broken json!!!", encoding="utf-8")
