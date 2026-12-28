@@ -533,3 +533,22 @@ def test_qtest_move_drag_is_exact_and_emits_position() -> None:
     QTest.mouseRelease(pad, Qt.MouseButton.LeftButton, _KM, QPoint(233, 40))
     assert (pad.pos().x(), pad.pos().y()) == (530, 320)
     assert moves == [(530, 320)]
+
+
+def test_shrinking_to_one_icon_keeps_following_the_mouse_and_is_saved() -> None:
+    """줄이다가 아이콘 하나로 접히면 누르고 있던 칸이 숨는다. 남은 끌기와 놓기는 펼치기 단추로 온다."""
+    from PySide6.QtTest import QTest
+
+    pad = _make_pad()
+    pad.resize(200, 110)
+    pad.show()
+    sizes: list[tuple[int, int]] = []
+    pad.size_changed.connect(lambda w, h: sizes.append((w, h)))
+    QTest.mousePress(pad, Qt.MouseButton.LeftButton, _KM, QPoint(198, 60))
+    QTest.mouseMove(pad, QPoint(108, 60))
+    assert pad._fold_btn.isVisible() and pad.width() == 110
+    QTest.mouseMove(pad._fold_btn, QPoint(62, 60))
+    assert pad.width() == 64
+    QTest.mouseRelease(pad._fold_btn, Qt.MouseButton.LeftButton, _KM, QPoint(62, 60))
+    assert sizes == [(64, 110)]
+    pad.close()

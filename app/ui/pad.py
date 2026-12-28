@@ -131,6 +131,8 @@ class PadKey(QPushButton):
         pad = self._pad()
         at = event.globalPosition().toPoint()
         if event.buttons() & Qt.MouseButton.LeftButton:
+            if pad is not None and pad.is_resizing():
+                self._dragging = True  # 줄이다가 누르고 있던 칸이 숨으면 남은 끌기를 이 단추가 이어받는다
             if (
                 not self._dragging
                 and self._press_pos is not None
@@ -153,10 +155,11 @@ class PadKey(QPushButton):
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
         self._press_pos = None
-        if self._dragging and event.button() == Qt.MouseButton.LeftButton:
+        pad = self._pad()
+        resizing = pad is not None and pad.is_resizing()
+        if (self._dragging or resizing) and event.button() == Qt.MouseButton.LeftButton:
             self._dragging = False
             self.setDown(False)
-            pad = self._pad()
             if pad is not None:
                 pad.end_drag()
             event.accept()
@@ -922,6 +925,9 @@ class VirtualPadWindow(QWidget):
         self._resize_wanted = None
         self._drag_offset = None
         return True
+
+    def is_resizing(self) -> bool:
+        return bool(self._resize_edges)
 
     def begin_move(self, global_pos: QPoint) -> None:
         self._drag_offset = global_pos - self.frameGeometry().topLeft()
