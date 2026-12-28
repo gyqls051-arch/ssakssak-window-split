@@ -23,8 +23,9 @@ sh32 = ctypes.WinDLL("shell32")
 u32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
 u32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
 WNDENUM = ctypes.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
-for _name in ("GetForegroundWindow", "GetWindow"):
+for _name in ("GetForegroundWindow", "GetWindow", "WindowFromPoint", "GetAncestor"):
     getattr(u32, _name).restype = w.HWND
+u32.WindowFromPoint.argtypes = [w.POINT]
 u32.GetWindow.argtypes = [w.HWND, w.UINT]
 u32.SetWindowPos.argtypes = [w.HWND, w.HWND] + [ctypes.c_int] * 4 + [w.UINT]
 u32.PostMessageW.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPARAM]
@@ -113,6 +114,27 @@ def move(hwnd: int, x: int, y: int, cx: int, cy: int) -> None:
 
 def show(hwnd: int, cmd: int) -> None:
     u32.ShowWindow(w.HWND(hwnd), cmd)
+
+
+def on_top(hwnd: int, x: int = 0, y: int = 0) -> str:
+    """그 점(없으면 창 한가운데)을 눌렀을 때 실제로 눌리는 창의 제목. 그 창 자신이면 빈 글."""
+    v = visible_rect(hwnd)
+    hit = u32.WindowFromPoint(w.POINT(x or (v[0] + v[2]) // 2, y or (v[1] + v[3]) // 2))
+    root = u32.GetAncestor(w.HWND(hit), 2)
+    return "" if root == hwnd else title(root) or f"제목 없는 창 {root}"
+
+
+def hotkey_reaches_us(sec: float = 2.0) -> bool:
+    """이 스크립트가 등록한 Ctrl+Alt+F8 이 지금 이 상태에서 오는지 (앱이 아니라 환경의 한계인지 가려낸다)."""
+    if not u32.RegisterHotKey(None, 78, 0x3, 0x77):
+        return False
+    press("ctrl", "alt", "f8")
+    msg, end, got = w.MSG(), time.monotonic() + sec, False
+    while time.monotonic() < end and not got:
+        got = bool(u32.PeekMessageW(ctypes.byref(msg), None, 0x312, 0x312, 1))
+        time.sleep(0.02)
+    u32.UnregisterHotKey(None, 78)
+    return got
 
 
 def close(hwnd: int) -> None:

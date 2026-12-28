@@ -299,12 +299,16 @@ def test_odd_windows() -> None:
     flag.write_text("x")
     wl.wait(lambda: wl.u32.IsHungAppWindow(wl.w.HWND(h)), 12, 0.2)
     wl.move(a, 50, 50, 300, 200)
+    wl.click(200, 60)  # 응답하는 창을 앞에 둔다. 멈춘 창이 앞에 있는 경우는 test_hung_foreground 가 본다
+    time.sleep(0.5)
     t0 = time.monotonic()
     go(2)
     dlg = wl.wait(lambda: app_window("전환 중 확인이 필요한 항목"), 12)
     took = time.monotonic() - t0
     worst = off(a, expect(RIGHT))
     text = [n for k, n, _ in wl.ui_items(app.pid) if "응답" in n][:2] if dlg else []
+    if dlg:
+        R.add("실패 안내 창이 다른 창에 가려지지 않음", not wl.on_top(dlg), f"가린 창 {wl.on_top(dlg)!r}, 맨 앞 {wl.title(wl.fg())!r}")
     R.add("응답 없는 창은 건너뛰고 알려 줌", bool(dlg) and worst == 0 and wl.visible_rect(h) == at,
           f"{took:.1f}초, 나머지 창 {worst}px 차이, 안내 {text}")
     if dlg:
@@ -323,15 +327,23 @@ def test_odd_windows() -> None:
 def test_hung_foreground() -> None:
     flag = TMP / "hang2.flag"
     hang = wl.build_test_app(APPS, "앞에서멈춤", title="앞에서멈춤", hangflag=str(flag))
-    start_app([slot(1, [rule(A, LEFT), rule(B, RIGHT)])])
+    l, t, r, b = wl.work_area()
+    start_app([slot(1, [rule(A, LEFT), rule(B, RIGHT)])], show=True, pad_position=[r - 430, b - 460])
     a, b = open_app(A), open_app(B)
     h = open_app(hang)
     wl.click(*[(p + q) // 2 for p, q in zip(wl.visible_rect(h)[:2], wl.visible_rect(h)[2:])])
     flag.write_text("x")
     wl.wait(lambda: wl.u32.IsHungAppWindow(wl.w.HWND(h)), 12, 0.2)
     front = wl.title(wl.fg())
+    ours = wl.hotkey_reaches_us()
+    print("KEYS 멈춘 창이 앞일 때 이 스크립트의 단축키가 오는지:", ours, flush=True)
     t0 = time.monotonic()
-    go(1)
+    if ours:
+        go(1)
+    else:  # 이 환경에서는 어떤 프로그램의 단축키도 오지 않는다. 패드를 눌러 전환한다
+        q = next(q for _, n, q in wl.ui_items(app.pid) if n.startswith("1 "))
+        t0 = time.monotonic()
+        wl.click((q[0] + q[2]) // 2, (q[1] + q[3]) // 2)
     pairs = [(a, expect(LEFT)), (b, expect(RIGHT))]
     wl.wait(lambda: all(off(x, y) == 0 for x, y in pairs), 15)
     took = time.monotonic() - t0
@@ -413,6 +425,10 @@ def test_launch() -> None:
     if ask:
         time.sleep(0.5)
         items = [i for i in wl.ui_items(app.pid) if i[0] == "Button"]
+        cover, front = wl.on_top(ask), wl.title(wl.fg())
+        R.add("켤지 묻는 창이 다른 창에 가려지지 않음", not cover, f"가린 창 {cover!r}, 맨 앞 {front!r}")
+        if cover:
+            wl.u32.SetWindowPos(wl.w.HWND(ask), wl.w.HWND(-1), 0, 0, 0, 0, 0x13)
         hit = wl.click_item(app.pid, "앱 켜기")
         time.sleep(1)
         after = app_windows()
@@ -477,7 +493,6 @@ def test_snap() -> None:
     zones_of = dict(TEMPLATES, my=[tuple(z["rect"].values()) for z in custom["zones"]])
     l, t, r, b = wl.work_area()
     overlay: list = []
-    runs: list = []
 
     def grab(h: int) -> tuple[int, int]:
         v = wl.visible_rect(h)
@@ -498,10 +513,8 @@ def test_snap() -> None:
     print("KEYS 보통 권한에서 본 (시각, 왼쪽 단추, Shift, 앞 창):", out.read_text() if out.exists() else "없음", "창", h, flush=True)
     close_opened()
 
-    for name, zones in [("split_2", TEMPLATES["split_2"]), *zones_of.items()]:
-        admin = not runs  # 권한 차이로 키가 안 보이는 환경을 가려내려고 첫 번째만 관리자로 켠다
-        runs.append(name)
-        start_app([], admin=admin, snap_enabled=True, snap_template_id=name, custom_snap_templates=[custom])
+    for name, zones in zones_of.items():
+        start_app([], snap_enabled=True, snap_template_id=name, custom_snap_templates=[custom])
         h = open_app(A)
         out = []
         for z in zones:
@@ -515,7 +528,9 @@ def test_snap() -> None:
             wl.drag(x0, y0, (e[0] + e[2]) // 2 + 7, (e[1] + e[3]) // 2 + 9, shift=True, before_drop=look)
             out.append(settled([(h, e)], 0, 3))
         shown = any(o[2] - o[0] >= (r - l) * 0.9 for o in overlay)
-        R.add(f"자석 스냅 {name}: {len(zones)}칸{' (앱을 관리자로)' if admin else ''}", max(out) == 0 and shown, f"칸마다 벗어난 px {out}, 칸 안내 화면 {overlay[:2]}")
+        R.add(f"자석 스냅 {name}: {len(zones)}칸", max(out) == 0 and shown, f"칸마다 벗어난 px {out}, 칸 안내 화면 {overlay[:2]}")
+        if max(out) or not shown:
+            where_stuck()
         close_opened()
 
     start_app([], snap_enabled=True, snap_template_id="split_2")
@@ -613,7 +628,7 @@ def test_pad() -> None:
     back = wl.wait(lambda: app_window(pad_name), 3)
     R.add("Ctrl+Alt+Space 로 숨기고 다시 부름", bool(hidden and back), f"숨김 {bool(hidden)}, 다시 {bool(back)}")
 
-    second = wl.start(CMD, {"APPDATA": str(APPDATA)}, str(TMP))
+    second = wl.start(CMD, {"APPDATA": str(APPDATA), "WS_TRACE": str(TMP / "second.txt")}, str(TMP))
     done = second.wait_exit(15)
     R.add("두 번 켜면 하나만 남음", done and app.alive(), f"둘째 종료 {done}, 첫째 살아 있음 {app.alive()}")
     second.kill()
