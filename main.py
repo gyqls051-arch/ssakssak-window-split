@@ -311,6 +311,7 @@ class SsakWindowSplitController(QObject):
         win.set_update_auto_check_enabled(self._update_prefs.auto_check_enabled)
         win.windows_provider = lambda: self._app_windows(False)
         win.config_changed.connect(self._persist_and_refresh)
+        win.pad_layout_changed.connect(self._apply_pad_layout)
         # 창 위치·크기 저장은 화면을 다시 그리지 않는다 (입력 중인 글자가 지워지지 않게)
         win.window_state_changed.connect(self._safe_save_config)
         win.topology_check = self._settings_topology_current
@@ -740,7 +741,13 @@ class SsakWindowSplitController(QObject):
         self._config.pad_layout = (
             PAD_LAYOUT_STRIP if self._config.pad_layout == PAD_LAYOUT_GRID else PAD_LAYOUT_GRID
         )
-        # 레이아웃은 창 크기에 따라 자동으로 결정되므로, 토글은 패드 크기를
+        self._apply_pad_layout()
+
+    def _apply_pad_layout(self) -> None:
+        """고른 패드 모양(3×3 칸·한 줄)에 맞는 크기로 바꾼다 (패드 메뉴와 설정 창 공통)."""
+        if self._pad.is_collapsed():
+            self._pad.expand()  # 접어 둔 알약에는 크기를 줄 수 없으니 펼쳐서 바뀐 모양을 보여 준다
+        # 레이아웃은 창 크기에 따라 자동으로 결정되므로, 패드 크기를
         # 해당 형태에 맞는 표준 크기로 바꿔 자연스럽게 전환되게 한다.
         size = (
             (PAD_STRIP_WIDTH, PAD_STRIP_HEIGHT)

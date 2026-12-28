@@ -330,6 +330,7 @@ class SettingsWindow(KeyboardFocusWindow, QMainWindow):
     """작업공간을 보고 고치는 창. 배치는 시안 6-split-window 를 따른다."""
 
     config_changed = Signal()
+    pad_layout_changed = Signal()  # 패드 모양을 바꿔 저장까지 됨 (패드 크기를 그 모양에 맞춘다)
     window_state_changed = Signal()  # 창 위치·크기·페이지만 바뀜 (화면을 다시 그리지 않음)
     capture_slot_requested = Signal(int)
     slot_clear_requested = Signal(int)
@@ -1593,9 +1594,12 @@ class SettingsWindow(KeyboardFocusWindow, QMainWindow):
         """m15: 패드 모드·형태 변경 시 '단축키 적용' 버튼 없이 즉시 저장·반영."""
         if self._syncing:
             return
+        before = self._config.pad_layout
         self._config.pad_mode = str(self._pad_mode_combo.currentData() or PAD_MODE_PINNED)
         self._config.pad_layout = str(self._pad_layout_combo.currentData() or PAD_LAYOUT_GRID)
-        self._emit_config_changed()
+        changed = self._config.pad_layout != before
+        if self._emit_config_changed() and changed:
+            self.pad_layout_changed.emit()
 
     def _save_promo_mode(self) -> None:
         if self._syncing:
