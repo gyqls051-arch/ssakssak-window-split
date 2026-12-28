@@ -37,6 +37,7 @@ GWL_EXSTYLE = -20
 WS_VISIBLE = 0x10000000
 WS_DISABLED = 0x08000000
 WS_CHILD = 0x40000000
+WS_THICKFRAME = 0x00040000
 WS_EX_TOOLWINDOW = 0x00000080
 WS_EX_NOACTIVATE = 0x08000000
 
@@ -73,6 +74,8 @@ MONITORINFOF_PRIMARY = 0x00000001
 VK_LBUTTON = 0x01
 VK_RBUTTON = 0x02
 SM_SWAPBUTTON = 23
+SM_CXSIZEFRAME = 32
+SM_CXPADDEDBORDER = 92
 VK_SHIFT = 0x10
 VK_ESCAPE = 0x1B
 
@@ -665,7 +668,19 @@ class Win32Backend:
         raw_normal = _rect_to_pixel(wp.rcNormalPosition)
         if raw_normal.width < 40 or raw_normal.height < 40:
             return None
-        return workspace_rect_to_screen_rect(raw_normal, monitors)
+        screen = workspace_rect_to_screen_rect(raw_normal, monitors)
+        # rcNormalPosition 은 좌·우·아래의 보이지 않는 테두리까지 센 값이다. 저장은 눈에 보이는 크기로 하므로 그만큼 뺀다
+        b = self._invisible_border(hwnd, find_monitor_for_rect(monitors, screen).dpi_x)
+        return PixelRect(screen.left + b, screen.top, screen.right - b, screen.bottom - b)
+
+    def _invisible_border(self, hwnd: int, dpi: int) -> int:
+        """최소화된 창은 DWM 이 보이는 테두리를 알려 주지 않아, 크기를 바꿀 수 있는 창의 투명 테두리 폭을 계산한다."""
+        if not _user32.GetWindowLongW(wintypes.HWND(hwnd), GWL_STYLE) & WS_THICKFRAME:
+            return 0
+        frame = _user32.GetSystemMetrics(SM_CXSIZEFRAME) + _user32.GetSystemMetrics(SM_CXPADDEDBORDER)
+        if hasattr(_user32, "GetSystemMetricsForDpi"):
+            frame = _user32.GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + _user32.GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi)
+        return max(0, frame - 1)  # 마지막 1px 은 눈에 보이는 테두리다
 
     def _get_show_state(self, hwnd: int) -> str:
         h = wintypes.HWND(hwnd)

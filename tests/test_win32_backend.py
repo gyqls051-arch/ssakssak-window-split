@@ -197,3 +197,21 @@ def test_drag_button_follows_swapped_mouse_buttons(swapped: int, physical: int) 
     with patch.object(win32_api._user32, "GetSystemMetrics", return_value=swapped), \
          patch.object(win32_api._user32, "GetAsyncKeyState", side_effect=lambda vk: -32768 if vk == physical else 0):
         assert win32_api.is_key_down(win32_api.VK_LBUTTON) is True
+
+
+@pytest.mark.parametrize("style, border", [(win32_api.WS_THICKFRAME, 7), (0, 0)])
+def test_minimized_window_is_saved_without_its_invisible_border(style: int, border: int) -> None:
+    """최소화한 창도 눈에 보이는 크기로 저장한다 (투명 테두리까지 세면 되돌릴 때마다 옆으로 7px 커진다)."""
+
+    def _placement(_h, wp) -> int:
+        rc = wp._obj.rcNormalPosition
+        rc.left, rc.top, rc.right, rc.bottom = 101, 83, 552, 434
+        return 1
+
+    mon = MonitorInfo(0, "\\\\.\\DISPLAY1", True, PixelRect(0, 0, 1920, 1032), PixelRect(0, 0, 1920, 1080))
+    with patch.object(win32_api._user32, "GetWindowPlacement", side_effect=_placement), \
+         patch.object(win32_api._user32, "GetWindowLongW", return_value=style), \
+         patch.object(win32_api._user32, "GetSystemMetricsForDpi", return_value=4):
+        rect = Win32Backend()._get_normal_rect(4321, [mon])
+
+    assert rect == PixelRect(101 + border, 83, 552 - border, 434 - border)
