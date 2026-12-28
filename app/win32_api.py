@@ -71,6 +71,8 @@ ERROR_ALREADY_EXISTS = 183
 
 MONITORINFOF_PRIMARY = 0x00000001
 VK_LBUTTON = 0x01
+VK_RBUTTON = 0x02
+SM_SWAPBUTTON = 23
 VK_SHIFT = 0x10
 VK_ESCAPE = 0x1B
 
@@ -170,6 +172,9 @@ if IS_WINDOWS:
 
     _user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
     _user32.GetAsyncKeyState.restype = ctypes.c_short
+
+    _user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+    _user32.GetSystemMetrics.restype = ctypes.c_int
 
     _user32.GetCursorPos.argtypes = [ctypes.POINTER(_POINT)]
     _user32.GetCursorPos.restype = wintypes.BOOL
@@ -476,6 +481,9 @@ def is_key_down(vk_code: int) -> bool:
     """가상 키가 현재 눌려 있는지 확인 (Shift/마우스 버튼/Esc 판별)."""
     if not IS_WINDOWS:
         return False
+    # GetAsyncKeyState 는 물리 단추를 본다. 왼손용으로 단추를 바꾼 마우스는 오른쪽 단추로 창을 끈다
+    if vk_code == VK_LBUTTON and _user32.GetSystemMetrics(SM_SWAPBUTTON):
+        vk_code = VK_RBUTTON
     return bool(_user32.GetAsyncKeyState(vk_code) & 0x8000)
 
 

@@ -189,3 +189,11 @@ def test_bring_to_front_never_attaches_to_a_hung_foreground_window(hung: int) ->
         assert Win32Backend()._safe_bring_to_front(901) is True
 
     assert attach.called is not bool(hung)
+
+
+@pytest.mark.parametrize("swapped, physical", [(0, 0x01), (1, 0x02)])
+def test_drag_button_follows_swapped_mouse_buttons(swapped: int, physical: int) -> None:
+    """마우스 단추를 왼손용으로 바꿨으면 실제로 창을 끄는 물리 단추(오른쪽)를 본다."""
+    with patch.object(win32_api._user32, "GetSystemMetrics", return_value=swapped), \
+         patch.object(win32_api._user32, "GetAsyncKeyState", side_effect=lambda vk: -32768 if vk == physical else 0):
+        assert win32_api.is_key_down(win32_api.VK_LBUTTON) is True
