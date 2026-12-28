@@ -100,6 +100,7 @@ class MagneticSnapController(QObject):
         self._rejected_hwnd: int = 0
         self._drag_cancelled: bool = False
         self._drag_start_rect: PixelRect | None = None
+        self._drag_from_maximized = False
         self._overlay_visible = False
         self._last_monitor: MonitorInfo | None = None
         self._last_zone_idx: int = -1
@@ -214,6 +215,7 @@ class MagneticSnapController(QObject):
                 return
             self._dragging_hwnd = fg
             self._drag_start_rect = target.rect
+            self._drag_from_maximized = target.show_state == "maximized"
             return
 
         rects = self._backend.get_window_rects(self._dragging_hwnd)
@@ -228,11 +230,13 @@ class MagneticSnapController(QObject):
             height_diff = abs(cur_rect.height - prev_rect.height)
             if width_diff > 2 or height_diff > 2:
                 # 맞은편 변이 고정된 실제 리사이즈만 거부; 최대화/반쪽 붙임 복원·DPI 이동은 이동으로 허용
-                if _is_resize_transition(prev_rect, cur_rect):
+                # 최대화한 창은 가장자리를 끌 수 없다. 왼쪽 위 모서리를 지킨 채 작아졌어도 끌어서 풀린 것이다
+                if not self._drag_from_maximized and _is_resize_transition(prev_rect, cur_rect):
                     self._rejected_hwnd = self._dragging_hwnd
                     self._reset_drag_state(clear_rejected=False)
                     return
                 self._drag_start_rect = cur_rect
+                self._drag_from_maximized = False
                 edge_shift = max(
                     abs(cur_rect.left - prev_rect.left),
                     abs(cur_rect.top - prev_rect.top),
