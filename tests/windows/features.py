@@ -572,6 +572,11 @@ def test_snap() -> None:
     start_app([], snap_enabled=True, snap_template_id="split_2")
     h = open_app(A)
 
+    def tap_esc() -> None:
+        wl.key(wl.VK["esc"])
+        time.sleep(0.08)  # 사람이 톡 누르는 길이. 앱은 0.04초마다 보므로 그보다 짧으면 놓칠 수 있다
+        wl.key(wl.VK["esc"], True)
+
     def once(label: str, shift: bool, esc: bool, want_snap: bool, prep=None) -> None:
         wl.move(h, l + 300, t + 200, 420, 300)
         if prep:
@@ -581,7 +586,7 @@ def test_snap() -> None:
         wl.click(x0, y0)
         time.sleep(0.7)
         e = expect(LEFT)
-        wl.drag(x0, y0, (e[0] + e[2]) // 2, (e[1] + e[3]) // 2, shift=shift, before_drop=(lambda: wl.press("esc")) if esc else None)
+        wl.drag(x0, y0, (e[0] + e[2]) // 2, (e[1] + e[3]) // 2, shift=shift, before_drop=tap_esc if esc else None)
         time.sleep(1.2)
         d = off(h, e)
         R.add(label, (d == 0) == want_snap, f"왼쪽 칸에서 {d}px, 창 {wl.visible_rect(h)}")
