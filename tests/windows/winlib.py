@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import functools
 import json
 import os
 import subprocess
@@ -219,6 +220,7 @@ class _PI(ctypes.Structure):
     _fields_ = [("hProcess", w.HANDLE), ("hThread", w.HANDLE), ("pid", w.DWORD), ("tid", w.DWORD)]
 
 
+@functools.cache
 def _user_token() -> w.HANDLE:
     """보통 사용자 권한(관리자 그룹 꺼짐, 중간 무결성) 토큰. 러너 계정은 관리자라 앱을 평소처럼 켜려면 낮춰야 한다."""
 
@@ -252,6 +254,7 @@ def start(cmd: list[str], env: dict[str, str] | None = None, cwd: str | None = N
     if not adv.CreateProcessAsUserW(tok, None, line, None, None, False, 0x400, block, cwd, ctypes.byref(si),
                                     ctypes.byref(pi)):
         raise ctypes.WinError(ctypes.get_last_error())
+    k32.CloseHandle(w.HANDLE(pi.hThread))
     return Proc(pi.hProcess, pi.pid)
 
 

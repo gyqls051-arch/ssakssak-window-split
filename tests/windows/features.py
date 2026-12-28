@@ -23,6 +23,7 @@ CMD = sys.argv[1:]
 TMP = wl.scratch()
 APPS = TMP / "시험 앱"
 APPDATA = TMP / "설정 폴더"
+TRACE = TMP / "trace.txt"
 CONFIG = APPDATA / "SsakKimchi" / "WindowSplit" / "config.json"
 R = wl.Report()
 app: wl.Proc | None = None
@@ -70,20 +71,26 @@ def slot(n: int, rules: list[dict], **extra) -> dict:
     return dict({"slot_id": n, "name": f"작업 {n}", "layouts_by_topology": {"1모니터": rules}}, **extra)
 
 
-def start_app(slots=None, show: bool = False, keep: bool = False, **cfg) -> None:
+def start_app(slots=None, show: bool = False, keep: bool = False, admin: bool = False, **cfg) -> None:
     global app
     stop_app()
     if not keep:
         data = {"schema_version": 1, "promo_mode": "off", "close_to_tray_noticed": True, "slots": slots or []}
         data.update(cfg)
         wl.write_json(CONFIG, data)
-    app = wl.start(CMD + ([] if show else ["--minimized"]), {"APPDATA": str(APPDATA)}, str(TMP))
+    app = wl.start(CMD + ([] if show else ["--minimized"]), {"APPDATA": str(APPDATA), "WS_TRACE": str(TRACE)}, str(TMP), admin)
     # 단축키가 등록되면(=우리가 같은 조합을 못 잡으면) 준비된 것이다
     free_first = cfg.get("popup_hotkey", "Ctrl+Alt+Space") == ""
     ready = wl.wait(lambda: free_first or not can_register(0x3, 0x20), 25, 0.2)
     time.sleep(1.0)
     if not ready or not app.alive():
         raise RuntimeError(f"앱이 준비되지 않음 alive={app.alive()} code={app.exit_code():#x} windows={app_windows()}")
+
+
+def where_stuck() -> None:
+    """추적용으로 켠 앱이면(traced_main.py) 마지막으로 적힌 스레드 자리를 보여 준다."""
+    if TRACE.exists():
+        print("TRACE", TRACE.read_text("utf-8", "replace")[-3500:], flush=True)
 
 
 def stop_app() -> None:
@@ -271,7 +278,7 @@ def test_switching() -> None:
 
 
 def test_odd_windows() -> None:
-    big = wl.build_test_app(APPS, "큰최소창", title="큰최소창", minw=620, minh=420, w=640, h=440)
+    big = wl.build_test_app(APPS, "큰최소창", title="큰최소창", minw=900, minh=420, w=900, h=440)
     flag = TMP / "hang.flag"
     hang = wl.build_test_app(APPS, "멈추는앱", title="멈추는앱", hangflag=str(flag), x=333, y=222)
     third = TEMPLATES["split_3"]
@@ -302,6 +309,9 @@ def test_odd_windows() -> None:
           f"{took:.1f}초, 나머지 창 {worst}px 차이, 안내 {text}")
     if dlg:
         wl.close(dlg)
+    else:
+        print("앞 창", wl.title(wl.fg()), "앱 창", app_windows(), flush=True)
+        where_stuck()
     flag.unlink()
     wl.wait(lambda: not wl.u32.IsHungAppWindow(wl.w.HWND(h)), 5)
     time.sleep(0.5)
@@ -325,6 +335,8 @@ def test_hung_foreground() -> None:
     pairs = [(a, expect(LEFT)), (b, expect(RIGHT))]
     wl.wait(lambda: all(off(x, y) == 0 for x, y in pairs), 15)
     took = time.monotonic() - t0
+    if took > 5:
+        where_stuck()
     R.add("맨 앞 창이 멈춰 있어도 전환됨", took < 5 and off(a, expect(LEFT)) == 0, f"맨 앞 {front!r}, {took:.1f}초")
     flag.unlink()
 
@@ -399,10 +411,14 @@ def test_launch() -> None:
     go(1)
     ask = wl.wait(lambda: app_window("앱을 켤까요?"), 4)
     if ask:
-        wl.click_item(app.pid, "앱 켜기")
+        time.sleep(0.5)
+        items = [i for i in wl.ui_items(app.pid) if i[0] == "Button"]
+        hit = wl.click_item(app.pid, "앱 켜기")
+        time.sleep(1)
+        after = app_windows()
         hs = wl.wait(lambda: (lambda f: f if all(f) else None)([wl.find(A.stem), wl.find(B.stem)]), 10)
         worst = settled(list(zip(hs, (expect(LEFT), expect(RIGHT))))) if hs else -1
-        R.add("앱이 모두 꺼져 있으면 켤지 묻고 놓음", worst == 0, f"{worst}px 차이")
+        R.add("앱이 모두 꺼져 있으면 켤지 묻고 놓음", worst == 0, f"{worst}px 차이, 눌림 {hit}, 단추 {items}, 누른 뒤 {after}")
     else:
         R.add("앱이 모두 꺼져 있으면 켤지 묻고 놓음", False, f"묻는 창 없음, 앱 창 {app_windows()}")
 
@@ -461,6 +477,7 @@ def test_snap() -> None:
     zones_of = dict(TEMPLATES, my=[tuple(z["rect"].values()) for z in custom["zones"]])
     l, t, r, b = wl.work_area()
     overlay: list = []
+    runs: list = []
 
     def grab(h: int) -> tuple[int, int]:
         v = wl.visible_rect(h)
@@ -469,8 +486,22 @@ def test_snap() -> None:
     def look() -> None:
         overlay[:] = [wl.visible_rect(x) for x in wl.windows() if wl.pid_of(x) == app.pid]
 
-    for name, zones in zones_of.items():
-        start_app([], snap_enabled=True, snap_template_id=name, custom_snap_templates=[custom])
+    out = TMP / "keys.txt"
+    h = open_app(A)
+    wl.move(h, l + 600, t + 300, 420, 300)
+    x0, y0 = grab(h)
+    wl.click(x0, y0)
+    wl.start([sys.executable, str(Path(__file__).with_name("key_probe.py")), str(out)])
+    time.sleep(1)
+    wl.drag(x0, y0, x0 + 200, y0 + 100, shift=True)
+    time.sleep(5)
+    print("KEYS 보통 권한에서 본 (시각, 왼쪽 단추, Shift, 앞 창):", out.read_text() if out.exists() else "없음", "창", h, flush=True)
+    close_opened()
+
+    for name, zones in [("split_2", TEMPLATES["split_2"]), *zones_of.items()]:
+        admin = not runs  # 권한 차이로 키가 안 보이는 환경을 가려내려고 첫 번째만 관리자로 켠다
+        runs.append(name)
+        start_app([], admin=admin, snap_enabled=True, snap_template_id=name, custom_snap_templates=[custom])
         h = open_app(A)
         out = []
         for z in zones:
@@ -484,7 +515,7 @@ def test_snap() -> None:
             wl.drag(x0, y0, (e[0] + e[2]) // 2 + 7, (e[1] + e[3]) // 2 + 9, shift=True, before_drop=look)
             out.append(settled([(h, e)], 0, 3))
         shown = any(o[2] - o[0] >= (r - l) * 0.9 for o in overlay)
-        R.add(f"자석 스냅 {name}: {len(zones)}칸", max(out) == 0 and shown, f"칸마다 벗어난 px {out}, 칸 안내 화면 {overlay[:2]}")
+        R.add(f"자석 스냅 {name}: {len(zones)}칸{' (앱을 관리자로)' if admin else ''}", max(out) == 0 and shown, f"칸마다 벗어난 px {out}, 칸 안내 화면 {overlay[:2]}")
         close_opened()
 
     start_app([], snap_enabled=True, snap_template_id="split_2")
@@ -541,12 +572,21 @@ def test_pad() -> None:
         R.add(f"패드 {n}번 단추를 누르면 전환됨", worst == 0, f"{worst}px 차이")
 
     def resize(cx: int, cy: int) -> tuple:
+        # 모서리는 둥글어 비어 있으므로 오른쪽 변과 아래 변을 차례로 끈다
         v = wl.window_rect(pad)
-        wl.drag(v[2] - 3, v[3] - 3, v[0] + cx - 3, v[1] + cy - 3)
+        wl.drag(v[2] - 3, (v[1] + v[3]) // 2, v[0] + cx - 3, (v[1] + v[3]) // 2)
+        time.sleep(0.4)
+        v = wl.window_rect(pad)
+        wl.drag((v[0] + v[2]) // 2, v[3] - 3, (v[0] + v[2]) // 2, v[1] + cy - 3)
         time.sleep(0.6)
         v = wl.window_rect(pad)
         return v[2] - v[0], v[3] - v[1]
 
+    v = wl.window_rect(pad)
+    wl.drag(v[2] - 8, v[3] - 8, v[2] + 60, v[3] + 40)
+    time.sleep(0.5)
+    n = wl.window_rect(pad)
+    R.add("패드의 둥근 모서리를 끌면 대각선으로 커짐", n[:2] == v[:2] and n[2] > v[2] + 40 and n[3] > v[3] + 20, f"{v} → {n}")
     size = resize(600, 110)
     got = keys()
     R.add("옆으로 길게 줄이면 한 줄이 됨", len(got) == 9 and len({q[1] for _, q in got}) == 1, f"크기 {size}, 단추 {len(got)}개, 줄 {len({q[1] for _, q in got})}")
