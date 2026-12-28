@@ -101,8 +101,10 @@ jobs:
           python scripts/make_keep_list.py
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /Q installer.iss
           if ($LASTEXITCODE -ne 0) { throw 'ISCC failed' }
-      - name: Install, start, reinstall, uninstall
-        run: python tests/windows/install_check.py dist/SsakKimchiWindowSplit-Setup.exe
+      - name: Download the published installer to upgrade from
+        run: Invoke-WebRequest "https://github.com/${{ github.repository }}/releases/latest/download/SsakKimchiWindowSplit-Setup.exe" -OutFile dist/published.exe
+      - name: Install, start, reinstall, uninstall, upgrade
+        run: python tests/windows/install_check.py dist/SsakKimchiWindowSplit-Setup.exe dist/published.exe
       - name: Check features of the installed app with real windows
         if: ${{ !cancelled() }}
         run: python tests/windows/features.py "$env:LOCALAPPDATA\$env:EXE"

@@ -1,6 +1,8 @@
 """설치 프로그램 점검: 조용히 설치 → 켜기 20초 → 끄기 → 다시 켜기 → 덮어 설치 → 제거 → 다시 설치.
 
-    python tests/windows/install_check.py <Setup.exe>
+    python tests/windows/install_check.py <Setup.exe> [예전 Setup.exe]
+
+예전 설치 파일을 주면 그 위에 새 버전을 덮어 설치하고 제거까지 해 본다.
 """
 
 from __future__ import annotations
@@ -36,9 +38,9 @@ def run(cmd: list[str], sec: int = 240) -> tuple[bool, int, str]:
     return done, code, note
 
 
-def install(label: str) -> None:
+def install(label: str, setup: Path = SETUP) -> None:
     log = TMP / f"{label}.log"
-    done, code, note = run([str(SETUP), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", f"/LOG={log}"])
+    done, code, note = run([str(setup), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", f"/LOG={log}"])
     files = sum(1 for f in HOME.rglob("*") if f.is_file()) if HOME.exists() else 0
     R.add(label, done and code == 0 and EXE.exists(), f"종료 코드 {code}, 파일 {files}개 {note}")
     if code or not done:
@@ -84,6 +86,22 @@ def uninstall_entry() -> tuple[str, str]:
     return "", ""
 
 
+def uninstall(label: str, settings: bool = True) -> None:
+    command = uninstall_entry()[1]
+    log = TMP / "uninstall.log"
+    done, code, note = run([command.strip('"'), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", f"/LOG={log}"], 120)
+    wl.wait(lambda: not EXE.exists(), 20)
+    t0 = time.monotonic()
+    wl.wait(lambda: not list(HOME.glob("unins*")), 30, 0.1)  # 제거 프로그램은 자기 파일을 맨 나중에 지운다
+    tail = time.monotonic() - t0
+    left = [str(f.relative_to(HOME)) for f in HOME.rglob("*") if f.is_file()] if HOME.exists() else []
+    R.add(label, done and code == 0 and not EXE.exists() and not uninstall_entry()[1],
+          f"코드 {code}, 남은 파일 {len(left)}개 {left[:8]} (제거 프로그램 파일은 {tail:.1f}초 뒤), 설정 파일은 남음 {settings} {note}")
+    if left:
+        text = log.read_text("utf-8-sig", "replace") if log.exists() else "로그 없음"
+        print("UNINSTALL LOG", text[:2500], "\n...\n", text[-2500:], flush=True)
+
+
 def main() -> int:
     wl.set_resolution(1920, 1080)
     print("ENV", wl.environment_line(), "SETUP", SETUP, SETUP.stat().st_size, flush=True)
@@ -99,20 +117,18 @@ def main() -> int:
     version, command = uninstall_entry()
     R.add("프로그램 목록에 등록", bool(command), f"버전 {version}")
     launch("덮어 설치 뒤 켜기")
-    log = TMP / "uninstall.log"
-    done, code, note = run([command.strip('"'), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", f"/LOG={log}"], 120)
-    wl.wait(lambda: not EXE.exists(), 20)
-    t0 = time.monotonic()
-    wl.wait(lambda: not list(HOME.glob("unins*")), 30, 0.1)  # 제거 프로그램은 자기 파일을 맨 나중에 지운다
-    tail = time.monotonic() - t0
-    left = [str(f.relative_to(HOME)) for f in HOME.rglob("*") if f.is_file()] if HOME.exists() else []
-    R.add("제거", done and code == 0 and not EXE.exists() and not uninstall_entry()[1],
-          f"코드 {code}, 남은 파일 {len(left)}개 {left[:8]} (제거 프로그램 파일은 {tail:.1f}초 뒤), 설정 파일은 남음 {conf.exists() and bool(kept)} {note}")
-    if left:
-        text = log.read_text("utf-8-sig", "replace") if log.exists() else "로그 없음"
-        print("UNINSTALL LOG", text[:2500], "\n...\n", text[-2500:], flush=True)
+    uninstall("제거", conf.exists() and bool(kept))
     install("제거 뒤 다시 설치")
     launch("다시 설치한 앱 켜기")
+    if len(sys.argv) > 2 and EXE.exists():
+        uninstall("다시 제거")
+        install("예전 버전 설치", Path(sys.argv[2]).resolve())
+        records()
+        install("예전 버전 위에 새 버전 설치")
+        records()
+        launch("올린 앱 켜기")
+        uninstall("올린 뒤 제거")
+        install("올린 뒤 제거하고 다시 설치")
     return R.finish()
 
 
