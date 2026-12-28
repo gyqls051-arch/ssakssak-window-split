@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 from pathlib import Path
 from unittest.mock import patch
@@ -104,6 +105,30 @@ def test_layout_key_with_odd_digits_does_not_crash() -> None:
     slot = AppConfig().get_slot(1)
     slot.set_rules_for_topology("²모니터", [WindowRule("메모장", "notepad.exe")])
     assert slot.active_rule_count("2모니터") == 1
+
+
+@pytest.mark.parametrize("busy_times, saved", [(2, True), (99, False)])
+def test_save_waits_out_a_short_lock_but_reports_a_lasting_one(tmp_path: Path, busy_times: int, saved: bool) -> None:
+    """백신이 설정 파일을 잠깐 잡고 있으면 다시 해서 저장하고, 계속 잠겨 있으면 원본을 두고 오류를 알린다."""
+    cfg_path = tmp_path / "config.json"
+    save_config(AppConfig(theme="light"), cfg_path)
+    real_replace, calls = os.replace, []
+
+    def _replace(src, dst) -> None:
+        calls.append(src)
+        if len(calls) <= busy_times:
+            raise PermissionError(13, "in use")
+        real_replace(src, dst)
+
+    with patch("app.storage.os.replace", _replace), patch("app.storage.time.sleep"):
+        if saved:
+            save_config(AppConfig(theme="dark"), cfg_path)
+        else:
+            with pytest.raises(PermissionError):
+                save_config(AppConfig(theme="dark"), cfg_path)
+
+    assert load_config(cfg_path).config.theme == ("dark" if saved else "light")
+    assert [p.name for p in tmp_path.iterdir()] == ["config.json"]
 
 
 def test_corrupt_config_creates_bak_and_recovers(tmp_path: Path) -> None:

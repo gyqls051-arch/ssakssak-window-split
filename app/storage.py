@@ -351,7 +351,14 @@ def save_config(config: AppConfig, config_path: Path | None = None) -> Path:
             fh.write(payload)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp_path, path)
+        for wait in (0.05, 0.1, None):
+            try:
+                os.replace(tmp_path, path)
+                break
+            except PermissionError:  # 백신·동기화 프로그램이 잠깐 열어 둔 경우. 읽을 때처럼 조금 기다려 다시 한다
+                if wait is None:
+                    raise
+                time.sleep(wait)
     except Exception:
         try:
             tmp_path.unlink(missing_ok=True)
