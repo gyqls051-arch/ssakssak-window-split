@@ -399,6 +399,13 @@ def test_auto_place_m15_rules_empty_tray_hide_owned_dialog_and_pause() -> None:
     assert watcher.poll_once() == 1
     assert backend.moved == [20]
 
+    # 2-1) 그 앱이 켜져 있는 동안 새로 연 창(22)은 옮기지 않음
+    w22 = _win(22, "Code.exe", "Second VS Code")
+    backend.windows.append(w22)
+    backend.alive_hwnds.add(22)
+    assert watcher.poll_once() == 0
+    assert backend.moved == [20]
+
     # 3) 트레이 숨김/가상 데스크톱 전환 시뮬레이션(enumerate에서 빠졌지만 IsWindow는 True) -> 복귀해도 재이동 금지
     backend.windows = [w for w in backend.windows if w.hwnd != 20]
     assert watcher.poll_once() == 0
@@ -423,3 +430,11 @@ def test_auto_place_m15_rules_empty_tray_hide_owned_dialog_and_pause() -> None:
     watcher.set_paused(False)
     assert watcher.poll_once() == 0
     assert backend.moved == [20]
+
+    # 6) 자리를 잡아 준 뒤 띄운 창이 모두 닫히고 다시 열리면 한 번 더 놓음
+    backend.windows = [w for w in backend.windows if w.hwnd not in (20, 21, 22)]
+    backend.alive_hwnds -= {20, 21, 22}
+    backend.windows.append(_win(40, "Code.exe", "Reopened"))
+    backend.alive_hwnds.add(40)
+    assert watcher.poll_once() == 1
+    assert backend.moved == [20, 40]
