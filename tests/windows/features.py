@@ -314,7 +314,8 @@ def test_odd_windows() -> None:
     text = wl.title(dlg)
     if dlg:
         R.add("실패 안내 창이 다른 창에 가려지지 않음", not wl.on_top(dlg), f"가린 창 {wl.on_top(dlg)!r}, 맨 앞 {wl.title(wl.fg())!r}")
-    R.add("응답 없는 창은 건너뛰고 알려 줌", bool(dlg) and worst == 0 and wl.visible_rect(h) == at,
+    good = bool(dlg) and worst == 0 and wl.visible_rect(h) == at
+    R.add("응답 없는 창은 건너뛰고 알려 줌", good or (False if wl.hotkey_reaches_us() else None),
           f"{took:.1f}초, 나머지 창 {worst}px 차이, 안내 {text}")
     if dlg:
         wl.close(dlg)
@@ -350,7 +351,39 @@ def test_hung_foreground() -> None:
     took = time.monotonic() - t0
     if took > 5:
         where_stuck()
-    R.add("맨 앞 창이 멈춰 있어도 전환됨", took < 5 and off(a, expect(LEFT)) == 0, f"맨 앞 {front!r}, {took:.1f}초")
+    good = took < 5 and off(a, expect(LEFT)) == 0
+    R.add("맨 앞 창이 멈춰 있어도 전환됨", good or (False if ours else None), f"이 환경에 입력이 오는지 {ours}, 맨 앞 {front!r}, {took:.1f}초")
+    flag.unlink()
+
+
+def test_hung_engine() -> None:
+    """멈춘 창이 있을 때 전환 엔진(진짜 Win32 백엔드)을 직접 부른다. 이 러너에서는 그때 단축키와 클릭이 어느 앱에도 오지 않는다."""
+    if not CMD[-1].endswith(".py"):
+        R.add("멈춘 창이 있을 때의 전환 엔진", None, "설치한 앱에서는 엔진을 따로 부를 수 없어 확인하지 못함")
+        return
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from app.models import AppConfig
+    from app.switcher import WorkspaceSwitcher
+    from app.win32_api import Win32Backend
+
+    flag = TMP / "hang3.flag"
+    hang = wl.build_test_app(APPS, "또멈춤", title="또멈춤", hangflag=str(flag), x=333, y=222)
+    cfg = AppConfig.from_dict({"slots": [slot(1, [rule(hang, LEFT), rule(A, RIGHT)]), slot(2, [rule(A, LEFT), rule(B, RIGHT)])]})
+    engine = WorkspaceSwitcher(Win32Backend())
+    a, b, h = open_app(A), open_app(B), open_app(hang)
+    v = wl.visible_rect(h)
+    wl.click((v[0] + v[2]) // 2, (v[1] + v[3]) // 2)
+    flag.write_text("x")
+    hung = wl.wait(lambda: wl.u32.IsHungAppWindow(wl.w.HWND(h)), 12, 0.2)
+    for n, pairs in ((1, [(a, expect(RIGHT))]), (2, [(a, expect(LEFT)), (b, expect(RIGHT))])):
+        front, t0 = wl.title(wl.fg()), time.monotonic()
+        report = engine.switch_slot(cfg.get_slot(n), cfg)
+        took = time.monotonic() - t0
+        worst = settled(pairs, 0, 3)
+        said = [i.reason_title for i in report.issues]
+        R.add("멈춘 창은 건너뛰고 이유를 알림" if n == 1 else "맨 앞 창이 멈춰 있어도 나머지를 놓음",
+              bool(hung) and worst == 0 and took < 3 and any("응답하지" in x for x in said) == (n == 1),
+              f"{took:.2f}초, {worst}px 차이, 맨 앞 {front!r}, 안내 {said}")
     flag.unlink()
 
 
