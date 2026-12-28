@@ -83,7 +83,7 @@ def start_app(slots=None, show: bool = False, keep: bool = False, **cfg) -> None
     ready = wl.wait(lambda: free_first or not can_register(0x3, 0x20), 25, 0.2)
     time.sleep(1.0)
     if not ready or not app.alive():
-        raise RuntimeError(f"앱이 준비되지 않음 alive={app.alive()} windows={app_windows()}")
+        raise RuntimeError(f"앱이 준비되지 않음 alive={app.alive()} code={app.exit_code():#x} windows={app_windows()}")
 
 
 def stop_app() -> None:
@@ -114,7 +114,7 @@ def open_app(exe: Path, *args: str, title: str = "", admin: bool = False, timeou
     opened.append(p)
     h = wl.wait(lambda: wl.find(title or exe.stem, p.pid), timeout)
     if not h:
-        raise RuntimeError(f"시험 창이 열리지 않음: {exe.name}")
+        raise RuntimeError(f"시험 창이 열리지 않음: {exe.name} alive={p.alive()} code={p.exit_code():#x}")
     time.sleep(0.25)
     return h
 

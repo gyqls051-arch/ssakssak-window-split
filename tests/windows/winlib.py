@@ -333,7 +333,10 @@ def environment_line() -> str:
 
 
 def scratch() -> Path:
-    return Path(tempfile.mkdtemp(prefix="ws_check_"))
+    # mkdtemp 는 관리자만 여는 폴더를 만들어, 보통 권한으로 켠 앱이 쓰지 못한다
+    folder = Path(tempfile.gettempdir()) / f"ws_check_{os.getpid()}"
+    os.mkdir(folder)
+    return folder
 
 
 def write_json(path: Path, data: dict) -> None:
