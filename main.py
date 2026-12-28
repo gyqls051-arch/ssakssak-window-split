@@ -595,7 +595,9 @@ class SsakWindowSplitController(QObject):
                 names = ", ".join(dict.fromkeys(report.skipped_labels))
                 summary += f" — {names}: 설정의 앱별 배치에서 놓을 창을 골라 주세요."
             else:
-                summary += f" — {first.reason_title}"
+                # 오류창 없이 이 알림만 뜨므로 원인과 해결법도 여기서 말한다
+                detail = " ".join(text.strip() for text in (first.cause, first.action_hint) if text.strip())
+                summary += f" — {first.reason_title}. {detail}".rstrip()
             if len(report.issues) > max(1, report.skipped_ambiguous_count):
                 summary += f" 외 {len(report.issues) - max(1, report.skipped_ambiguous_count)}건"
         self._notify_toast(summary, is_warning=report.has_issues or report.cancelled)
