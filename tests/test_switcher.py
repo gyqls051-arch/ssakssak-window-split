@@ -491,3 +491,33 @@ def test_overwrite_keeps_launch_and_title_settings_of_same_app() -> None:
     assert (report.launch_policy, report.pinned) == (LAUNCH_POLICY_RUNNING_ONLY, True)
     assert (fresh.launch_policy, fresh.title_contains, fresh.pinned) == ("inherit", "", False)
     assert (chrome.launch_policy, chrome.title_contains) == ("inherit", "")
+
+
+def test_closed_apps_are_offered_and_launched_only_when_asked(tmp_path: Path) -> None:
+    """재부팅 뒤처럼 모두 꺼져 있으면 켤 수 있는 앱을 알려 주고, 켜겠다고 답했을 때만 켠다."""
+    app_exe = tmp_path / "Memo.exe"
+    app_exe.write_bytes(b"MZ")
+    slot = WorkspaceSlot(slot_id=1, name="아침")
+    slot.set_rules_for_topology(
+        "1모니터",
+        [
+            WindowRule("메모", "Memo.exe", exe_path=str(app_exe)),
+            WindowRule("메일", "Mail.exe", exe_path=str(app_exe), launch_policy=LAUNCH_POLICY_RUNNING_ONLY),
+        ],
+    )
+    backend, launched, clock = _MockBackend([]), [], [0.0]
+
+    def _popen(cmd, **_kw):
+        launched.append(cmd)
+        backend.windows = [_live(50, "Memo.exe", "메모")]
+        return object()
+
+    def _tick(sec: float) -> None:
+        clock[0] += sec
+
+    sw = WorkspaceSwitcher(backend, popen_factory=_popen, sleep_fn=_tick, monotonic_fn=lambda: clock[0],
+                           is_elevated_fn=lambda: False)
+    report = sw.switch_slot(slot, AppConfig())
+    assert (report.moved_count, report.launchable_labels, launched) == (0, ["메모"], [])
+    report = sw.switch_slot(slot, AppConfig(), launch_closed=True)
+    assert launched == [[str(app_exe)]] and report.moved_count == 1 and report.skipped_closed_count == 1

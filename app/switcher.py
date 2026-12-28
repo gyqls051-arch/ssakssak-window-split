@@ -72,6 +72,7 @@ class SwitchReport:
     minimized_others_count: int = 0
     monitor_fallback_count: int = 0
     skipped_ambiguous_count: int = 0
+    launchable_labels: list[str] = field(default_factory=list)  # 꺼져 있어 건너뛰었지만 물어보고 켤 수 있는 앱
     skipped_labels: list[str] = field(default_factory=list)  # 어느 창인지 몰라 건너뛴 앱
     cancelled: bool = False
     issues: list[SwitchIssue] = field(default_factory=list)
@@ -460,8 +461,12 @@ class WorkspaceSwitcher:
         config: AppConfig,
         progress_cb: Callable[[int, str], None] | None = None,
         is_cancelled: Callable[[], bool] | None = None,
+        launch_closed: bool = False,
     ) -> SwitchReport:
-        """슬롯 규칙을 적용한다. (워커 스레드 또는 동기 테스트에서 호출)"""
+        """슬롯 규칙을 적용한다. (워커 스레드 또는 동기 테스트에서 호출)
+
+        launch_closed: 사용자가 이번만 꺼진 앱도 켜겠다고 답했다. 앱별로 '켜진 것만'을 고른 앱은 그대로 켜지 않는다.
+        """
         monitors = self._backend.enumerate_monitors()
         topo = topology_key(monitors)
         rules = [r for r in slot.rules_for_topology(topo) if r.enabled]
@@ -523,13 +528,22 @@ class WorkspaceSwitcher:
         # 2단계: 꺼져 있는 앱 처리 (전역 기본값 + 앱별 개별 정책)
         pending_launch: list[WindowRule] = []
         for rule in unmatched:
-            policy = rule.resolved_launch_policy(config.global_launch_policy)
+            policy = rule.resolved_launch_policy(
+                LAUNCH_POLICY_AUTO_LAUNCH if launch_closed else config.global_launch_policy
+            )
             # 방금 건너뛴 앱은 이미 켜져 있다. 또 켜면 모르는 창만 하나 더 생긴다
             skipped = any(_is_same_app(rule, other) for other, _windows in found.ambiguous)
             if not skipped and policy == LAUNCH_POLICY_AUTO_LAUNCH:
                 pending_launch.append(rule)
             else:
                 report.skipped_closed_count += 1
+                if (
+                    not skipped
+                    and (rule.exe_path or rule.aumid)
+                    and rule.resolved_launch_policy(LAUNCH_POLICY_AUTO_LAUNCH) == LAUNCH_POLICY_AUTO_LAUNCH
+                    and rule.app_label not in report.launchable_labels
+                ):
+                    report.launchable_labels.append(rule.app_label)
                 completed += 1
 
         if pending_launch:
@@ -712,8 +726,10 @@ class SwitchWorker(QThread):
         switcher: WorkspaceSwitcher,
         slot: WorkspaceSlot,
         config: AppConfig,
+        launch_closed: bool = False,
     ) -> None:
         super().__init__()
+        self._launch_closed = launch_closed
         self._switcher = switcher
         self._slot = slot
         self._config = config
@@ -729,6 +745,7 @@ class SwitchWorker(QThread):
                 config=self._config,
                 progress_cb=lambda pct, text: self.progress_changed.emit(pct, text),
                 is_cancelled=lambda: self._cancel_flag,
+                launch_closed=self._launch_closed,
             )
         except Exception as exc:
             report = SwitchReport(
