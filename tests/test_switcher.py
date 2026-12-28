@@ -563,3 +563,43 @@ def test_launched_app_that_hangs_while_loading_is_placed_once_it_responds(tmp_pa
     assert backend.moved == []
     assert len(report.issues) == 1
     assert "응답하지 않아" in report.issues[0].reason_title
+
+
+def test_unreachable_exe_does_not_stop_the_other_apps_from_starting(tmp_path: Path) -> None:
+    """권한 없는 폴더나 끊긴 드라이브에 있는 앱 하나 때문에 전환 전체가 오류로 끝나지 않고, 나머지 앱은 켜서 놓는다."""
+    paths = {name: tmp_path / f"{name}.exe" for name in ("Lost", "Good")}
+    for path in paths.values():
+        path.write_bytes(b"MZ")
+    slot = WorkspaceSlot(1, "업무")
+    slot.set_rules_for_topology(
+        "1모니터",
+        [
+            WindowRule(name, f"{name}.exe", exe_path=str(path), launch_policy=LAUNCH_POLICY_AUTO_LAUNCH)
+            for name, path in paths.items()
+        ],
+    )
+    backend = _MockBackend([])
+    clock = [0.0]
+    real_is_file = Path.is_file
+
+    def _is_file(self: Path, *args, **kwargs) -> bool:
+        if self.name == "Lost.exe":
+            raise PermissionError(13, "access denied")
+        return real_is_file(self, *args, **kwargs)
+
+    def _popen(cmd, **_kw):
+        backend.windows.append(_live(80, Path(cmd[0]).name, "Good"))
+        return object()
+
+    switcher = WorkspaceSwitcher(
+        backend,
+        popen_factory=_popen,
+        sleep_fn=lambda dt: clock.__setitem__(0, clock[0] + dt),
+        monotonic_fn=lambda: clock[0],
+        is_elevated_fn=lambda: False,
+    )
+    with patch.object(Path, "is_file", _is_file):
+        report = switcher.switch_slot(slot, AppConfig())
+
+    assert [m[0] for m in backend.moved] == [80]
+    assert [issue.app_label for issue in report.issues] == ["Lost"]

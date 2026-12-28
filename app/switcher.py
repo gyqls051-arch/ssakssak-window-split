@@ -36,7 +36,7 @@ from app.monitor import (
     resolve_target_monitor,
     topology_key,
 )
-from app.storage import validate_aumid, validate_executable_path
+from app.storage import is_existing_file, validate_aumid, validate_executable_path
 from app.win32_api import (
     WindowBackend,
     WindowOpResult,
@@ -252,7 +252,7 @@ def safe_launch_executable(
 
     use_aumid = False
     if cleaned_aumid and validate_aumid(cleaned_aumid):
-        if not cleaned_exe or _is_windowsapps_path(cleaned_exe) or not Path(cleaned_exe).is_file():
+        if not cleaned_exe or _is_windowsapps_path(cleaned_exe) or not is_existing_file(Path(cleaned_exe)):
             use_aumid = True
 
     if use_aumid:

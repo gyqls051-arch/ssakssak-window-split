@@ -86,6 +86,14 @@ def validate_aumid(aumid: object) -> bool:
     return bool(_AUMID_RE.match(raw))
 
 
+def is_existing_file(path: Path) -> bool:
+    """읽을 수 있는 파일인지. 끊긴 네트워크 드라이브나 권한 없는 폴더는 예외 대신 '없음'으로 본다."""
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
 def validate_executable_path(exe_path: str) -> tuple[bool, str]:
     """자동 실행할 exe_path의 실존 여부, 확장자(.exe), 경로 안전성(UNC/\\\\?\\ 차단)을 검증한다."""
     if not exe_path or not isinstance(exe_path, str):
@@ -116,7 +124,7 @@ def validate_executable_path(exe_path: str) -> tuple[bool, str]:
     if p.suffix.lower() not in ALLOWED_EXE_EXTENSIONS:
         return False, "보안을 위해 .exe 실행 파일만 자동 실행할 수 있습니다."
 
-    if not p.is_file():
+    if not is_existing_file(p):
         return False, f"실행 파일을 찾을 수 없습니다: {p.name}"
 
     return True, ""
