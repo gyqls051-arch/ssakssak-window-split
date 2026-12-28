@@ -619,7 +619,13 @@ class SsakWindowSplitController(QObject):
                 parent=self._settings if self._settings_visible() else None,
             )
             err_dlg.retry_requested.connect(lambda sid=report.slot_id: self.switch_slot(sid))
+            self._keep_in_sight(err_dlg)
             err_dlg.exec()
+
+    @staticmethod
+    def _keep_in_sight(dlg: QDialog) -> None:
+        """단축키로 전환했으면 앞에 있는 창은 다른 앱이다. 물어보는 창이 그 뒤에 숨지 않게 늘 위에 띄운다."""
+        dlg.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
 
     def _ask_launch_closed(self, report: SwitchReport) -> bool:
         """놓을 창이 하나도 없을 때 꺼진 앱을 켤지 묻는다."""
@@ -639,6 +645,7 @@ class SsakWindowSplitController(QObject):
             theme=self._theme,
             parent=self._settings if self._settings_visible() else None,
         )
+        self._keep_in_sight(dlg)
         self._active_modal = dlg
         self._pad.set_modal_child_open(True)
         try:
