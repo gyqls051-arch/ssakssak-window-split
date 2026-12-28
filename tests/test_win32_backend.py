@@ -173,3 +173,19 @@ def test_restore_of_admin_window_reports_denied_at_once(iconic: int, zoomed: int
     assert res.ok is False
     assert res.access_denied is True
     sleep.assert_not_called()
+
+
+@pytest.mark.parametrize("hung", [0, 1])
+def test_bring_to_front_never_attaches_to_a_hung_foreground_window(hung: int) -> None:
+    """맨 앞 창이 응답 없음이면 그 스레드에 입력을 묶지 않는다 (묶으면 전환이 함께 멈춘다)."""
+    attach = MagicMock(return_value=1)
+    with patch.object(win32_api._user32, "GetForegroundWindow", return_value=900), \
+         patch.object(win32_api._user32, "GetWindowThreadProcessId", return_value=77), \
+         patch.object(win32_api._kernel32, "GetCurrentThreadId", return_value=5), \
+         patch.object(win32_api._user32, "IsHungAppWindow", return_value=hung), \
+         patch.object(win32_api._user32, "AttachThreadInput", attach), \
+         patch.object(win32_api._user32, "BringWindowToTop", return_value=1), \
+         patch.object(win32_api._user32, "SetForegroundWindow", return_value=1):
+        assert Win32Backend()._safe_bring_to_front(901) is True
+
+    assert attach.called is not bool(hung)

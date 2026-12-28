@@ -865,7 +865,8 @@ class Win32Backend:
             fg_tid = _user32.GetWindowThreadProcessId(fg, None) if fg else 0
             cur_tid = _kernel32.GetCurrentThreadId()
             attached = False
-            if fg_tid and fg_tid != cur_tid:
+            # 응답 없는 창의 스레드에 입력을 묶으면 이 스레드도 그 창이 풀릴 때까지 같이 멈춘다
+            if fg_tid and fg_tid != cur_tid and not _user32.IsHungAppWindow(fg):
                 attached = bool(_user32.AttachThreadInput(cur_tid, fg_tid, True))
             try:
                 _user32.BringWindowToTop(h)
