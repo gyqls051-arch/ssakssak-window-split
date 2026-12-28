@@ -69,6 +69,9 @@ Name: "desktopicon"; Description: "바탕 화면에 바로 가기 만들기"; Gr
 #endif
 ; 설치 폴더에서 실행 중인 파일을 미리 지우지 않는다. keep-list.txt 는 빌드 결과 점검용이며,
 ; 이전 파일의 소유권을 증명하지 않아 설치 중 삭제 판단에 쓰지 않는다(사용자 파일 보존).
+#if !FileExists("dist\SsakKimchiWindowSplit\.ssak-package-files.txt")
+  #error dist\SsakKimchiWindowSplit\.ssak-package-files.txt 가 없습니다. 이 목록이 없으면 제거할 때 앱 파일이 모두 남습니다. python scripts/make_keep_list.py 를 먼저 돌리세요.
+#endif
 #if !FileExists("dist\SsakKimchiWindowSplit\keep-list.txt")
   #error dist\SsakKimchiWindowSplit\keep-list.txt 가 없습니다. python scripts/make_keep_list.py 를 먼저 돌리세요.
 #endif

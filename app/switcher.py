@@ -15,6 +15,7 @@ from PySide6.QtCore import QThread, Signal
 from app.matcher import (
     assign_order_indices,
     find_windows_to_minimize,
+    title_key,
     is_protected_window,
     match_rules,
     match_rules_to_windows,
@@ -35,7 +36,7 @@ from app.monitor import (
     resolve_target_monitor,
     topology_key,
 )
-from app.storage import validate_aumid, validate_executable_path
+from app.storage import is_existing_file, validate_aumid, validate_executable_path
 from app.win32_api import (
     WindowBackend,
     WindowOpResult,
@@ -71,6 +72,7 @@ class SwitchReport:
     minimized_others_count: int = 0
     monitor_fallback_count: int = 0
     skipped_ambiguous_count: int = 0
+    launchable_labels: list[str] = field(default_factory=list)  # 꺼져 있어 건너뛰었지만 물어보고 켤 수 있는 앱
     skipped_labels: list[str] = field(default_factory=list)  # 어느 창인지 몰라 건너뛴 앱
     cancelled: bool = False
     issues: list[SwitchIssue] = field(default_factory=list)
@@ -157,6 +159,50 @@ def capture_windows_to_rules(
     return rules
 
 
+def keep_app_settings(old_rules: list[WindowRule], new_rules: list[WindowRule]) -> list[WindowRule]:
+    """덮어쓸 때 같은 앱의 자동 실행·제목 구분·창 지정 설정을 새 배치로 이어받는다 (자리는 새 배치 그대로).
+
+    제목이 같은 칸끼리 먼저 잇고, 적어 둔 글은 새 창 제목에도 들어 있을 때만 잇는다. 맞지 않는 글을 이으면 그 창을 못 찾는다.
+    """
+    left = list(old_rules)
+
+    def _take(new: WindowRule, fits: Callable[[WindowRule], bool]) -> WindowRule | None:
+        for i, old in enumerate(left):
+            if _is_same_app(old, new) and fits(old):
+                return left.pop(i)
+        return None
+
+    def _same_title(old: WindowRule, new: WindowRule) -> bool:
+        key = title_key(new.title_hint, new.exe_name)
+        return bool(key) and title_key(old.title_hint, new.exe_name) == key
+
+    def _has_text(old: WindowRule, new: WindowRule) -> bool:
+        text = old.title_contains.strip().lower()
+        return bool(text) and text in new.title_hint.lower()
+
+    pairs: dict[int, WindowRule] = {}
+    for fits in (_same_title, _has_text):
+        for i, new in enumerate(new_rules):
+            if i not in pairs:
+                old = _take(new, lambda o, n=new, f=fits: f(o, n))
+                if old is not None:
+                    pairs[i] = old
+
+    for i, new in enumerate(new_rules):
+        old = pairs.get(i)
+        if old is not None:
+            new.launch_policy = old.launch_policy
+            new.pinned = old.pinned and _same_title(old, new)
+            if _has_text(old, new):
+                new.title_contains = old.title_contains
+            continue
+        # 어느 칸이었는지 모르면 그 앱의 칸들이 모두 같은 값일 때만 잇는다
+        policies = {o.launch_policy for o in old_rules if _is_same_app(o, new)}
+        if len(policies) == 1:
+            new.launch_policy = policies.pop()
+    return new_rules
+
+
 def build_clean_launch_env(
     base_env: dict[str, str] | None = None,
     meipass: str | None = None,
@@ -206,7 +252,7 @@ def safe_launch_executable(
 
     use_aumid = False
     if cleaned_aumid and validate_aumid(cleaned_aumid):
-        if not cleaned_exe or _is_windowsapps_path(cleaned_exe) or not Path(cleaned_exe).is_file():
+        if not cleaned_exe or _is_windowsapps_path(cleaned_exe) or not is_existing_file(Path(cleaned_exe)):
             use_aumid = True
 
     if use_aumid:
@@ -415,8 +461,12 @@ class WorkspaceSwitcher:
         config: AppConfig,
         progress_cb: Callable[[int, str], None] | None = None,
         is_cancelled: Callable[[], bool] | None = None,
+        launch_closed: bool = False,
     ) -> SwitchReport:
-        """슬롯 규칙을 적용한다. (워커 스레드 또는 동기 테스트에서 호출)"""
+        """슬롯 규칙을 적용한다. (워커 스레드 또는 동기 테스트에서 호출)
+
+        launch_closed: 사용자가 이번만 꺼진 앱도 켜겠다고 답했다. 앱별로 '켜진 것만'을 고른 앱은 그대로 켜지 않는다.
+        """
         monitors = self._backend.enumerate_monitors()
         topo = topology_key(monitors)
         rules = [r for r in slot.rules_for_topology(topo) if r.enabled]
@@ -478,13 +528,22 @@ class WorkspaceSwitcher:
         # 2단계: 꺼져 있는 앱 처리 (전역 기본값 + 앱별 개별 정책)
         pending_launch: list[WindowRule] = []
         for rule in unmatched:
-            policy = rule.resolved_launch_policy(config.global_launch_policy)
+            policy = rule.resolved_launch_policy(
+                LAUNCH_POLICY_AUTO_LAUNCH if launch_closed else config.global_launch_policy
+            )
             # 방금 건너뛴 앱은 이미 켜져 있다. 또 켜면 모르는 창만 하나 더 생긴다
             skipped = any(_is_same_app(rule, other) for other, _windows in found.ambiguous)
             if not skipped and policy == LAUNCH_POLICY_AUTO_LAUNCH:
                 pending_launch.append(rule)
             else:
                 report.skipped_closed_count += 1
+                if (
+                    not skipped
+                    and (rule.exe_path or rule.aumid)
+                    and rule.resolved_launch_policy(LAUNCH_POLICY_AUTO_LAUNCH) == LAUNCH_POLICY_AUTO_LAUNCH
+                    and rule.app_label not in report.launchable_labels
+                ):
+                    report.launchable_labels.append(rule.app_label)
                 completed += 1
 
         if pending_launch:
@@ -582,6 +641,8 @@ class WorkspaceSwitcher:
                         res, used_fallback = self.apply_rule_to_window(
                             rule, win, monitors, bring_to_front=True, raise_zorder=True
                         )
+                        if res.is_hung:  # 막 켠 무거운 앱은 불러오는 동안 응답이 없다. 남은 시간 안에서 다시 해 본다
+                            continue
                         matched_hwnds.add(win.hwnd)
                         placed_rules.add(id(rule))
                         self._forget_launch(rule)
@@ -667,8 +728,10 @@ class SwitchWorker(QThread):
         switcher: WorkspaceSwitcher,
         slot: WorkspaceSlot,
         config: AppConfig,
+        launch_closed: bool = False,
     ) -> None:
         super().__init__()
+        self._launch_closed = launch_closed
         self._switcher = switcher
         self._slot = slot
         self._config = config
@@ -684,6 +747,7 @@ class SwitchWorker(QThread):
                 config=self._config,
                 progress_cb=lambda pct, text: self.progress_changed.emit(pct, text),
                 is_cancelled=lambda: self._cancel_flag,
+                launch_closed=self._launch_closed,
             )
         except Exception as exc:
             report = SwitchReport(

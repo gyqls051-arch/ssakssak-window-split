@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 from pathlib import Path
 from unittest.mock import patch
+
+import pytest
 
 from app import MUTEX_NAME
 from app.hotkeys import GlobalHotkeyManager, parse_hotkey_string
@@ -50,6 +53,82 @@ def test_config_roundtrip_and_korean_paths_and_empty_hotkeys(tmp_path: Path) -> 
     assert loaded.config.minimize_others_on_switch is True
     assert loaded.config.get_slot(1).name == "편집 모드 (프리미어)"
     assert len(loaded.config.get_slot(1).rules_for_topology("2모니터")) == 1
+
+
+def test_title_with_half_an_emoji_is_saved_and_read_back(tmp_path: Path) -> None:
+    """이모지 중간에서 잘린 창 제목(짝 없는 서로게이트)이 있어도 설정이 저장되고 제목이 그대로 되읽힌다."""
+    cfg_path = tmp_path / "config.json"
+    cfg = AppConfig()
+    title = "단체 채팅방 \ud83d"
+    cfg.get_slot(1).set_rules_for_topology("1모니터", [WindowRule("메신저", "chat.exe", title_hint=title)])
+
+    save_config(cfg, cfg_path)
+    res = load_config(cfg_path)
+
+    assert res.recovered_from_corrupt is False
+    assert res.config.get_slot(1).rules_for_topology("1모니터")[0].title_hint == title
+    assert [p.name for p in tmp_path.iterdir()] == ["config.json"]
+
+
+def test_config_saved_with_a_bom_is_not_treated_as_corrupt(tmp_path: Path) -> None:
+    """편집기가 앞에 BOM 을 붙여 저장한 설정도 그대로 읽고, 작업공간을 초기화하지 않는다."""
+    cfg_path = tmp_path / "config.json"
+    cfg = AppConfig()
+    cfg.get_slot(1).set_rules_for_topology("1모니터", [WindowRule("메모장", "notepad.exe")])
+    save_config(cfg, cfg_path)
+    cfg_path.write_bytes(b"\xef\xbb\xbf" + cfg_path.read_bytes())
+
+    res = load_config(cfg_path)
+
+    assert res.recovered_from_corrupt is False
+    assert res.config.get_slot(1).active_rule_count("1모니터") == 1
+    assert [p.name for p in tmp_path.iterdir()] == ["config.json"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["[" * 200_000, '{"launch_timeout_sec": 1' + "0" * 400 + "}"],
+    ids=["nesting", "number"],
+)
+def test_unreadable_numbers_and_nesting_recover_instead_of_crashing(tmp_path: Path, text: str) -> None:
+    """괄호가 끝없이 겹치거나 수가 너무 커도 시작이 막히지 않고, 원본을 백업한 뒤 기본 설정으로 켜진다."""
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(text, encoding="utf-8")
+
+    res = load_config(cfg_path)
+
+    assert res.recovered_from_corrupt is True
+    assert Path(res.backup_path).read_text(encoding="utf-8") == text
+
+
+def test_layout_key_with_odd_digits_does_not_crash() -> None:
+    slot = AppConfig().get_slot(1)
+    slot.set_rules_for_topology("²모니터", [WindowRule("메모장", "notepad.exe")])
+    assert slot.active_rule_count("2모니터") == 1
+
+
+@pytest.mark.parametrize("busy_times, saved", [(2, True), (99, False)])
+def test_save_waits_out_a_short_lock_but_reports_a_lasting_one(tmp_path: Path, busy_times: int, saved: bool) -> None:
+    """백신이 설정 파일을 잠깐 잡고 있으면 다시 해서 저장하고, 계속 잠겨 있으면 원본을 두고 오류를 알린다."""
+    cfg_path = tmp_path / "config.json"
+    save_config(AppConfig(theme="light"), cfg_path)
+    real_replace, calls = os.replace, []
+
+    def _replace(src, dst) -> None:
+        calls.append(src)
+        if len(calls) <= busy_times:
+            raise PermissionError(13, "in use")
+        real_replace(src, dst)
+
+    with patch("app.storage.os.replace", _replace), patch("app.storage.time.sleep"):
+        if saved:
+            save_config(AppConfig(theme="dark"), cfg_path)
+        else:
+            with pytest.raises(PermissionError):
+                save_config(AppConfig(theme="dark"), cfg_path)
+
+    assert load_config(cfg_path).config.theme == ("dark" if saved else "light")
+    assert [p.name for p in tmp_path.iterdir()] == ["config.json"]
 
 
 def test_corrupt_config_creates_bak_and_recovers(tmp_path: Path) -> None:

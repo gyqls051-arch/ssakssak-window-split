@@ -260,6 +260,10 @@ def test_pad_edge_hit_test_zones() -> None:
     assert pad._hit_edges(QPoint(2, 2)) == le | te
     assert pad._hit_edges(QPoint(398, 398)) == re_ | be
     assert pad._hit_edges(QPoint(200, 200)) == 0
+    # 모서리는 둥글어 (398, 398) 은 비어 있다. 실제로 누를 수 있는 곡선 바로 안쪽도 대각선 조절이다
+    assert pad._hit_edges(QPoint(391, 391)) == re_ | be
+    assert pad._hit_edges(QPoint(8, 8)) == le | te
+    assert pad._hit_edges(pad._close_btn.geometry().center()) == 0
 
 
 def test_pad_cursor_shape_mapping() -> None:
@@ -529,3 +533,22 @@ def test_qtest_move_drag_is_exact_and_emits_position() -> None:
     QTest.mouseRelease(pad, Qt.MouseButton.LeftButton, _KM, QPoint(233, 40))
     assert (pad.pos().x(), pad.pos().y()) == (530, 320)
     assert moves == [(530, 320)]
+
+
+def test_pad_holds_the_mouse_until_a_resize_ends() -> None:
+    """아이콘 하나로 접히면 누르고 있던 칸이 숨는다. 그래도 놓을 때까지 패드가 마우스를 받아 끝까지 줄고 저장된다."""
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QWidget
+
+    pad = _make_pad()
+    pad.resize(200, 110)
+    pad.show()
+    sizes: list[tuple[int, int]] = []
+    pad.size_changed.connect(lambda w, h: sizes.append((w, h)))
+    QTest.mousePress(pad, Qt.MouseButton.LeftButton, _KM, QPoint(198, 60))
+    QTest.mouseMove(pad, QPoint(108, 60))
+    assert pad._fold_btn.isVisible() and QWidget.mouseGrabber() is pad
+    QTest.mouseMove(pad, QPoint(62, 60))
+    QTest.mouseRelease(pad, Qt.MouseButton.LeftButton, _KM, QPoint(62, 60))
+    assert sizes == [(64, 110)] and QWidget.mouseGrabber() is None
+    pad.close()

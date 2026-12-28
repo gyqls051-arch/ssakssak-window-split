@@ -100,6 +100,7 @@ class MagneticSnapController(QObject):
         self._rejected_hwnd: int = 0
         self._drag_cancelled: bool = False
         self._drag_start_rect: PixelRect | None = None
+        self._drag_from_maximized = False
         self._overlay_visible = False
         self._last_monitor: MonitorInfo | None = None
         self._last_zone_idx: int = -1
@@ -214,6 +215,7 @@ class MagneticSnapController(QObject):
                 return
             self._dragging_hwnd = fg
             self._drag_start_rect = target.rect
+            self._drag_from_maximized = target.show_state == "maximized"
             return
 
         rects = self._backend.get_window_rects(self._dragging_hwnd)
@@ -228,11 +230,13 @@ class MagneticSnapController(QObject):
             height_diff = abs(cur_rect.height - prev_rect.height)
             if width_diff > 2 or height_diff > 2:
                 # 맞은편 변이 고정된 실제 리사이즈만 거부; 최대화/반쪽 붙임 복원·DPI 이동은 이동으로 허용
-                if _is_resize_transition(prev_rect, cur_rect):
+                # 최대화한 창은 가장자리를 끌 수 없다. 왼쪽 위 모서리를 지킨 채 작아졌어도 끌어서 풀린 것이다
+                if not self._drag_from_maximized and _is_resize_transition(prev_rect, cur_rect):
                     self._rejected_hwnd = self._dragging_hwnd
                     self._reset_drag_state(clear_rejected=False)
                     return
                 self._drag_start_rect = cur_rect
+                self._drag_from_maximized = False
                 edge_shift = max(
                     abs(cur_rect.left - prev_rect.left),
                     abs(cur_rect.top - prev_rect.top),
@@ -291,6 +295,7 @@ class AutoPlaceWatcher(QObject):
         self._monotonic = monotonic_fn or time.monotonic
         self._seen_hwnds: set[int] = set()
         self._pending_stable: dict[int, dict[str, object]] = {}
+        self._placed_apps: dict[str, set[int]] = {}  # 규칙 → 자리를 잡아 준 뒤로 그 앱이 띄운 창 (모두 닫히면 다시 놓는다)
         self._initialized = False
         self._paused = False
         self._round = 0  # 자동 배치를 끌 때마다 바뀐다. 그 전에 시작한 일은 이 값을 보고 멈춘다
@@ -334,6 +339,7 @@ class AutoPlaceWatcher(QObject):
     def _forget_seen(self) -> None:
         with self._lock:
             self._seen_hwnds.clear()
+            self._placed_apps.clear()
             self._pending_stable.clear()
             self._initialized = False
             self._round += 1
@@ -346,6 +352,27 @@ class AutoPlaceWatcher(QObject):
         if not self._has_rules():
             return None
         return match_auto_place_rule(win, self._get_config().auto_place_rules, own_pid)
+
+    @staticmethod
+    def _rule_key(rule: AutoPlaceRule) -> str:
+        return f"{rule.rule_id}|{rule.exe_name.lower()}|{rule.title_contains.lower()}"
+
+    def _already_placed(self, rule: AutoPlaceRule, hwnd: int) -> bool:
+        """이 앱을 켠 뒤 이미 한 번 놓았는가. 그렇다면 새 창도 같은 실행의 창으로 기억하고 그대로 둔다.
+
+        로그인 창처럼 놓은 뒤 닫지 않고 숨기기만 한 창은 세지 않는다. 세면 뒤이어 뜬 본 창을 영영 놓지 못한다.
+        """
+        is_alive_fn = getattr(self._backend, "is_window_shown", None) or getattr(self._backend, "is_window_alive", None)
+        key = self._rule_key(rule)
+        with self._lock:
+            opened = self._placed_apps.get(key, set())
+            if callable(is_alive_fn):
+                opened = {h for h in opened if is_alive_fn(h)}
+            if not opened:
+                self._placed_apps.pop(key, None)
+                return False
+            self._placed_apps[key] = opened | {hwnd}
+            return True
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -469,6 +496,8 @@ class AutoPlaceWatcher(QObject):
                 continue
             with self._lock:
                 self._pending_stable.pop(win.hwnd, None)
+            if self._already_placed(rule, win.hwnd):
+                continue
             if monitors is None:
                 monitors = self._backend.enumerate_monitors()
             mon, _ = resolve_target_monitor(monitors, rule.monitor_index)
@@ -490,5 +519,8 @@ class AutoPlaceWatcher(QObject):
             )
             if res.ok:
                 placed += 1
+                with self._lock:
+                    if self._round == round_no:
+                        self._placed_apps[self._rule_key(rule)] = {win.hwnd}
                 self.auto_placed_toast.emit(f"'{rule.app_label}' 자동 배치 완료")
         return placed

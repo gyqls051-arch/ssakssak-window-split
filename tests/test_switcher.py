@@ -19,7 +19,7 @@ from app.models import (
     WindowRule,
     WorkspaceSlot,
 )
-from app.switcher import SwitchReport, SwitchWorker, WorkspaceSwitcher
+from app.switcher import SwitchReport, SwitchWorker, WorkspaceSwitcher, keep_app_settings
 from app.win32_api import WindowOpResult
 
 
@@ -469,3 +469,137 @@ def test_switch_reports_access_denied_issue_clearly() -> None:
     assert len(report.issues) == 1
     assert "관리자 권한" in report.issues[0].cause
     assert "실패 1개" in report.summary_text()
+
+
+def test_overwrite_keeps_launch_and_title_settings_of_same_app() -> None:
+    """덮어써도 같은 앱의 자동 실행·제목 설정은 남고, 자리만 새 배치를 따른다."""
+    old = [
+        WindowRule("메모장", "notepad.exe", title_contains="회의", title_hint="회의 1", pinned=False,
+                   launch_policy=LAUNCH_POLICY_AUTO_LAUNCH, rect=NormRect(0.0, 0.0, 0.5, 1.0)),
+        WindowRule("Word", "WINWORD.EXE", title_hint="보고서", pinned=True, launch_policy=LAUNCH_POLICY_RUNNING_ONLY),
+        WindowRule("Word", "WINWORD.EXE", title_contains="없는 글", title_hint="옛 문서"),
+    ]
+    moved = NormRect(0.5, 0.0, 0.5, 1.0)
+    new = [
+        WindowRule("메모장", "notepad.exe", title_hint="회의 2", rect=moved),
+        WindowRule("Word", "WINWORD.EXE", title_hint="새 문서"),
+        WindowRule("Word", "WINWORD.EXE", title_hint="보고서"),
+        WindowRule("Chrome", "chrome.exe", title_hint="뉴스"),
+    ]
+    memo, fresh, report, chrome = keep_app_settings(old, new)
+    assert (memo.launch_policy, memo.title_contains, memo.rect) == (LAUNCH_POLICY_AUTO_LAUNCH, "회의", moved)
+    assert (report.launch_policy, report.pinned) == (LAUNCH_POLICY_RUNNING_ONLY, True)
+    assert (fresh.launch_policy, fresh.title_contains, fresh.pinned) == ("inherit", "", False)
+    assert (chrome.launch_policy, chrome.title_contains) == ("inherit", "")
+
+
+def test_closed_apps_are_offered_and_launched_only_when_asked(tmp_path: Path) -> None:
+    """재부팅 뒤처럼 모두 꺼져 있으면 켤 수 있는 앱을 알려 주고, 켜겠다고 답했을 때만 켠다."""
+    app_exe = tmp_path / "Memo.exe"
+    app_exe.write_bytes(b"MZ")
+    slot = WorkspaceSlot(slot_id=1, name="아침")
+    slot.set_rules_for_topology(
+        "1모니터",
+        [
+            WindowRule("메모", "Memo.exe", exe_path=str(app_exe)),
+            WindowRule("메일", "Mail.exe", exe_path=str(app_exe), launch_policy=LAUNCH_POLICY_RUNNING_ONLY),
+        ],
+    )
+    backend, launched, clock = _MockBackend([]), [], [0.0]
+
+    def _popen(cmd, **_kw):
+        launched.append(cmd)
+        backend.windows = [_live(50, "Memo.exe", "메모")]
+        return object()
+
+    def _tick(sec: float) -> None:
+        clock[0] += sec
+
+    sw = WorkspaceSwitcher(backend, popen_factory=_popen, sleep_fn=_tick, monotonic_fn=lambda: clock[0],
+                           is_elevated_fn=lambda: False)
+    report = sw.switch_slot(slot, AppConfig())
+    assert (report.moved_count, report.launchable_labels, launched) == (0, ["메모"], [])
+    report = sw.switch_slot(slot, AppConfig(), launch_closed=True)
+    assert launched == [[str(app_exe)]] and report.moved_count == 1 and report.skipped_closed_count == 1
+
+
+def test_launched_app_that_hangs_while_loading_is_placed_once_it_responds(tmp_path: Path) -> None:
+    """자동으로 켠 앱이 불러오는 동안 응답이 없어도 제한 시간 안에 풀리면 제자리에 놓고, 끝까지 안 풀리면 그때 알린다."""
+    exe = tmp_path / "Heavy.exe"
+    exe.write_bytes(b"MZ")
+    slot = WorkspaceSlot(1, "편집")
+    slot.set_rules_for_topology(
+        "1모니터", [WindowRule("Heavy", "Heavy.exe", exe_path=str(exe), launch_policy=LAUNCH_POLICY_AUTO_LAUNCH)]
+    )
+
+    def _switch(responds_at: float) -> tuple[_MockBackend, SwitchReport]:
+        backend = _MockBackend([])
+        clock = [0.0]
+
+        def _sleep(dt: float) -> None:
+            clock[0] += dt
+            if clock[0] >= responds_at:
+                backend.hung_hwnds.clear()
+
+        def _popen(*_a, **_kw):
+            backend.windows.append(_live(70, "Heavy.exe", "Heavy"))
+            backend.hung_hwnds.add(70)
+            return object()
+
+        switcher = WorkspaceSwitcher(
+            backend,
+            popen_factory=_popen,
+            sleep_fn=_sleep,
+            monotonic_fn=lambda: clock[0],
+            is_elevated_fn=lambda: False,
+        )
+        return backend, switcher.switch_slot(slot, AppConfig(launch_timeout_sec=10.0))
+
+    backend, report = _switch(responds_at=4.0)
+    assert [m[0] for m in backend.moved] == [70]
+    assert (report.moved_count, report.launched_count, report.issues) == (1, 1, [])
+
+    backend, report = _switch(responds_at=999.0)
+    assert backend.moved == []
+    assert len(report.issues) == 1
+    assert "응답하지 않아" in report.issues[0].reason_title
+
+
+def test_unreachable_exe_does_not_stop_the_other_apps_from_starting(tmp_path: Path) -> None:
+    """권한 없는 폴더나 끊긴 드라이브에 있는 앱 하나 때문에 전환 전체가 오류로 끝나지 않고, 나머지 앱은 켜서 놓는다."""
+    paths = {name: tmp_path / f"{name}.exe" for name in ("Lost", "Good")}
+    for path in paths.values():
+        path.write_bytes(b"MZ")
+    slot = WorkspaceSlot(1, "업무")
+    slot.set_rules_for_topology(
+        "1모니터",
+        [
+            WindowRule(name, f"{name}.exe", exe_path=str(path), launch_policy=LAUNCH_POLICY_AUTO_LAUNCH)
+            for name, path in paths.items()
+        ],
+    )
+    backend = _MockBackend([])
+    clock = [0.0]
+    real_is_file = Path.is_file
+
+    def _is_file(self: Path, *args, **kwargs) -> bool:
+        if self.name == "Lost.exe":
+            raise PermissionError(13, "access denied")
+        return real_is_file(self, *args, **kwargs)
+
+    def _popen(cmd, **_kw):
+        backend.windows.append(_live(80, Path(cmd[0]).name, "Good"))
+        return object()
+
+    switcher = WorkspaceSwitcher(
+        backend,
+        popen_factory=_popen,
+        sleep_fn=lambda dt: clock.__setitem__(0, clock[0] + dt),
+        monotonic_fn=lambda: clock[0],
+        is_elevated_fn=lambda: False,
+    )
+    with patch.object(Path, "is_file", _is_file):
+        report = switcher.switch_slot(slot, AppConfig())
+
+    assert [m[0] for m in backend.moved] == [80]
+    assert [issue.app_label for issue in report.issues] == ["Lost"]

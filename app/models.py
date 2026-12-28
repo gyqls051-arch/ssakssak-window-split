@@ -800,5 +800,5 @@ class AppConfig:
 
 
 def topology_monitor_count(key: str) -> int:
-    digits = "".join(ch for ch in key if ch.isdigit())
+    digits = "".join(ch for ch in key if ch.isdecimal())
     return int(digits) if digits else 1

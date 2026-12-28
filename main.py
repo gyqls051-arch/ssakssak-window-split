@@ -311,6 +311,7 @@ class SsakWindowSplitController(QObject):
         win.set_update_auto_check_enabled(self._update_prefs.auto_check_enabled)
         win.windows_provider = lambda: self._app_windows(False)
         win.config_changed.connect(self._persist_and_refresh)
+        win.pad_layout_changed.connect(self._apply_pad_layout)
         # 창 위치·크기 저장은 화면을 다시 그리지 않는다 (입력 중인 글자가 지워지지 않게)
         win.window_state_changed.connect(self._safe_save_config)
         win.topology_check = self._settings_topology_current
@@ -541,7 +542,7 @@ class SsakWindowSplitController(QObject):
                 self._pad.set_modal_child_open(False)
             self._capture_dialog = None
 
-    def switch_slot(self, slot_id: int) -> None:
+    def switch_slot(self, slot_id: int, launch_closed: bool = False) -> None:
         if self._active_worker is not None and self._active_worker.isRunning():
             self._notify_toast("이미 작업공간을 전환하는 중입니다. 잠시만 기다려 주세요.", is_warning=True)
             return
@@ -554,7 +555,7 @@ class SsakWindowSplitController(QObject):
 
         # M15: 전환 중에는 자동 배치 감시를 일시 정지해 충돌 방지
         self._auto_place.set_paused(True)
-        worker = SwitchWorker(self._switcher, slot, self._config)
+        worker = SwitchWorker(self._switcher, slot, self._config, launch_closed=launch_closed)
         self._active_worker = worker
 
         prog = SwitchProgressDialog(slot.name or f"작업공간 {slot_id}", self._theme)
@@ -587,6 +588,12 @@ class SsakWindowSplitController(QObject):
             self._active_slot_id = report.slot_id
             self._pad.refresh(self._config, self._theme, self._topo, self._active_slot_id)
 
+        # 재부팅 뒤처럼 앱이 모두 꺼져 있어 하나도 놓지 못했으면, 끝났다고만 하지 않고 켤지 묻는다
+        if report.moved_count == 0 and report.launchable_labels and not report.issues and not report.cancelled:
+            if self._ask_launch_closed(report):
+                self.switch_slot(report.slot_id, launch_closed=True)
+                return
+
         toast_only_issues = bool(report.issues) and all(issue.toast_only for issue in report.issues)
         summary = report.summary_text()
         if toast_only_issues:
@@ -595,7 +602,9 @@ class SsakWindowSplitController(QObject):
                 names = ", ".join(dict.fromkeys(report.skipped_labels))
                 summary += f" — {names}: 설정의 앱별 배치에서 놓을 창을 골라 주세요."
             else:
-                summary += f" — {first.reason_title}"
+                # 오류창 없이 이 알림만 뜨므로 원인과 해결법도 여기서 말한다
+                detail = " ".join(text.strip() for text in (first.cause, first.action_hint) if text.strip())
+                summary += f" — {first.reason_title}. {detail}".rstrip()
             if len(report.issues) > max(1, report.skipped_ambiguous_count):
                 summary += f" 외 {len(report.issues) - max(1, report.skipped_ambiguous_count)}건"
         self._notify_toast(summary, is_warning=report.has_issues or report.cancelled)
@@ -610,7 +619,41 @@ class SsakWindowSplitController(QObject):
                 parent=self._settings if self._settings_visible() else None,
             )
             err_dlg.retry_requested.connect(lambda sid=report.slot_id: self.switch_slot(sid))
+            self._keep_in_sight(err_dlg)
             err_dlg.exec()
+
+    @staticmethod
+    def _keep_in_sight(dlg: QDialog) -> None:
+        """단축키로 전환했으면 앞에 있는 창은 다른 앱이다. 물어보는 창이 그 뒤에 숨지 않게 늘 위에 띄운다."""
+        dlg.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+
+    def _ask_launch_closed(self, report: SwitchReport) -> bool:
+        """놓을 창이 하나도 없을 때 꺼진 앱을 켤지 묻는다."""
+        if self._quitting or self._active_modal is not None or self._capture_dialog is not None:
+            return False
+        labels = report.launchable_labels
+        names = ", ".join(labels[:3]) + (f" 외 {len(labels) - 3}개" if len(labels) > 3 else "")
+        dlg = ConfirmDialog(
+            title="앱을 켤까요?",
+            message=(
+                f"'{report.slot_name}'에 저장한 앱이 꺼져 있어 놓을 창이 없습니다.\n"
+                f"꺼진 앱을 켜고 저장한 자리에 놓습니다: {names}\n\n"
+                "늘 자동으로 켜려면 설정에서 '꺼진 것도 자동 실행'을 골라 주세요."
+            ),
+            confirm_label="앱 켜기",
+            cancel_label="취소",
+            theme=self._theme,
+            parent=self._settings if self._settings_visible() else None,
+        )
+        self._keep_in_sight(dlg)
+        self._active_modal = dlg
+        self._pad.set_modal_child_open(True)
+        try:
+            return dlg.exec() == QDialog.DialogCode.Accepted and not self._quitting
+        finally:
+            self._pad.set_modal_child_open(False)
+            if self._active_modal is dlg:
+                self._active_modal = None
 
     def _rename_slot(self, slot_id: int) -> None:
         """패드 칸의 이름 바꾸기. 비워 두면 '작업공간 N' 으로 돌아간다."""
@@ -738,7 +781,13 @@ class SsakWindowSplitController(QObject):
         self._config.pad_layout = (
             PAD_LAYOUT_STRIP if self._config.pad_layout == PAD_LAYOUT_GRID else PAD_LAYOUT_GRID
         )
-        # 레이아웃은 창 크기에 따라 자동으로 결정되므로, 토글은 패드 크기를
+        self._apply_pad_layout()
+
+    def _apply_pad_layout(self) -> None:
+        """고른 패드 모양(3×3 칸·한 줄)에 맞는 크기로 바꾼다 (패드 메뉴와 설정 창 공통)."""
+        if self._pad.is_collapsed():
+            self._pad.expand()  # 접어 둔 알약에는 크기를 줄 수 없으니 펼쳐서 바뀐 모양을 보여 준다
+        # 레이아웃은 창 크기에 따라 자동으로 결정되므로, 패드 크기를
         # 해당 형태에 맞는 표준 크기로 바꿔 자연스럽게 전환되게 한다.
         size = (
             (PAD_STRIP_WIDTH, PAD_STRIP_HEIGHT)

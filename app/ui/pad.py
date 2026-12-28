@@ -750,6 +750,9 @@ class VirtualPadWindow(QWidget):
     def hideEvent(self, event) -> None:  # noqa: N802 - Qt override
         self._toast.hide()
         self._release_close_focus()
+        if self._resize_edges:
+            self._resize_edges = 0
+            self.releaseMouse()
         super().hideEvent(event)
 
     def _release_close_focus(self) -> None:
@@ -839,7 +842,15 @@ class VirtualPadWindow(QWidget):
             edges |= Qt.Edge.TopEdge.value
         elif y >= h - m:
             edges |= Qt.Edge.BottomEdge.value
+        # 둥근 모서리 바깥은 비어 있어 누를 수 없다. 곡선 바로 안쪽까지를 모서리로 본다
+        if min(x, w - 1 - x) + min(y, h - 1 - y) < self._corner_radius() * 0.586 + m:
+            edges = Qt.Edge.LeftEdge.value if x < w / 2 else Qt.Edge.RightEdge.value
+            edges |= Qt.Edge.TopEdge.value if y < h / 2 else Qt.Edge.BottomEdge.value
         return edges
+
+    def _corner_radius(self) -> float:
+        """패드 바탕의 모서리 반경. 머리줄 단추가 모서리에 걸리지 않는 크기."""
+        return max(14.0, min(min(self.width(), self.height()) * 0.08, 24.0))
 
     @staticmethod
     def _cursor_for_edges(edges: int) -> Qt.CursorShape:
@@ -913,6 +924,8 @@ class VirtualPadWindow(QWidget):
         self._resize_start_wanted = self.wanted_size()
         self._resize_wanted = None
         self._drag_offset = None
+        # 줄이다가 누르고 있던 칸이 숨으면 Qt 는 남은 이동과 놓기를 버린다. 놓을 때까지 패드가 직접 받는다
+        self.grabMouse()
         return True
 
     def begin_move(self, global_pos: QPoint) -> None:
@@ -926,6 +939,7 @@ class VirtualPadWindow(QWidget):
 
     def end_drag(self) -> None:
         if self._resize_edges:
+            self.releaseMouse()
             start = self._resize_start_geom
             wanted = self._resize_wanted or self._resize_start_wanted or self.size()
             moved = start is not None and start.topLeft() != self.pos()
@@ -962,7 +976,9 @@ class VirtualPadWindow(QWidget):
         if event.buttons() & Qt.MouseButton.LeftButton:
             self.continue_drag(event.globalPosition().toPoint())
             return
-        self._resize_edges = 0
+        if self._resize_edges and not QApplication.mouseButtons() & Qt.MouseButton.LeftButton:
+            self._resize_edges = 0
+            self.releaseMouse()
         self.setCursor(self._cursor_for_edges(self._hit_edges(event.position().toPoint())))
         super().mouseMoveEvent(event)
 
@@ -982,7 +998,7 @@ class VirtualPadWindow(QWidget):
             return
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        radius = max(14.0, min(min(self.width(), self.height()) * 0.08, 24.0))  # 머리줄 단추가 모서리에 걸리지 않는 크기
+        radius = self._corner_radius()
         p.setPen(QPen(QColor(self._theme.pad_edge), 1.0))
         p.setBrush(QColor(self._theme.pad_bg))
         p.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), radius, radius)

@@ -423,9 +423,12 @@ def test_r1_maximized_and_half_snapped_drag_allowed_while_edge_and_corner_resize
         def minimize_window(self, hwnd: int):
             return WindowOpResult(ok=True)
 
-    def _run_drag(start_rect: PixelRect, next_rect: PixelRect) -> tuple[list[int], list[tuple[int, PixelRect]]]:
+    def _run_drag(
+        start_rect: PixelRect, next_rect: PixelRect, show_state: str = "normal"
+    ) -> tuple[list[int], list[tuple[int, PixelRect]]]:
         cfg = AppConfig(snap_enabled=True, snap_template_id="split_2")
         backend = _R1Backend(start_rect)
+        backend.windows[0].show_state = show_state
         ctrl = MagneticSnapController(backend, lambda: cfg)
         overlays: list[int] = []
         ctrl.overlay_update.connect(lambda _m, _t, idx: overlays.append(idx))
@@ -444,6 +447,11 @@ def test_r1_maximized_and_half_snapped_drag_allowed_while_edge_and_corner_resize
     ov_max, mv_max = _run_drag(PixelRect(-8, -8, 1928, 1048), PixelRect(260, 24, 1260, 724))
     assert ov_max == [1]
     assert mv_max == [(2, PixelRect(960, 0, 1920, 1040))]
+
+    # 1-1) 제목 줄 왼쪽을 잡고 끌면 Windows 는 왼쪽 위 모서리를 그대로 두고 복원한다 -> 최대화였으므로 스냅 허용
+    ov_left, mv_left = _run_drag(PixelRect(-8, -8, 1928, 1040), PixelRect(-8, -7, 412, 293), "maximized")
+    assert ov_left == [1]
+    assert mv_left == [(2, PixelRect(960, 0, 1920, 1040))]
 
     # 2) Windows 반쪽 붙임 창 드래그(대각선 복원 및 수직 하강 복원 모두) -> 스냅 허용
     ov_half, mv_half = _run_drag(PixelRect(0, 0, 960, 1040), PixelRect(40, 28, 840, 628))
@@ -720,3 +728,19 @@ def test_update_snooze_and_skip_actually_suppress_auto_alerts() -> None:
         finally:
             dlg_mod.UpdateDialog.exec = orig_exec
             ctrl._quitting = True
+
+
+def test_dialogs_after_a_switch_are_not_hidden_behind_other_apps() -> None:
+    """단축키로 전환하면 앞 창은 다른 앱이다. 앱을 켤지 묻는 창과 실패 안내가 그 뒤에 깔리지 않아야 한다."""
+    import inspect
+
+    from main import SsakWindowSplitController as Controller
+
+    theme = get_theme("light")
+    for dlg in (ConfirmDialog("앱을 켤까요?", "꺼진 앱", "앱 켜기", theme=theme), ErrorReportDialog("실패", "요약", [], theme)):
+        Controller._keep_in_sight(dlg)
+        assert dlg.windowFlags() & Qt.WindowType.WindowStaysOnTopHint
+        assert dlg.windowFlags() & Qt.WindowType.FramelessWindowHint
+        dlg.deleteLater()
+    for method in (Controller._ask_launch_closed, Controller._on_switch_finished):
+        assert "self._keep_in_sight(" in inspect.getsource(method)

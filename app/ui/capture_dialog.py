@@ -41,7 +41,7 @@ from app.placement import (
     zone_index_at,
     zones_for_template,
 )
-from app.switcher import capture_windows_to_rules
+from app.switcher import capture_windows_to_rules, keep_app_settings
 from app.ui.dialogs import ConfirmDialog
 from app.ui.icons import color_icon, make_icon
 from app.ui.theme import ThemeTokens, color, plain_label, ui_font
@@ -784,7 +784,7 @@ class CaptureDialog(SoftDialog):
                 title=f"{sid}번을 덮어쓸까요?",
                 message=(
                     f"'{slot.name or f'작업공간 {sid}'}'에 앱 {existing_count}개 배치가 저장되어 있습니다.\n"
-                    "저장하면 지금 고른 창 배치로 바뀝니다."
+                    "저장하면 지금 고른 창 배치로 바뀝니다. 같은 앱의 자동 실행과 제목 설정은 그대로 둡니다."
                 ),
                 confirm_label="덮어쓰기",
                 cancel_label="취소",
@@ -800,5 +800,5 @@ class CaptureDialog(SoftDialog):
         self.result_slot_name = self._name_edit.text().strip() or f"작업공간 {sid}"
         self.result_icon = str(self._icon_combo.currentData() or "grid")
         self.result_accent = str(self._accent_combo.currentData() or SLOT_ACCENTS[0][0])
-        self.result_rules = self._build_rules(selected)
+        self.result_rules = keep_app_settings(slot.rules_for_topology(self._topo), self._build_rules(selected))
         self.accept()

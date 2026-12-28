@@ -37,6 +37,7 @@ GWL_EXSTYLE = -20
 WS_VISIBLE = 0x10000000
 WS_DISABLED = 0x08000000
 WS_CHILD = 0x40000000
+WS_THICKFRAME = 0x00040000
 WS_EX_TOOLWINDOW = 0x00000080
 WS_EX_NOACTIVATE = 0x08000000
 
@@ -71,6 +72,10 @@ ERROR_ALREADY_EXISTS = 183
 
 MONITORINFOF_PRIMARY = 0x00000001
 VK_LBUTTON = 0x01
+VK_RBUTTON = 0x02
+SM_SWAPBUTTON = 23
+SM_CXSIZEFRAME = 32
+SM_CXPADDEDBORDER = 92
 VK_SHIFT = 0x10
 VK_ESCAPE = 0x1B
 
@@ -170,6 +175,9 @@ if IS_WINDOWS:
 
     _user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
     _user32.GetAsyncKeyState.restype = ctypes.c_short
+
+    _user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+    _user32.GetSystemMetrics.restype = ctypes.c_int
 
     _user32.GetCursorPos.argtypes = [ctypes.POINTER(_POINT)]
     _user32.GetCursorPos.restype = wintypes.BOOL
@@ -476,6 +484,9 @@ def is_key_down(vk_code: int) -> bool:
     """가상 키가 현재 눌려 있는지 확인 (Shift/마우스 버튼/Esc 판별)."""
     if not IS_WINDOWS:
         return False
+    # GetAsyncKeyState 는 물리 단추를 본다. 왼손용으로 단추를 바꾼 마우스는 오른쪽 단추로 창을 끈다
+    if vk_code == VK_LBUTTON and _user32.GetSystemMetrics(SM_SWAPBUTTON):
+        vk_code = VK_RBUTTON
     return bool(_user32.GetAsyncKeyState(vk_code) & 0x8000)
 
 
@@ -505,6 +516,12 @@ class Win32Backend:
         if not IS_WINDOWS or not hwnd:
             return False
         return bool(_user32.IsWindow(wintypes.HWND(hwnd)))
+
+    def is_window_shown(self, hwnd: int) -> bool:
+        """숨기지 않은 창인지. 최소화했거나 다른 가상 데스크톱에 있는 창도 숨긴 창은 아니다."""
+        if not IS_WINDOWS or not hwnd:
+            return False
+        return bool(_user32.IsWindowVisible(wintypes.HWND(hwnd)))
 
     def is_window_hung(self, hwnd: int) -> bool:
         if not IS_WINDOWS or not hwnd:
@@ -651,7 +668,19 @@ class Win32Backend:
         raw_normal = _rect_to_pixel(wp.rcNormalPosition)
         if raw_normal.width < 40 or raw_normal.height < 40:
             return None
-        return workspace_rect_to_screen_rect(raw_normal, monitors)
+        screen = workspace_rect_to_screen_rect(raw_normal, monitors)
+        # rcNormalPosition 은 좌·우·아래의 보이지 않는 테두리까지 센 값이다. 저장은 눈에 보이는 크기로 하므로 그만큼 뺀다
+        b = self._invisible_border(hwnd, find_monitor_for_rect(monitors, screen).dpi_x)
+        return PixelRect(screen.left + b, screen.top, screen.right - b, screen.bottom - b)
+
+    def _invisible_border(self, hwnd: int, dpi: int) -> int:
+        """최소화된 창은 DWM 이 보이는 테두리를 알려 주지 않아, 크기를 바꿀 수 있는 창의 투명 테두리 폭을 계산한다."""
+        if not _user32.GetWindowLongW(wintypes.HWND(hwnd), GWL_STYLE) & WS_THICKFRAME:
+            return 0
+        frame = _user32.GetSystemMetrics(SM_CXSIZEFRAME) + _user32.GetSystemMetrics(SM_CXPADDEDBORDER)
+        if hasattr(_user32, "GetSystemMetricsForDpi"):
+            frame = _user32.GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + _user32.GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi)
+        return max(0, frame - 1)  # 마지막 1px 은 눈에 보이는 테두리다
 
     def _get_show_state(self, hwnd: int) -> str:
         h = wintypes.HWND(hwnd)
@@ -776,6 +805,21 @@ class Win32Backend:
         _user32.EnumWindows(cb, 0)
         return found
 
+    @staticmethod
+    def _show_async_denied(h, command: int) -> bool:
+        """ShowWindowAsync 를 부르고, 관리자 권한 창이라 거부됐는지 돌려준다."""
+        ctypes.set_last_error(0)
+        return not _user32.ShowWindowAsync(h, command) and ctypes.get_last_error() == ERROR_ACCESS_DENIED
+
+    @staticmethod
+    def _restore_denied() -> WindowOpResult:
+        return WindowOpResult(
+            ok=False,
+            access_denied=True,
+            error_code=ERROR_ACCESS_DENIED,
+            message="관리자 권한으로 실행된 프로그램이라 이동할 수 없습니다.",
+        )
+
     def restore_window(self, hwnd: int) -> WindowOpResult:
         """최소화 또는 최대화 상태의 창을 일반(normal) 상태로 안전하게 비동기 복원한다.
 
@@ -795,7 +839,8 @@ class Win32Backend:
             )
 
         if _user32.IsIconic(h):
-            _user32.ShowWindowAsync(h, SW_RESTORE)
+            if self._show_async_denied(h, SW_RESTORE):
+                return self._restore_denied()
             deadline = time.monotonic() + 1.2
             while _user32.IsIconic(h) and time.monotonic() < deadline:
                 if not _user32.IsWindow(h):
@@ -809,7 +854,8 @@ class Win32Backend:
                 time.sleep(0.02)
 
         if _user32.IsZoomed(h):
-            _user32.ShowWindowAsync(h, SW_RESTORE)
+            if self._show_async_denied(h, SW_RESTORE):
+                return self._restore_denied()
             deadline = time.monotonic() + 1.2
             while _user32.IsZoomed(h) and time.monotonic() < deadline:
                 if not _user32.IsWindow(h):
@@ -842,7 +888,8 @@ class Win32Backend:
             fg_tid = _user32.GetWindowThreadProcessId(fg, None) if fg else 0
             cur_tid = _kernel32.GetCurrentThreadId()
             attached = False
-            if fg_tid and fg_tid != cur_tid:
+            # 응답 없는 창의 스레드에 입력을 묶으면 이 스레드도 그 창이 풀릴 때까지 같이 멈춘다
+            if fg_tid and fg_tid != cur_tid and not _user32.IsHungAppWindow(fg):
                 attached = bool(_user32.AttachThreadInput(cur_tid, fg_tid, True))
             try:
                 _user32.BringWindowToTop(h)

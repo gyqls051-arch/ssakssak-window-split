@@ -114,8 +114,6 @@ class TrayController(QObject):
             self.update_requested.emit()
 
     def _on_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
-        if reason in (
-            QSystemTrayIcon.ActivationReason.Trigger,
-            QSystemTrayIcon.ActivationReason.DoubleClick,
-        ):
+        # 더블클릭은 Trigger 다음에 DoubleClick 이 또 온다. 둘 다 받으면 패드가 나타났다가 바로 숨는다
+        if reason == QSystemTrayIcon.ActivationReason.Trigger:
             self.toggle_pad_requested.emit()

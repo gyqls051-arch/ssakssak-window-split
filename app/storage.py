@@ -86,6 +86,14 @@ def validate_aumid(aumid: object) -> bool:
     return bool(_AUMID_RE.match(raw))
 
 
+def is_existing_file(path: Path) -> bool:
+    """읽을 수 있는 파일인지. 끊긴 네트워크 드라이브나 권한 없는 폴더는 예외 대신 '없음'으로 본다."""
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
 def validate_executable_path(exe_path: str) -> tuple[bool, str]:
     """자동 실행할 exe_path의 실존 여부, 확장자(.exe), 경로 안전성(UNC/\\\\?\\ 차단)을 검증한다."""
     if not exe_path or not isinstance(exe_path, str):
@@ -116,7 +124,7 @@ def validate_executable_path(exe_path: str) -> tuple[bool, str]:
     if p.suffix.lower() not in ALLOWED_EXE_EXTENSIONS:
         return False, "보안을 위해 .exe 실행 파일만 자동 실행할 수 있습니다."
 
-    if not p.is_file():
+    if not is_existing_file(p):
         return False, f"실행 파일을 찾을 수 없습니다: {p.name}"
 
     return True, ""
@@ -158,7 +166,7 @@ def load_config(
     attempts = max(1, retries)
     for attempt in range(attempts):
         try:
-            raw_text = path.read_text(encoding="utf-8")
+            raw_text = path.read_text(encoding="utf-8-sig")  # 메모장 등이 붙인 BOM 은 손상이 아니다
             last_os_err = None
             break
         except UnicodeDecodeError as exc:
@@ -183,10 +191,9 @@ def load_config(
         parsed = json.loads(raw_text)
         if not isinstance(parsed, dict):
             raise ValueError("설정 루트가 JSON 객체가 아닙니다.")
-    except (json.JSONDecodeError, ValueError) as exc:
+        cfg = AppConfig.from_dict(parsed)
+    except (ValueError, OverflowError, RecursionError) as exc:  # 너무 큰 수나 끝없이 겹친 괄호도 손상이다
         return _recover_corrupt_file(path, exc)
-
-    cfg = AppConfig.from_dict(parsed)
 
     # n10: JSON 문법은 유효하지만 일부 손상된 규칙/슬롯을 버리고 로드한 경우,
     # 다음 저장으로 영구 유실되기 전에 원본을 먼저 .bak 백업한다.
@@ -330,6 +337,10 @@ def save_config(config: AppConfig, config_path: Path | None = None) -> Path:
     path = config_path or default_config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(config.to_dict(), ensure_ascii=False, indent=2)
+    try:
+        payload.encode("utf-8")
+    except UnicodeEncodeError:  # 창 제목이 이모지 중간에서 잘려 반쪽 글자가 남은 경우: \ud83d 꼴로 적으면 그대로 되읽힌다
+        payload = json.dumps(config.to_dict(), ensure_ascii=True, indent=2)
 
     fd, tmp_name = tempfile.mkstemp(
         prefix=".config_", suffix=".tmp", dir=str(path.parent)
@@ -340,7 +351,14 @@ def save_config(config: AppConfig, config_path: Path | None = None) -> Path:
             fh.write(payload)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp_path, path)
+        for wait in (0.05, 0.1, None):
+            try:
+                os.replace(tmp_path, path)
+                break
+            except PermissionError:  # 백신·동기화 프로그램이 잠깐 열어 둔 경우. 읽을 때처럼 조금 기다려 다시 한다
+                if wait is None:
+                    raise
+                time.sleep(wait)
     except Exception:
         try:
             tmp_path.unlink(missing_ok=True)

@@ -152,3 +152,66 @@ def test_n8_inspect_window_skips_own_pid_before_reading_title() -> None:
     assert result is None
     mock_text_len.assert_not_called()
     mock_text_get.assert_not_called()
+
+
+@pytest.mark.parametrize("iconic, zoomed", [(1, 0), (0, 1)])
+def test_restore_of_admin_window_reports_denied_at_once(iconic: int, zoomed: int) -> None:
+    """최소화·최대화된 관리자 권한 창은 제한 시간을 기다리지 않고 바로 권한 문제로 알린다."""
+    backend = Win32Backend()
+    sleep = MagicMock()
+    clock = iter(range(1000))
+    with patch.object(win32_api._user32, "IsWindow", return_value=1), \
+         patch.object(win32_api._user32, "IsHungAppWindow", return_value=0), \
+         patch.object(win32_api._user32, "IsIconic", return_value=iconic), \
+         patch.object(win32_api._user32, "IsZoomed", return_value=zoomed), \
+         patch.object(win32_api._user32, "ShowWindowAsync", return_value=0), \
+         patch("ctypes.get_last_error", return_value=ERROR_ACCESS_DENIED), \
+         patch("app.win32_api.time.monotonic", side_effect=lambda: next(clock)), \
+         patch("app.win32_api.time.sleep", sleep):
+        res = backend.restore_window(4321)
+
+    assert res.ok is False
+    assert res.access_denied is True
+    sleep.assert_not_called()
+
+
+@pytest.mark.parametrize("hung", [0, 1])
+def test_bring_to_front_never_attaches_to_a_hung_foreground_window(hung: int) -> None:
+    """맨 앞 창이 응답 없음이면 그 스레드에 입력을 묶지 않는다 (묶으면 전환이 함께 멈춘다)."""
+    attach = MagicMock(return_value=1)
+    with patch.object(win32_api._user32, "GetForegroundWindow", return_value=900), \
+         patch.object(win32_api._user32, "GetWindowThreadProcessId", return_value=77), \
+         patch.object(win32_api._kernel32, "GetCurrentThreadId", return_value=5), \
+         patch.object(win32_api._user32, "IsHungAppWindow", return_value=hung), \
+         patch.object(win32_api._user32, "AttachThreadInput", attach), \
+         patch.object(win32_api._user32, "BringWindowToTop", return_value=1), \
+         patch.object(win32_api._user32, "SetForegroundWindow", return_value=1):
+        assert Win32Backend()._safe_bring_to_front(901) is True
+
+    assert attach.called is not bool(hung)
+
+
+@pytest.mark.parametrize("swapped, physical", [(0, 0x01), (1, 0x02)])
+def test_drag_button_follows_swapped_mouse_buttons(swapped: int, physical: int) -> None:
+    """마우스 단추를 왼손용으로 바꿨으면 실제로 창을 끄는 물리 단추(오른쪽)를 본다."""
+    with patch.object(win32_api._user32, "GetSystemMetrics", return_value=swapped), \
+         patch.object(win32_api._user32, "GetAsyncKeyState", side_effect=lambda vk: -32768 if vk == physical else 0):
+        assert win32_api.is_key_down(win32_api.VK_LBUTTON) is True
+
+
+@pytest.mark.parametrize("style, border", [(win32_api.WS_THICKFRAME, 7), (0, 0)])
+def test_minimized_window_is_saved_without_its_invisible_border(style: int, border: int) -> None:
+    """최소화한 창도 눈에 보이는 크기로 저장한다 (투명 테두리까지 세면 되돌릴 때마다 옆으로 7px 커진다)."""
+
+    def _placement(_h, wp) -> int:
+        rc = wp._obj.rcNormalPosition
+        rc.left, rc.top, rc.right, rc.bottom = 101, 83, 552, 434
+        return 1
+
+    mon = MonitorInfo(0, "\\\\.\\DISPLAY1", True, PixelRect(0, 0, 1920, 1032), PixelRect(0, 0, 1920, 1080))
+    with patch.object(win32_api._user32, "GetWindowPlacement", side_effect=_placement), \
+         patch.object(win32_api._user32, "GetWindowLongW", return_value=style), \
+         patch.object(win32_api._user32, "GetSystemMetricsForDpi", return_value=4):
+        rect = Win32Backend()._get_normal_rect(4321, [mon])
+
+    assert rect == PixelRect(101 + border, 83, 552 - border, 434 - border)
